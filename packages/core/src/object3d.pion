@@ -1,0 +1,648 @@
+///| Scene graph (Three.js r187 `Object3D`, `Group`, `Scene`, `Mesh`, `Line`,
+///| `Points`, cameras, light nodes). Every node is an `Object3D`; what kind of
+///| node it is lives in `kind`, whose payload structs hold the kind's mutable
+///| properties.
+
+import "math"
+import "materials"
+
+///| Linear (`Fog`) or exponential squared (`FogExp2`) fog.
+pub enum Fog {
+  Linear(math::Color, Double, Double)
+  Exp2(math::Color, Double)
+}
+
+///| `new Fog(color, near, far)`. `color` takes a `Color` or an sRGB hex `Int`.
+pub fn Fog::linear(into color : math::Color, near : Double, far : Double) -> Fog {
+  Linear(color, near, far)
+}
+
+///| `new FogExp2(color, density)`.
+pub fn Fog::exp2(into color : math::Color, density : Double) -> Fog {
+  Exp2(color, density)
+}
+
+///| `Scene` properties.
+pub struct SceneProps {
+  mut background : Option[math::Color]
+  mut fog : Option[Fog]
+  mut override_material : Option[materials::Material]
+}
+
+///| Geometry + material of a `Mesh`, `Line` or `Points`.
+pub struct Drawable {
+  mut geometry : BufferGeometry
+  mut material : materials::Material
+}
+
+///| How a line object connects its vertices.
+pub enum LineMode {
+  Strip
+  Segments
+  Loop
+}
+
+///|
+pub enum CameraKind {
+  Perspective
+  Orthographic
+}
+
+///| Camera properties and matrices (`Camera`, `PerspectiveCamera`, `OrthographicCamera`).
+pub struct Camera {
+  kind : CameraKind
+  mut fov : Double
+  mut aspect : Double
+  mut near : Double
+  mut far : Double
+  mut zoom : Double
+  mut left : Double
+  mut right : Double
+  mut top : Double
+  mut bottom : Double
+  mut coordinate_system : math::CoordinateSystem
+  mut reversed_depth : Bool
+  mut projection_matrix : math::Matrix4
+  mut projection_matrix_inverse : math::Matrix4
+  mut matrix_world_inverse : math::Matrix4
+}
+
+///|
+pub enum LightKind {
+  Ambient
+  Hemisphere
+  Directional
+  Point
+  Spot
+}
+
+///| Light properties (`AmbientLight` ... `SpotLight`). Directional and spot lights
+///| shine from the node's world position toward `target`'s world position.
+pub struct Light {
+  kind : LightKind
+  mut color : math::Color
+  mut intensity : Double
+  ///| `HemisphereLight.groundColor`.
+  mut ground_color : math::Color
+  ///| Point / spot cutoff distance (0 = infinite).
+  mut distance : Double
+  ///| Point / spot physical decay exponent.
+  mut decay : Double
+  ///| Spot cone half angle (radians).
+  mut angle : Double
+  ///| Spot penumbra fraction `[0, 1]`.
+  mut penumbra : Double
+  mut target : Object3D
+}
+
+///| What a node is.
+pub enum Kind {
+  Plain
+  Group
+  Scene(SceneProps)
+  Mesh(Drawable)
+  Line(Drawable, LineMode)
+  Points(Drawable)
+  CameraNode(Camera)
+  LightNode(Light)
+}
+
+let NEXT_OBJECT_ID : AtomicInt = AtomicInt::new(0)
+
+///| A scene graph node (`Object3D`). Rotation is kept as both `Euler` and
+///| `Quaternion`; set it through `set_rotation` / `set_quaternion` so the two
+///| stay in sync.
+pub struct Object3D {
+  id : Int
+  mut name : String
+  mut kind : Kind
+  mut parent : Option[Object3D]
+  mut children : Array[Object3D]
+  mut up : math::Vector3
+  mut position : math::Vector3
+  priv mut rotation_ : math::Euler
+  priv mut quaternion_ : math::Quaternion
+  mut scale : math::Vector3
+  mut matrix : math::Matrix4
+  mut matrix_world : math::Matrix4
+  mut matrix_auto_update : Bool
+  mut matrix_world_auto_update : Bool
+  mut visible : Bool
+  mut cast_shadow : Bool
+  mut receive_shadow : Bool
+  mut frustum_culled : Bool
+  mut render_order : Int
+  mut layers : Int
+}
+
+///| `Object3D.DEFAULT_UP`.
+pub let DEFAULT_UP : math::Vector3 = math::Vector3::{ x: 0.0, y: 1.0, z: 0.0 }
+
+///| A node of `kind` with identity transform.
+pub fn Object3D::with_kind(kind : Kind) -> Object3D {
+  Object3D::{
+    id: NEXT_OBJECT_ID.fetch_add(1),
+    name: "",
+    kind,
+    parent: None,
+    children: [],
+    up: DEFAULT_UP,
+    position: math::Vector3::zero(),
+    rotation_: math::Euler::zero(),
+    quaternion_: math::Quaternion::identity(),
+    scale: math::Vector3::one(),
+    matrix: math::Matrix4::identity(),
+    matrix_world: math::Matrix4::identity(),
+    matrix_auto_update: true,
+    matrix_world_auto_update: true,
+    visible: true,
+    cast_shadow: false,
+    receive_shadow: false,
+    frustum_culled: true,
+    render_order: 0,
+    layers: 1,
+  }
+}
+
+///| `new Object3D()`.
+pub fn Object3D::new() -> Object3D {
+  Object3D::with_kind(Plain)
+}
+
+///|
+pub fn Object3D::rotation(self : Object3D) -> math::Euler {
+  self.rotation_
+}
+
+///|
+pub fn Object3D::quaternion(self : Object3D) -> math::Quaternion {
+  self.quaternion_
+}
+
+///| Sets the Euler rotation and the matching quaternion.
+pub fn Object3D::set_rotation(self : Object3D, e : math::Euler) -> Unit {
+  self.rotation_ = e
+  self.quaternion_ = math::Quaternion::from_euler(e)
+}
+
+///| `rotation.set(x, y, z)` keeping the current order.
+pub fn Object3D::set_rotation_xyz(self : Object3D, x : Double, y : Double, z : Double) -> Unit {
+  self.set_rotation(math::Euler::new(x, y, z, order=self.rotation_.order))
+}
+
+///| Sets the quaternion and the matching Euler rotation (current order).
+pub fn Object3D::set_quaternion(self : Object3D, q : math::Quaternion) -> Unit {
+  self.quaternion_ = q
+  self.rotation_ = math::Euler::from_quaternion(q, order=self.rotation_.order)
+}
+
+///|
+pub fn Object3D::set_position(self : Object3D, x : Double, y : Double, z : Double) -> Unit {
+  self.position = math::Vector3::new(x, y, z)
+}
+
+///|
+pub fn Object3D::set_scale(self : Object3D, x : Double, y : Double, z : Double) -> Unit {
+  self.scale = math::Vector3::new(x, y, z)
+}
+
+///| `rotateOnAxis` (object space, `axis` normalized).
+pub fn Object3D::rotate_on_axis(self : Object3D, axis : math::Vector3, angle : Double) -> Unit {
+  self.set_quaternion(self.quaternion_.multiply(math::Quaternion::from_axis_angle(axis, angle)))
+}
+
+///| `rotateOnWorldAxis` (`axis` normalized, parent without rotation).
+pub fn Object3D::rotate_on_world_axis(self : Object3D, axis : math::Vector3, angle : Double) -> Unit {
+  self.set_quaternion(math::Quaternion::from_axis_angle(axis, angle).multiply(self.quaternion_))
+}
+
+///|
+pub fn Object3D::rotate_x(self : Object3D, angle : Double) -> Unit {
+  self.rotate_on_axis(math::Vector3::new(1.0, 0.0, 0.0), angle)
+}
+
+///|
+pub fn Object3D::rotate_y(self : Object3D, angle : Double) -> Unit {
+  self.rotate_on_axis(math::Vector3::new(0.0, 1.0, 0.0), angle)
+}
+
+///|
+pub fn Object3D::rotate_z(self : Object3D, angle : Double) -> Unit {
+  self.rotate_on_axis(math::Vector3::new(0.0, 0.0, 1.0), angle)
+}
+
+///| `translateOnAxis` (object space).
+pub fn Object3D::translate_on_axis(self : Object3D, axis : math::Vector3, distance : Double) -> Unit {
+  self.position = self.position.add(axis.apply_quaternion(self.quaternion_).multiply_scalar(distance))
+}
+
+///| Whether this node orients its -Z axis (cameras, lights) instead of +Z toward a `look_at` target.
+pub fn Object3D::is_camera_or_light(self : Object3D) -> Bool {
+  match self.kind {
+    CameraNode(_) | LightNode(_) => true
+    _ => false
+  }
+}
+
+///| `lookAt(target)` in world space.
+pub fn Object3D::look_at(self : Object3D, target : math::Vector3) -> Unit {
+  self.update_world_matrix(true, false)
+  let position = math::Vector3::from_matrix_position(self.matrix_world)
+  let m = if self.is_camera_or_light() {
+    math::Matrix4::identity().look_at(position, target, self.up)
+  } else {
+    math::Matrix4::identity().look_at(target, position, self.up)
+  }
+  let mut q = math::Quaternion::from_rotation_matrix(m)
+  if self.parent is Some(parent) {
+    let pq = math::Quaternion::from_rotation_matrix(parent.matrix_world.extract_rotation())
+    q = q.premultiply(pq.invert())
+  }
+  self.set_quaternion(q)
+}
+
+///| `add(child)`: detaches `child` from its old parent first; adding a node to itself is ignored.
+pub fn Object3D::add(self : Object3D, child : Object3D) -> Unit {
+  if physical_equal(self, child) {
+    return
+  }
+  child.remove_from_parent()
+  child.parent = Some(self)
+  self.children.push(child)
+}
+
+///| `remove(child)`.
+pub fn Object3D::remove(self : Object3D, child : Object3D) -> Unit {
+  let mut i = 0
+  while i < self.children.length() {
+    if physical_equal(self.children[i], child) {
+      let _ = self.children.remove(i)
+      child.parent = None
+      return
+    }
+    i += 1
+  }
+}
+
+///| `removeFromParent()`.
+pub fn Object3D::remove_from_parent(self : Object3D) -> Unit {
+  if self.parent is Some(p) {
+    p.remove(self)
+  }
+}
+
+///| `clear()`: removes all children.
+pub fn Object3D::clear(self : Object3D) -> Unit {
+  for c in self.children {
+    c.parent = None
+  }
+  self.children.clear()
+}
+
+///| `updateMatrix()`: local matrix from position, quaternion, scale.
+pub fn Object3D::update_matrix(self : Object3D) -> Unit {
+  self.matrix = math::Matrix4::compose(self.position, self.quaternion_, self.scale)
+}
+
+fn after_world_update(self : Object3D) -> Unit {
+  if self.kind is CameraNode(cam) {
+    // Exclude scale from the view matrix (glTF convention, `Camera.updateMatrixWorld`).
+    let d = self.matrix_world.decompose()
+    cam.matrix_world_inverse = if d.scale.x == 1.0 && d.scale.y == 1.0 && d.scale.z == 1.0 {
+      self.matrix_world.invert()
+    } else {
+      math::Matrix4::compose(d.position, d.quaternion, math::Vector3::one()).invert()
+    }
+  }
+}
+
+fn compute_world(self : Object3D) -> Unit {
+  if self.matrix_auto_update {
+    self.update_matrix()
+  }
+  if self.matrix_world_auto_update {
+    self.matrix_world = match self.parent {
+      None => self.matrix
+      Some(p) => p.matrix_world.multiply(self.matrix)
+    }
+  }
+  after_world_update(self)
+}
+
+///| `updateMatrixWorld()`: this node and all descendants (parents are assumed current).
+pub fn Object3D::update_matrix_world(self : Object3D) -> Unit {
+  compute_world(self)
+  for c in self.children {
+    c.update_matrix_world()
+  }
+}
+
+///| `updateWorldMatrix(updateParents, updateChildren)`.
+pub fn Object3D::update_world_matrix(self : Object3D, update_parents : Bool, update_children : Bool) -> Unit {
+  if update_parents && self.parent is Some(p) {
+    p.update_world_matrix(true, false)
+  }
+  compute_world(self)
+  if update_children {
+    for c in self.children {
+      c.update_world_matrix(false, true)
+    }
+  }
+}
+
+///| World-space position (`getWorldPosition`).
+pub fn Object3D::world_position(self : Object3D) -> math::Vector3 {
+  self.update_world_matrix(true, false)
+  math::Vector3::from_matrix_position(self.matrix_world)
+}
+
+///| `getWorldDirection`: the world-space +Z axis, or -Z (the viewing direction)
+///| for cameras (`Camera.getWorldDirection`, r187 `Camera.js`).
+pub fn Object3D::world_direction(self : Object3D) -> math::Vector3 {
+  self.update_world_matrix(true, false)
+  let e = self.matrix_world
+  let d = math::Vector3::new(e.e8, e.e9, e.e10).normalize()
+  match self.kind {
+    CameraNode(_) => d.negate()
+    _ => d
+  }
+}
+
+///| `layers.test(other)`: whether the two layer masks share a layer.
+pub fn layers_test(a : Int, b : Int) -> Bool {
+  (a & b) != 0
+}
+
+///| `localToWorld`.
+pub fn Object3D::local_to_world(self : Object3D, v : math::Vector3) -> math::Vector3 {
+  self.update_world_matrix(true, false)
+  v.apply_matrix4(self.matrix_world)
+}
+
+///| `worldToLocal`.
+pub fn Object3D::world_to_local(self : Object3D, v : math::Vector3) -> math::Vector3 {
+  self.update_world_matrix(true, false)
+  v.apply_matrix4(self.matrix_world.invert())
+}
+
+///| Depth-first, parent before children (`traverse`).
+pub fn Object3D::traverse(self : Object3D, f : (Object3D) -> Unit) -> Unit {
+  f(self)
+  for c in self.children {
+    c.traverse(f)
+  }
+}
+
+///| Like `traverse` but skips invisible subtrees (`traverseVisible`).
+pub fn Object3D::traverse_visible(self : Object3D, f : (Object3D) -> Unit) -> Unit {
+  if !self.visible {
+    return
+  }
+  f(self)
+  for c in self.children {
+    c.traverse_visible(f)
+  }
+}
+
+///| First descendant (or self) named `name` (`getObjectByName`).
+pub fn Object3D::get_object_by_name(self : Object3D, name : String) -> Option[Object3D] {
+  if self.name == name {
+    return Some(self)
+  }
+  for c in self.children {
+    if c.get_object_by_name(name) is Some(o) {
+      return Some(o)
+    }
+  }
+  None
+}
+
+///| Mesh / line / points payload.
+pub fn Object3D::drawable(self : Object3D) -> Option[Drawable] {
+  match self.kind {
+    Mesh(d) | Points(d) => Some(d)
+    Line(d, _) => Some(d)
+    _ => None
+  }
+}
+
+///| Camera payload.
+pub fn Object3D::camera(self : Object3D) -> Option[Camera] {
+  match self.kind {
+    CameraNode(c) => Some(c)
+    _ => None
+  }
+}
+
+///| Light payload.
+pub fn Object3D::light(self : Object3D) -> Option[Light] {
+  match self.kind {
+    LightNode(l) => Some(l)
+    _ => None
+  }
+}
+
+///| Scene payload.
+pub fn Object3D::scene_props(self : Object3D) -> Option[SceneProps] {
+  match self.kind {
+    Scene(s) => Some(s)
+    _ => None
+  }
+}
+
+///| Namespace for `Group::new`.
+pub struct Group {}
+
+///| `new Group()`.
+pub fn Group::new() -> Object3D {
+  Object3D::with_kind(Group)
+}
+
+///| Namespace for `Scene::new`.
+pub struct Scene {}
+
+///| `new Scene()`.
+pub fn Scene::new() -> Object3D {
+  Object3D::with_kind(Scene(SceneProps::{ background: None, fog: None, override_material: None }))
+}
+
+///| `scene.background = color` (no-op on non-scene nodes).
+pub fn Object3D::set_background(self : Object3D, into color? : math::Color) -> Unit {
+  if self.scene_props() is Some(s) {
+    s.background = color
+  }
+}
+
+///| `scene.fog = fog` (no-op on non-scene nodes).
+pub fn Object3D::set_fog(self : Object3D, fog? : Fog) -> Unit {
+  if self.scene_props() is Some(s) {
+    s.fog = fog
+  }
+}
+
+///| `scene.overrideMaterial = material` (no-op on non-scene nodes).
+pub fn Object3D::set_override_material(self : Object3D, material? : materials::Material) -> Unit {
+  if self.scene_props() is Some(s) {
+    s.override_material = material
+  }
+}
+
+///| Namespace for `Mesh::new`.
+pub struct Mesh {}
+
+///| `new Mesh(geometry, material)`.
+pub fn Mesh::new(geometry : BufferGeometry, material : materials::Material) -> Object3D {
+  Object3D::with_kind(Mesh(Drawable::{ geometry, material }))
+}
+
+///| Namespace for `Line::new`.
+pub struct Line {}
+
+///| `new Line(geometry, material)` (connected strip).
+pub fn Line::new(geometry : BufferGeometry, material : materials::Material) -> Object3D {
+  Object3D::with_kind(Line(Drawable::{ geometry, material }, Strip))
+}
+
+///| Namespace for `LineSegments::new`.
+pub struct LineSegments {}
+
+///| `new LineSegments(geometry, material)` (vertex pairs).
+pub fn LineSegments::new(geometry : BufferGeometry, material : materials::Material) -> Object3D {
+  Object3D::with_kind(Line(Drawable::{ geometry, material }, Segments))
+}
+
+///| Namespace for `LineLoop::new`.
+pub struct LineLoop {}
+
+///| `new LineLoop(geometry, material)` (closed strip).
+pub fn LineLoop::new(geometry : BufferGeometry, material : materials::Material) -> Object3D {
+  Object3D::with_kind(Line(Drawable::{ geometry, material }, Loop))
+}
+
+///| Namespace for `Points::new`.
+pub struct Points {}
+
+///| `new Points(geometry, material)`.
+pub fn Points::new(geometry : BufferGeometry, material : materials::Material) -> Object3D {
+  Object3D::with_kind(Points(Drawable::{ geometry, material }))
+}
+
+fn new_camera(kind : CameraKind) -> Camera {
+  Camera::{
+    kind,
+    fov: 50.0,
+    aspect: 1.0,
+    near: 0.1,
+    far: 2000.0,
+    zoom: 1.0,
+    left: -1.0,
+    right: 1.0,
+    top: 1.0,
+    bottom: -1.0,
+    coordinate_system: .WebGL,
+    reversed_depth: false,
+    projection_matrix: math::Matrix4::identity(),
+    projection_matrix_inverse: math::Matrix4::identity(),
+    matrix_world_inverse: math::Matrix4::identity(),
+  }
+}
+
+///| `updateProjectionMatrix()`.
+pub fn Camera::update_projection_matrix(self : Camera) -> Unit {
+  match self.kind {
+    Perspective => {
+      let near = self.near
+      let top = near * (math::DEG2RAD * 0.5 * self.fov).tan() / self.zoom
+      let height = 2.0 * top
+      let width = self.aspect * height
+      let left = -0.5 * width
+      self.projection_matrix = math::Matrix4::make_perspective(
+        left,
+        left + width,
+        top,
+        top - height,
+        near,
+        self.far,
+        coordinate_system=self.coordinate_system,
+        reversed_depth=self.reversed_depth,
+      )
+    }
+    Orthographic => {
+      let dx = (self.right - self.left) / (2.0 * self.zoom)
+      let dy = (self.top - self.bottom) / (2.0 * self.zoom)
+      let cx = (self.right + self.left) / 2.0
+      let cy = (self.top + self.bottom) / 2.0
+      self.projection_matrix = math::Matrix4::make_orthographic(
+        cx - dx,
+        cx + dx,
+        cy + dy,
+        cy - dy,
+        self.near,
+        self.far,
+        coordinate_system=self.coordinate_system,
+        reversed_depth=self.reversed_depth,
+      )
+    }
+  }
+  self.projection_matrix_inverse = self.projection_matrix.invert()
+}
+
+///| Namespace for `PerspectiveCamera::new`.
+pub struct PerspectiveCamera {}
+
+///| `new PerspectiveCamera(fov, aspect, near, far)` (fov in degrees).
+pub fn PerspectiveCamera::new(
+  fov~ : Double = 50.0,
+  aspect~ : Double = 1.0,
+  near~ : Double = 0.1,
+  far~ : Double = 2000.0,
+) -> Object3D {
+  let c = new_camera(Perspective)
+  c.fov = fov
+  c.aspect = aspect
+  c.near = near
+  c.far = far
+  c.update_projection_matrix()
+  Object3D::with_kind(CameraNode(c))
+}
+
+///| Namespace for `OrthographicCamera::new`.
+pub struct OrthographicCamera {}
+
+///| `new OrthographicCamera(left, right, top, bottom, near, far)`.
+pub fn OrthographicCamera::new(
+  left~ : Double = -1.0,
+  right~ : Double = 1.0,
+  top~ : Double = 1.0,
+  bottom~ : Double = -1.0,
+  near~ : Double = 0.1,
+  far~ : Double = 2000.0,
+) -> Object3D {
+  let c = new_camera(Orthographic)
+  c.left = left
+  c.right = right
+  c.top = top
+  c.bottom = bottom
+  c.near = near
+  c.far = far
+  c.update_projection_matrix()
+  Object3D::with_kind(CameraNode(c))
+}
+
+///| A light node with all-zero defaults; `lights` builds the concrete kinds.
+pub fn Light::node(kind : LightKind, into color : math::Color, intensity : Double) -> Object3D {
+  let o = Object3D::with_kind(
+    LightNode(Light::{
+      kind,
+      color,
+      intensity,
+      ground_color: math::Color::white(),
+      distance: 0.0,
+      decay: 2.0,
+      angle: math::PI / 3.0,
+      penumbra: 0.0,
+      target: Object3D::new(),
+    }),
+  )
+  o
+}

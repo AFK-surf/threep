@@ -1,0 +1,180 @@
+///| `Raycaster` (mesh triangle picking) and `Clock` (Three.js r187).
+
+import "math"
+
+///| One ray hit (`Intersection`).
+pub struct Intersection {
+  distance : Double
+  point : math::Vector3
+  face_index : Int
+  object : Object3D
+}
+
+///| Casts rays into the scene.
+pub struct Raycaster {
+  mut ray : math::Ray
+  mut near : Double
+  mut far : Double
+  ///| Layer mask (`raycaster.layers`): only objects sharing a layer are tested.
+  mut layers : Int
+}
+
+///|
+pub fn Raycaster::new(origin : math::Vector3, direction : math::Vector3, near~ : Double = 0.0, far~ : Double = 1.0 / 0.0) -> Raycaster {
+  Raycaster::{ ray: math::Ray::new(origin, direction), near, far, layers: 1 }
+}
+
+///| `setFromCamera(coords, camera)`: `coords` in NDC (`[-1, 1]`).
+pub fn Raycaster::set_from_camera(self : Raycaster, coords : math::Vector2, camera : Object3D) -> Unit {
+  let cam = match camera.camera() {
+    Some(c) => c
+    None => return
+  }
+  camera.update_world_matrix(true, false)
+  match cam.kind {
+    Perspective => {
+      let origin = math::Vector3::from_matrix_position(camera.matrix_world)
+      let p = math::Vector3::new(coords.x, coords.y, 0.5)
+      .apply_matrix4(cam.projection_matrix_inverse)
+      .apply_matrix4(camera.matrix_world)
+      self.ray = math::Ray::new(origin, p.sub(origin).normalize())
+    }
+    Orthographic => {
+      // The camera plane's clip depth, `projectionMatrix.elements[14]` (r187), which
+      // holds for both the WebGL and the WebGPU depth convention.
+      let z = cam.projection_matrix.e14
+      let origin = math::Vector3::new(coords.x, coords.y, z)
+      .apply_matrix4(cam.projection_matrix_inverse)
+      .apply_matrix4(camera.matrix_world)
+      let dir = math::Vector3::new(0.0, 0.0, -1.0).transform_direction(camera.matrix_world)
+      self.ray = math::Ray::new(origin, dir)
+    }
+  }
+}
+
+fn vertex(g : BufferGeometry, i : Int) -> math::Vector3 {
+  match g.get_attribute("position") {
+    Some(p) => p.get_vector3(i)
+    None => math::Vector3::zero()
+  }
+}
+
+fn raycast_mesh(self : Raycaster, obj : Object3D, d : Drawable, out : Array[Intersection]) -> Unit {
+  let g = d.geometry
+  if g.bounding_sphere is None {
+    g.compute_bounding_sphere()
+  }
+  if g.bounding_sphere is Some(s) {
+    let ws = s.apply_matrix4(obj.matrix_world)
+    if self.ray.intersect_sphere(ws) is None && !ws.contains_point(self.ray.origin) {
+      return
+    }
+  }
+  let inv = obj.matrix_world.invert()
+  let local = self.ray.apply_matrix4(inv)
+  let side = d.material.side
+  // Mesh.raycast: triangles inside the draw range only.
+  let (start, end) = g.draw_range_in(g.element_count())
+  let mut i = start
+  while i + 2 < end {
+    let f = i / 3
+    let (a, b, c) = match g.get_index() {
+      Some(idx) => (idx.get_index(i), idx.get_index(i + 1), idx.get_index(i + 2))
+      None => (i, i + 1, i + 2)
+    }
+    i += 3
+    let va = vertex(g, a)
+    let vb = vertex(g, b)
+    let vc = vertex(g, c)
+    let hit = match side {
+      BackSide => local.intersect_triangle(vc, vb, va, backface_culling=true)
+      DoubleSide => local.intersect_triangle(va, vb, vc, backface_culling=false)
+      FrontSide => local.intersect_triangle(va, vb, vc, backface_culling=true)
+    }
+    if hit is Some(t) {
+      let point = local.at(t).apply_matrix4(obj.matrix_world)
+      let distance = self.ray.origin.distance_to(point)
+      if distance >= self.near && distance <= self.far {
+        out.push(Intersection::{ distance, point, face_index: f, object: obj })
+      }
+    }
+  }
+}
+
+fn collect(self : Raycaster, obj : Object3D, recursive : Bool, out : Array[Intersection]) -> Unit {
+  if layers_test(obj.layers, self.layers) && obj.kind is Mesh(d) {
+    raycast_mesh(self, obj, d, out)
+  }
+  if recursive {
+    for c in obj.children {
+      collect(self, c, true, out)
+    }
+  }
+}
+
+///| `intersectObject(object, recursive)`: hits sorted nearest first.
+pub fn Raycaster::intersect_object(self : Raycaster, obj : Object3D, recursive~ : Bool = true) -> Array[Intersection] {
+  obj.update_world_matrix(true, true)
+  let out : Array[Intersection] = []
+  collect(self, obj, recursive, out)
+  // Insertion sort by distance (stable, small arrays).
+  let mut i = 1
+  while i < out.length() {
+    let mut j = i
+    while j > 0 && out[j - 1].distance > out[j].distance {
+      out.swap(j - 1, j)
+      j -= 1
+    }
+    i += 1
+  }
+  out
+}
+
+///| `Clock`: elapsed time from a monotonic microsecond clock.
+pub struct Clock {
+  mut running : Bool
+  mut start_us : Int64
+  mut old_us : Int64
+  mut elapsed : Double
+}
+
+///|
+pub fn Clock::new(auto_start~ : Bool = true) -> Clock {
+  let c = Clock::{ running: false, start_us: 0L, old_us: 0L, elapsed: 0.0 }
+  if auto_start {
+    c.start()
+  }
+  c
+}
+
+///|
+pub fn Clock::start(self : Clock) -> Unit {
+  self.start_us = clock_monotonic_us()
+  self.old_us = self.start_us
+  self.elapsed = 0.0
+  self.running = true
+}
+
+///|
+pub fn Clock::stop(self : Clock) -> Unit {
+  let _ = self.get_elapsed_time()
+  self.running = false
+}
+
+///| Seconds since the previous `get_delta` call (`getDelta`).
+pub fn Clock::get_delta(self : Clock) -> Double {
+  if !self.running {
+    return 0.0
+  }
+  let now = clock_monotonic_us()
+  let diff = (now - self.old_us).to_double() / 1000000.0
+  self.old_us = now
+  self.elapsed = self.elapsed + diff
+  diff
+}
+
+///| Seconds since `start` (`getElapsedTime`).
+pub fn Clock::get_elapsed_time(self : Clock) -> Double {
+  let _ = self.get_delta()
+  self.elapsed
+}

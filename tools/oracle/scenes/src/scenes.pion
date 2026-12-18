@@ -1,0 +1,377 @@
+///| The ThreeP twins of `tools/oracle/scenes.mjs`: same objects, parameters and
+///| creation order (creation order decides material ids, which decide the
+///| opaque draw order exactly as in Three.js). Change both files together.
+
+import "threep"
+
+///| One benchmark scene.
+pub struct OracleScene {
+  scene : threep::Object3D
+  camera : threep::Object3D
+  clear : Int
+  tone_mapping : threep::ToneMapping
+}
+
+///| Canvas size of every scene.
+pub let SIZE : Int = 512
+
+///| Scene names in rendering order.
+pub let SCENE_NAMES : Array[String] = [
+  "00_cal_rgb_ramp", "00_cal_single_light", "01_basic_box", "02_transforms_geometries", "03_normal_material",
+  "04_textured_srgb", "05_lambert_multilight", "06_phong_specular", "07_alpha_fog", "08_pbr_direct_tonemap",
+]
+
+fn camera(fov : Double, x : Double, y : Double, z : Double) -> threep::Object3D {
+  let cam = threep::PerspectiveCamera::new(fov~, aspect=1.0, near=0.1, far=100.0)
+  cam.set_position(x, y, z)
+  cam.look_at(threep::Vector3::zero())
+  cam
+}
+
+///| Procedural RGBA8 texture: 8x8-texel checker cells, dark cells carry an RG gradient.
+pub fn checker_data(size : Int) -> Bytes {
+  let data = Bytes::new(size * size * 4)
+  for y in 0..size {
+    for x in 0..size {
+      let i = (y * size + x) * 4
+      let odd = ((x >> 3) + (y >> 3)) & 1
+      if odd == 1 {
+        data[i] = (240).to_byte()
+        data[i + 1] = (236).to_byte()
+        data[i + 2] = (228).to_byte()
+      } else {
+        data[i] = (x * 255 / (size - 1)).to_byte()
+        data[i + 1] = (y * 255 / (size - 1)).to_byte()
+        data[i + 2] = (96).to_byte()
+      }
+      data[i + 3] = (255).to_byte()
+    }
+  }
+  data
+}
+
+fn cal_rgb_ramp() -> OracleScene {
+  let scene = threep::Scene::new()
+  let cam = threep::OrthographicCamera::new(left=-1.0, right=1.0, top=1.0, bottom=-1.0, near=0.1, far=10.0)
+  cam.set_position(0.0, 0.0, 5.0)
+  let quad = fn(color : Int, x : Double, y : Double) {
+    let g = threep::PlaneGeometry::new(width=1.0, height=1.0)
+    let m = threep::Mesh::new(g, threep::MeshBasicMaterial::new(color~))
+    m.set_position(x, y, 0.0)
+    scene.add(m)
+  }
+  quad(0xff0000, -0.5, 0.5)
+  quad(0x00ff00, 0.5, 0.5)
+  quad(0x0000ff, -0.5, -0.5)
+  let ramp = threep::PlaneGeometry::new(width=1.0, height=1.0, width_segments=16, height_segments=1)
+  let colors : Array[Double] = []
+  match ramp.get_attribute("position") {
+    Some(pos) => { for i in 0..pos.count() {
+      let v = pos.get_x(i) + 0.5
+      colors.push(v)
+      colors.push(v)
+      colors.push(v)
+    } }
+    None => ()
+  }
+  ramp.set_attribute("color", threep::BufferAttribute::float32(colors, 3))
+  let rm = threep::Mesh::new(ramp, threep::MeshBasicMaterial::new(vertex_colors=true))
+  rm.set_position(0.5, -0.5, 0.0)
+  scene.add(rm)
+  OracleScene::{ scene, camera: cam, clear: 0x000000, tone_mapping: .NoToneMapping }
+}
+
+fn cal_single_light() -> OracleScene {
+  let scene = threep::Scene::new()
+  let sphere = threep::Mesh::new(
+    threep::SphereGeometry::new(radius=1.0, width_segments=64, height_segments=32),
+    threep::MeshStandardMaterial::new(color=0xffffff, roughness=0.5, metalness=0.0),
+  )
+  scene.add(sphere)
+  let light = threep::DirectionalLight::new(color=0xffffff, intensity=3.0)
+  light.set_position(3.0, 4.0, 5.0)
+  scene.add(light)
+  OracleScene::{ scene, camera: camera(45.0, 0.0, 0.0, 3.2), clear: 0x101010, tone_mapping: .NoToneMapping }
+}
+
+fn basic_box() -> OracleScene {
+  let scene = threep::Scene::new()
+  let bx = threep::Mesh::new(threep::BoxGeometry::new(), threep::MeshBasicMaterial::new(color=0x3388ff))
+  bx.set_rotation_xyz(0.4, 0.7, 0.0)
+  scene.add(bx)
+  let small = threep::Mesh::new(
+    threep::BoxGeometry::new(width=0.4, height=0.4, depth=0.4),
+    threep::MeshBasicMaterial::new(color=0xffaa22),
+  )
+  small.set_position(0.9, 0.6, -0.4)
+  small.set_rotation_xyz(0.2, -0.5, 0.3)
+  scene.add(small)
+  OracleScene::{ scene, camera: camera(50.0, 2.0, 2.0, 3.0), clear: 0x202830, tone_mapping: .NoToneMapping }
+}
+
+fn transforms_geometries() -> OracleScene {
+  let scene = threep::Scene::new()
+  let root = threep::Group::new()
+  root.set_position(0.0, -0.2, 0.0)
+  root.set_rotation_xyz(0.0, 0.3, 0.0)
+  scene.add(root)
+  let plane = threep::PlaneGeometry::new(width=4.0, height=4.0, width_segments=4, height_segments=4)
+  let colors : Array[Double] = []
+  match plane.get_attribute("position") {
+    Some(pos) => { for i in 0..pos.count() {
+      colors.push((pos.get_x(i) + 2.0) / 4.0)
+      colors.push(0.35)
+      colors.push((pos.get_y(i) + 2.0) / 4.0)
+    } }
+    None => ()
+  }
+  plane.set_attribute("color", threep::BufferAttribute::float32(colors, 3))
+  let ground = threep::Mesh::new(plane, threep::MeshBasicMaterial::new(vertex_colors=true))
+  ground.set_rotation_xyz(-threep::PI / 2.0, 0.0, 0.0)
+  ground.set_position(0.0, -0.5, 0.0)
+  root.add(ground)
+  let sphere = threep::Mesh::new(
+    threep::SphereGeometry::new(radius=0.5, width_segments=32, height_segments=16),
+    threep::MeshBasicMaterial::new(color=0xe04040),
+  )
+  sphere.set_position(-1.2, 0.0, 0.0)
+  sphere.set_scale(1.0, 0.8, 1.0)
+  root.add(sphere)
+  let torus = threep::Mesh::new(
+    threep::TorusGeometry::new(radius=0.4, tube=0.15, radial_segments=16, tubular_segments=48),
+    threep::MeshBasicMaterial::new(color=0x40c060),
+  )
+  torus.set_quaternion(threep::Quaternion::from_axis_angle(threep::Vector3::new(1.0, 1.0, 0.0).normalize(), 0.8))
+  root.add(torus)
+  let cyl = threep::Mesh::new(
+    threep::CylinderGeometry::new(radius_top=0.3, radius_bottom=0.3, height=0.8, radial_segments=24),
+    threep::MeshBasicMaterial::new(color=0x4060e0),
+  )
+  cyl.set_position(1.2, 0.0, 0.0)
+  cyl.set_rotation(threep::Euler::new(0.3, 0.5, 0.1, order=.YXZ))
+  cyl.set_scale(1.0, 1.2, 1.0)
+  root.add(cyl)
+  let sub = threep::Group::new()
+  sub.set_position(0.0, 0.0, -1.2)
+  sub.set_scale(0.8, 0.8, 0.8)
+  root.add(sub)
+  let cone = threep::Mesh::new(
+    threep::ConeGeometry::new(radius=0.4, height=0.9, radial_segments=24),
+    threep::MeshBasicMaterial::new(color=0xd0a020),
+  )
+  cone.set_rotation_xyz(0.0, 0.0, 0.2)
+  sub.add(cone)
+  OracleScene::{ scene, camera: camera(50.0, 0.0, 2.5, 4.5), clear: 0x181818, tone_mapping: .NoToneMapping }
+}
+
+fn normal_material() -> OracleScene {
+  let scene = threep::Scene::new()
+  let add = fn(geo : threep::BufferGeometry, x : Double, y : Double, flat : Bool, rx : Double, ry : Double) {
+    let m = threep::Mesh::new(geo, threep::MeshNormalMaterial::new(flat_shading=flat))
+    m.set_position(x, y, 0.0)
+    m.set_rotation_xyz(rx, ry, 0.0)
+    scene.add(m)
+  }
+  add(threep::SphereGeometry::new(radius=0.7, width_segments=48, height_segments=24), -1.1, -0.4, false, 0.0, 0.0)
+  add(
+    threep::TorusKnotGeometry::new(radius=0.45, tube=0.15, tubular_segments=128, radial_segments=16),
+    0.0,
+    -0.4,
+    false,
+    0.3,
+    0.2,
+  )
+  add(threep::BoxGeometry::new(width=0.9, height=0.9, depth=0.9), 1.1, -0.4, false, 0.5, 0.6)
+  add(threep::IcosahedronGeometry::new(radius=0.6, detail=1), -0.6, 0.9, true, 0.0, 0.0)
+  add(threep::SphereGeometry::new(radius=0.55, width_segments=16, height_segments=8), 0.6, 0.9, true, 0.2, 0.3)
+  OracleScene::{ scene, camera: camera(50.0, 0.0, 0.0, 4.2), clear: 0x000000, tone_mapping: .NoToneMapping }
+}
+
+fn textured_srgb() -> OracleScene {
+  let scene = threep::Scene::new()
+  let tex = threep::DataTexture::new(checker_data(64), 64, 64)
+  tex.color_space = .SRGB
+  tex.wrap_s = .Repeat
+  tex.wrap_t = .Repeat
+  tex.mag_filter = .Linear
+  tex.min_filter = .Linear
+  tex.repeat = threep::Vector2::new(2.0, 2.0)
+  tex.offset = threep::Vector2::new(0.25, 0.1)
+  tex.needs_update()
+  let plane = threep::Mesh::new(threep::PlaneGeometry::new(width=3.0, height=3.0), threep::MeshBasicMaterial::new(map=tex))
+  plane.set_rotation_xyz(-0.6, 0.0, 0.0)
+  plane.set_position(-0.4, -0.2, 0.0)
+  scene.add(plane)
+  let tex2 = threep::DataTexture::new(checker_data(64), 64, 64)
+  tex2.color_space = .SRGB
+  tex2.mag_filter = .Nearest
+  tex2.min_filter = .Nearest
+  tex2.rotation = 0.3
+  tex2.center = threep::Vector2::new(0.5, 0.5)
+  tex2.needs_update()
+  let bx = threep::Mesh::new(
+    threep::BoxGeometry::new(width=0.9, height=0.9, depth=0.9),
+    threep::MeshBasicMaterial::new(map=tex2, color=0xffeedd),
+  )
+  bx.set_position(1.0, 0.7, 0.5)
+  bx.set_rotation_xyz(0.4, 0.6, 0.0)
+  scene.add(bx)
+  OracleScene::{ scene, camera: camera(50.0, 0.0, 0.5, 3.6), clear: 0x101418, tone_mapping: .NoToneMapping }
+}
+
+fn lambert_multilight() -> OracleScene {
+  let scene = threep::Scene::new()
+  let ground = threep::Mesh::new(
+    threep::PlaneGeometry::new(width=6.0, height=6.0),
+    threep::MeshLambertMaterial::new(color=0x888888),
+  )
+  ground.set_rotation_xyz(-threep::PI / 2.0, 0.0, 0.0)
+  ground.set_position(0.0, -0.6, 0.0)
+  scene.add(ground)
+  let sphere = threep::Mesh::new(
+    threep::SphereGeometry::new(radius=0.6, width_segments=48, height_segments=24),
+    threep::MeshLambertMaterial::new(color=0xffffff),
+  )
+  sphere.set_position(-0.9, 0.0, 0.0)
+  scene.add(sphere)
+  let bx = threep::Mesh::new(
+    threep::BoxGeometry::new(width=0.9, height=0.9, depth=0.9),
+    threep::MeshLambertMaterial::new(color=0xff8844, emissive=0x110000),
+  )
+  bx.set_position(0.9, -0.15, 0.0)
+  bx.set_rotation_xyz(0.0, 0.5, 0.0)
+  scene.add(bx)
+  let torus = threep::Mesh::new(
+    threep::TorusGeometry::new(radius=0.5, tube=0.18, radial_segments=24, tubular_segments=64),
+    threep::MeshLambertMaterial::new(color=0x44aaff),
+  )
+  torus.set_position(0.0, 0.2, -1.2)
+  scene.add(torus)
+  scene.add(threep::AmbientLight::new(color=0x404040, intensity=0.5))
+  scene.add(threep::HemisphereLight::new(sky_color=0x88aaff, ground_color=0x443322, intensity=0.6))
+  let dir = threep::DirectionalLight::new(color=0xffffff, intensity=1.5)
+  dir.set_position(3.0, 5.0, 2.0)
+  scene.add(dir)
+  let point = threep::PointLight::new(color=0xff6633, intensity=8.0, distance=0.0, decay=2.0)
+  point.set_position(0.0, 1.2, 1.2)
+  scene.add(point)
+  let spot = threep::SpotLight::new(color=0x66ff66, intensity=20.0, distance=0.0, angle=0.5, penumbra=0.3, decay=2.0)
+  spot.set_position(-2.0, 3.0, 1.0)
+  scene.add(spot)
+  OracleScene::{ scene, camera: camera(50.0, 0.0, 2.0, 5.0), clear: 0x000000, tone_mapping: .NoToneMapping }
+}
+
+fn phong_specular() -> OracleScene {
+  let scene = threep::Scene::new()
+  let ground = threep::Mesh::new(
+    threep::PlaneGeometry::new(width=8.0, height=8.0),
+    threep::MeshPhongMaterial::new(color=0x606060, shininess=10.0),
+  )
+  ground.set_rotation_xyz(-threep::PI / 2.0, 0.0, 0.0)
+  ground.set_position(0.0, -0.7, 0.0)
+  scene.add(ground)
+  let params : Array[(Double, Int, Int, Double, Int)] = [
+    (-1.3, 0x2266cc, 0xffffff, 5.0, 0x000000),
+    (0.0, 0xcc3322, 0x888888, 30.0, 0x000000),
+    (1.3, 0x22aa44, 0xffffff, 200.0, 0x220022),
+  ]
+  for p in params {
+    let m = threep::Mesh::new(
+      threep::SphereGeometry::new(radius=0.6, width_segments=48, height_segments=24),
+      threep::MeshPhongMaterial::new(color=p.1, specular=p.2, shininess=p.3, emissive=p.4),
+    )
+    m.set_position(p.0, 0.0, 0.0)
+    scene.add(m)
+  }
+  scene.add(threep::AmbientLight::new(color=0xffffff, intensity=0.3))
+  let dir = threep::DirectionalLight::new(color=0xffffff, intensity=1.2)
+  dir.set_position(-2.0, 4.0, 3.0)
+  scene.add(dir)
+  let point = threep::PointLight::new(color=0xffffff, intensity=6.0, distance=0.0, decay=2.0)
+  point.set_position(1.5, 1.5, 2.0)
+  scene.add(point)
+  OracleScene::{ scene, camera: camera(50.0, 0.0, 1.2, 4.5), clear: 0x000000, tone_mapping: .NoToneMapping }
+}
+
+fn alpha_fog() -> OracleScene {
+  let scene = threep::Scene::new()
+  scene.set_background(color=0x334455)
+  scene.set_fog(fog=threep::Fog::exp2(0x334455, 0.12))
+  let ground = threep::Mesh::new(
+    threep::PlaneGeometry::new(width=12.0, height=12.0),
+    threep::MeshBasicMaterial::new(color=0x88aa66),
+  )
+  ground.set_rotation_xyz(-threep::PI / 2.0, 0.0, 0.0)
+  ground.set_position(0.0, -1.0, 0.0)
+  scene.add(ground)
+  let pillar = threep::Mesh::new(
+    threep::BoxGeometry::new(width=0.5, height=2.0, depth=0.5),
+    threep::MeshBasicMaterial::new(color=0xdddddd),
+  )
+  pillar.set_position(1.6, 0.0, -3.0)
+  scene.add(pillar)
+  let s1 = threep::Mesh::new(
+    threep::SphereGeometry::new(radius=0.6, width_segments=32, height_segments=16),
+    threep::MeshBasicMaterial::new(color=0xff4444, transparent=true, opacity=0.5),
+  )
+  s1.set_position(-0.8, 0.0, 0.0)
+  scene.add(s1)
+  let s2 = threep::Mesh::new(
+    threep::SphereGeometry::new(radius=0.6, width_segments=32, height_segments=16),
+    threep::MeshBasicMaterial::new(color=0x4488ff, transparent=true, opacity=0.6),
+  )
+  s2.set_position(0.2, 0.1, -1.5)
+  scene.add(s2)
+  let add = threep::Mesh::new(
+    threep::PlaneGeometry::new(width=1.4, height=1.4),
+    threep::MeshBasicMaterial::new(color=0x886622, transparent=true, opacity=0.8, blending=.AdditiveBlending, depth_write=false),
+  )
+  add.set_position(0.6, 0.3, 0.8)
+  scene.add(add)
+  let bx = threep::Mesh::new(
+    threep::BoxGeometry::new(width=0.9, height=0.9, depth=0.9),
+    threep::MeshBasicMaterial::new(color=0x44ff88, transparent=true, opacity=0.4, side=.DoubleSide),
+  )
+  bx.set_position(-0.2, -0.3, 1.6)
+  bx.set_rotation_xyz(0.5, 0.7, 0.0)
+  scene.add(bx)
+  OracleScene::{ scene, camera: camera(50.0, 0.0, 1.0, 6.0), clear: 0x000000, tone_mapping: .NoToneMapping }
+}
+
+fn pbr_direct_tonemap() -> OracleScene {
+  let scene = threep::Scene::new()
+  let geo = threep::SphereGeometry::new(radius=0.35, width_segments=48, height_segments=24)
+  let roughness = [0.15, 0.5, 0.9]
+  for row in 0..3 {
+    for col in 0..5 {
+      let m = threep::Mesh::new(
+        geo,
+        threep::MeshStandardMaterial::new(color=0xcc8844, metalness=col.to_double() / 4.0, roughness=roughness[row]),
+      )
+      m.set_position((col - 2).to_double() * 0.85, (1 - row).to_double() * 0.85, 0.0)
+      scene.add(m)
+    }
+  }
+  let dir = threep::DirectionalLight::new(color=0xffffff, intensity=2.5)
+  dir.set_position(2.0, 3.0, 4.0)
+  scene.add(dir)
+  scene.add(threep::HemisphereLight::new(sky_color=0xbbddff, ground_color=0x332211, intensity=1.0))
+  OracleScene::{ scene, camera: camera(45.0, 0.0, 0.0, 6.0), clear: 0x202020, tone_mapping: .ACESFilmicToneMapping }
+}
+
+///| Builds the scene called `name`.
+pub fn build(name : String) -> Option[OracleScene] {
+  match name {
+    "00_cal_rgb_ramp" => Some(cal_rgb_ramp())
+    "00_cal_single_light" => Some(cal_single_light())
+    "01_basic_box" => Some(basic_box())
+    "02_transforms_geometries" => Some(transforms_geometries())
+    "03_normal_material" => Some(normal_material())
+    "04_textured_srgb" => Some(textured_srgb())
+    "05_lambert_multilight" => Some(lambert_multilight())
+    "06_phong_specular" => Some(phong_specular())
+    "07_alpha_fog" => Some(alpha_fog())
+    "08_pbr_direct_tonemap" => Some(pbr_direct_tonemap())
+    _ => None
+  }
+}

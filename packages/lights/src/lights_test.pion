@@ -1,0 +1,97 @@
+import "math"
+import "core"
+
+fn near(a : Double, b : Double, what : String) -> Unit {
+  // NaN compares false with everything: reject it explicitly on either side.
+  if a.is_nan() || b.is_nan() {
+    panic("\{what}: NaN (got \{a}, want \{b})")
+  }
+  if (a - b).abs() > 1.0e-12 * (1.0).max(b.abs()) {
+    panic("\{what}: got \{a}, want \{b}")
+  }
+}
+
+///| `getDistanceAttenuation` from `lights_pars_begin` (CPU reference of the shader formula, for these tests).
+fn distance_attenuation(light_distance : Double, cutoff_distance : Double, decay_exponent : Double) -> Double {
+  let mut falloff = 1.0 / light_distance.pow(decay_exponent).max(0.01)
+  if cutoff_distance > 0.0 {
+    let t = math::clamp(1.0 - (light_distance / cutoff_distance).pow(4.0), 0.0, 1.0)
+    falloff *= t * t
+  }
+  falloff
+}
+
+///| `getSpotAttenuation` from `lights_pars_begin`.
+fn spot_attenuation(cone_cosine : Double, penumbra_cosine : Double, angle_cosine : Double) -> Double {
+  // GLSL smoothstep(edge0, edge1, x); equal edges (penumbra 0) degrade to a step instead of 0 / 0.
+  if penumbra_cosine == cone_cosine {
+    return if angle_cosine >= cone_cosine { 1.0 } else { 0.0 }
+  }
+  let t = math::clamp((angle_cosine - cone_cosine) / (penumbra_cosine - cone_cosine), 0.0, 1.0)
+  t * t * (3.0 - 2.0 * t)
+}
+
+test "light state follows WebGLLights" {
+  let scene = core::Scene::new()
+  let amb = AmbientLight::new(color=0x404040, intensity=0.5)
+  let dir = DirectionalLight::new(intensity=1.5)
+  dir.set_position(3.0, 5.0, 2.0)
+  let point = PointLight::new(color=0xff6633, intensity=8.0)
+  point.set_position(0.0, 1.2, 1.2)
+  let spot = SpotLight::new(intensity=20.0, angle=0.5, penumbra=0.3)
+  spot.set_position(-2.0, 3.0, 1.0)
+  let hemi = HemisphereLight::new(sky_color=0x88aaff, ground_color=0x443322, intensity=0.6)
+  for l in [amb, dir, point, spot, hemi] {
+    scene.add(l)
+  }
+  scene.update_matrix_world()
+  let s = setup_lights([amb, dir, point, spot, hemi], math::Matrix4::identity())
+  near(s.ambient.r, math::Color::from_hex(0x404040).r * 0.5, "ambient")
+  let d = math::Vector3::new(3.0, 5.0, 2.0).normalize()
+  near(s.directional[0].direction.x, d.x, "dir x")
+  near(s.directional[0].color.g, 1.5, "dir color")
+  near(s.point[0].position.y, 1.2, "point position")
+  near(s.point[0].decay, 2.0, "point decay")
+  near(s.spot[0].cone_cos, (0.5).cos(), "cone")
+  near(s.spot[0].penumbra_cos, (0.5 * 0.7).cos(), "penumbra")
+  near(s.hemi[0].direction.y, 1.0, "hemi up")
+  near(s.hemi[0].ground_color.r, math::Color::from_hex(0x443322).r * 0.6, "ground")
+  // View space: a camera at +Z sees a light at the origin at z = -5.
+  let view = math::Matrix4::make_translation(0.0, 0.0, -5.0)
+  let s2 = setup_lights([point], view)
+  near(s2.point[0].position.z, -3.8, "view space")
+}
+
+test "physical attenuation formulas" {
+  near(distance_attenuation(2.0, 0.0, 2.0), 0.25, "inverse square")
+  near(distance_attenuation(0.05, 0.0, 2.0), 100.0, "clamped near")
+  near(distance_attenuation(1.0, 2.0, 2.0), (1.0 - 1.0 / 16.0) * (1.0 - 1.0 / 16.0), "cutoff")
+  near(distance_attenuation(3.0, 2.0, 2.0), 0.0, "beyond cutoff")
+  near(spot_attenuation(0.8, 0.9, 1.0), 1.0, "inside")
+  near(spot_attenuation(0.8, 0.9, 0.5), 0.0, "outside")
+  near(spot_attenuation(0.8, 0.9, 0.85), 0.5, "edge")
+}
+
+test "nan poisoning: zero-distance lights and coincident targets" {
+  // A light exactly at the shaded point: attenuation is clamped, not infinite.
+  let a = distance_attenuation(0.0, 0.0, 2.0)
+  if !a.is_finite() {
+    panic("zero distance")
+  }
+  if distance_attenuation(0.0, 0.0, 0.0).is_nan() {
+    panic("decay 0 at distance 0")
+  }
+  // Light at its own target: direction is zero, never NaN.
+  let dir = DirectionalLight::new()
+  dir.set_position(0.0, 0.0, 0.0)
+  dir.update_matrix_world()
+  let s = setup_lights([dir], math::Matrix4::identity())
+  if !s.directional[0].direction.is_finite() {
+    panic("direction NaN")
+  }
+  // Penumbra 1 / angle 0 spot: cone == penumbra cosine; smoothstep must not divide 0 / 0 into NaN.
+  let v = spot_attenuation(1.0, 1.0, 0.5)
+  if v.is_nan() || spot_attenuation(0.9, 0.9, 0.9) != 1.0 {
+    panic("spot NaN")
+  }
+}

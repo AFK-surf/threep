@@ -1,0 +1,17 @@
+[package]
+name = "renderer"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+math = { workspace = true }
+core = { workspace = true }
+textures = { workspace = true }
+materials = { workspace = true }
+lights = { workspace = true }
+shaders = { workspace = true }
+gpu = { workspace = true }
+png = { workspace = true }
+
+[dev-dependencies]
+geometries = { workspace = true }

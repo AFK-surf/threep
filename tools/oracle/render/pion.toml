@@ -1,0 +1,8 @@
+[package]
+name = "oracle_render"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+oracle_scenes = { workspace = true }
+renderer = { workspace = true }

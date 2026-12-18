@@ -1,0 +1,500 @@
+///| Materials (Three.js r187). One `Material` reference type carries the common
+///| `Material` properties plus the properties of each concrete material kind;
+///| `MeshBasicMaterial::new(...)` etc. build it with that kind's defaults.
+
+import "math"
+import "textures"
+
+///|
+pub enum Side {
+  FrontSide
+  BackSide
+  DoubleSide
+}
+
+///|
+pub fn Side::eq(self : Side, o : Side) -> Bool {
+  self.to_int() == o.to_int()
+}
+
+///|
+pub fn Side::to_int(self : Side) -> Int {
+  match self {
+    FrontSide => 0
+    BackSide => 1
+    DoubleSide => 2
+  }
+}
+
+///|
+pub enum Blending {
+  NoBlending
+  NormalBlending
+  AdditiveBlending
+  SubtractiveBlending
+  MultiplyBlending
+}
+
+///|
+pub fn Blending::to_int(self : Blending) -> Int {
+  match self {
+    NoBlending => 0
+    NormalBlending => 1
+    AdditiveBlending => 2
+    SubtractiveBlending => 3
+    MultiplyBlending => 4
+  }
+}
+
+///| Renderer tone mapping curves (`renderer.toneMapping`).
+pub enum ToneMapping {
+  NoToneMapping
+  LinearToneMapping
+  ReinhardToneMapping
+  CineonToneMapping
+  ACESFilmicToneMapping
+  AgXToneMapping
+  NeutralToneMapping
+}
+
+///|
+pub fn ToneMapping::to_int(self : ToneMapping) -> Int {
+  match self {
+    NoToneMapping => 0
+    LinearToneMapping => 1
+    ReinhardToneMapping => 2
+    CineonToneMapping => 3
+    ACESFilmicToneMapping => 4
+    AgXToneMapping => 5
+    NeutralToneMapping => 6
+  }
+}
+
+///| `MeshDepthMaterial.depthPacking`.
+pub enum DepthPacking {
+  BasicDepthPacking
+  RGBADepthPacking
+}
+
+///|
+pub enum DepthFunc {
+  NeverDepth
+  AlwaysDepth
+  LessDepth
+  LessEqualDepth
+  EqualDepth
+  GreaterEqualDepth
+  GreaterDepth
+  NotEqualDepth
+}
+
+///| Concrete material kind (selects the shader program).
+pub enum MaterialKind {
+  Basic
+  Normal
+  Depth
+  Lambert
+  Phong
+  Standard
+  LineBasic
+  Points
+}
+
+///|
+pub fn MaterialKind::to_int(self : MaterialKind) -> Int {
+  match self {
+    Basic => 0
+    Normal => 1
+    Depth => 2
+    Lambert => 3
+    Phong => 4
+    Standard => 5
+    LineBasic => 6
+    Points => 7
+  }
+}
+
+///| Three.js `type` string.
+pub fn MaterialKind::type_name(self : MaterialKind) -> String {
+  match self {
+    Basic => "MeshBasicMaterial"
+    Normal => "MeshNormalMaterial"
+    Depth => "MeshDepthMaterial"
+    Lambert => "MeshLambertMaterial"
+    Phong => "MeshPhongMaterial"
+    Standard => "MeshStandardMaterial"
+    LineBasic => "LineBasicMaterial"
+    Points => "PointsMaterial"
+  }
+}
+
+///| Whether the material is lit by scene lights.
+pub fn MaterialKind::is_lit(self : MaterialKind) -> Bool {
+  match self {
+    Lambert | Phong | Standard => true
+    _ => false
+  }
+}
+
+let NEXT_MATERIAL_ID : AtomicInt = AtomicInt::new(0)
+
+///| A material. Fields that a kind does not use are ignored by that kind's shader.
+pub struct Material {
+  id : Int
+  kind : MaterialKind
+  mut name : String
+  // Material
+  mut side : Side
+  mut blending : Blending
+  mut opacity : Double
+  mut transparent : Bool
+  mut alpha_test : Double
+  mut depth_test : Bool
+  mut depth_write : Bool
+  mut depth_func : DepthFunc
+  mut color_write : Bool
+  mut visible : Bool
+  mut tone_mapped : Bool
+  mut premultiplied_alpha : Bool
+  mut force_single_pass : Bool
+  mut polygon_offset : Bool
+  mut polygon_offset_factor : Double
+  mut polygon_offset_units : Double
+  mut vertex_colors : Bool
+  mut fog : Bool
+  // kinds
+  mut color : math::Color
+  mut map : Option[textures::Texture]
+  mut emissive : math::Color
+  mut emissive_intensity : Double
+  mut specular : math::Color
+  mut shininess : Double
+  mut roughness : Double
+  mut metalness : Double
+  mut flat_shading : Bool
+  mut wireframe : Bool
+  mut depth_packing : DepthPacking
+  mut linewidth : Double
+  mut size : Double
+  mut size_attenuation : Bool
+  ///| Bumped by `needs_update()` when a property that changes the program is edited.
+  mut version : Int
+}
+
+fn base(kind : MaterialKind) -> Material {
+  Material::{
+    id: NEXT_MATERIAL_ID.fetch_add(1),
+    kind,
+    name: "",
+    side: FrontSide,
+    blending: NormalBlending,
+    opacity: 1.0,
+    transparent: false,
+    alpha_test: 0.0,
+    depth_test: true,
+    depth_write: true,
+    depth_func: LessEqualDepth,
+    color_write: true,
+    visible: true,
+    tone_mapped: true,
+    premultiplied_alpha: false,
+    force_single_pass: false,
+    polygon_offset: false,
+    polygon_offset_factor: 0.0,
+    polygon_offset_units: 0.0,
+    vertex_colors: false,
+    fog: false,
+    color: math::Color::white(),
+    map: None,
+    emissive: math::Color::black(),
+    emissive_intensity: 1.0,
+    specular: math::Color::from_hex(0x111111),
+    shininess: 30.0,
+    roughness: 1.0,
+    metalness: 0.0,
+    flat_shading: false,
+    wireframe: false,
+    depth_packing: BasicDepthPacking,
+    linewidth: 1.0,
+    size: 1.0,
+    size_attenuation: true,
+    version: 0,
+  }
+}
+
+fn apply_common(
+  m : Material,
+  opacity : Option[Double],
+  transparent : Option[Bool],
+  side : Option[Side],
+  blending : Option[Blending],
+  depth_test : Option[Bool],
+  depth_write : Option[Bool],
+  alpha_test : Option[Double],
+) -> Material {
+  if opacity is Some(v) {
+    m.opacity = v
+  }
+  if transparent is Some(v) {
+    m.transparent = v
+  }
+  if side is Some(v) {
+    m.side = v
+  }
+  if blending is Some(v) {
+    m.blending = v
+  }
+  if depth_test is Some(v) {
+    m.depth_test = v
+  }
+  if depth_write is Some(v) {
+    m.depth_write = v
+  }
+  if alpha_test is Some(v) {
+    m.alpha_test = v
+  }
+  m
+}
+
+///| Namespace for `MeshBasicMaterial::new`.
+pub struct MeshBasicMaterial {}
+
+///| Unlit color / texture material. `color` takes a `Color` or an sRGB hex `Int`.
+pub fn MeshBasicMaterial::new(
+  into color? : math::Color,
+  map? : textures::Texture,
+  vertex_colors? : Bool,
+  opacity? : Double,
+  transparent? : Bool,
+  side? : Side,
+  blending? : Blending,
+  depth_test? : Bool,
+  depth_write? : Bool,
+  alpha_test? : Double,
+  wireframe? : Bool,
+  fog? : Bool,
+  tone_mapped? : Bool,
+) -> Material {
+  let m = base(Basic)
+  m.fog = fog.unwrap_or(true)
+  if color is Some(c) {
+    m.color = c
+  }
+  m.map = map
+  m.vertex_colors = vertex_colors.unwrap_or(false)
+  m.wireframe = wireframe.unwrap_or(false)
+  m.tone_mapped = tone_mapped.unwrap_or(true)
+  apply_common(m, opacity, transparent, side, blending, depth_test, depth_write, alpha_test)
+}
+
+///| Namespace for `MeshNormalMaterial::new`.
+pub struct MeshNormalMaterial {}
+
+///| View-space normals packed to RGB.
+pub fn MeshNormalMaterial::new(
+  flat_shading? : Bool,
+  opacity? : Double,
+  transparent? : Bool,
+  side? : Side,
+  wireframe? : Bool,
+) -> Material {
+  let m = base(Normal)
+  m.flat_shading = flat_shading.unwrap_or(false)
+  m.wireframe = wireframe.unwrap_or(false)
+  apply_common(m, opacity, transparent, side, None, None, None, None)
+}
+
+///| Namespace for `MeshDepthMaterial::new`.
+pub struct MeshDepthMaterial {}
+
+///| Fragment depth as gray (`BasicDepthPacking`) or packed into RGBA.
+pub fn MeshDepthMaterial::new(depth_packing? : DepthPacking, side? : Side, wireframe? : Bool) -> Material {
+  let m = base(Depth)
+  m.depth_packing = depth_packing.unwrap_or(BasicDepthPacking)
+  m.wireframe = wireframe.unwrap_or(false)
+  apply_common(m, None, None, side, None, None, None, None)
+}
+
+///| Namespace for `MeshLambertMaterial::new`.
+pub struct MeshLambertMaterial {}
+
+///| Lambertian diffuse material.
+pub fn MeshLambertMaterial::new(
+  into color? : math::Color,
+  into emissive? : math::Color,
+  emissive_intensity? : Double,
+  map? : textures::Texture,
+  vertex_colors? : Bool,
+  flat_shading? : Bool,
+  opacity? : Double,
+  transparent? : Bool,
+  side? : Side,
+  blending? : Blending,
+  fog? : Bool,
+  wireframe? : Bool,
+) -> Material {
+  let m = base(Lambert)
+  m.fog = fog.unwrap_or(true)
+  if color is Some(c) {
+    m.color = c
+  }
+  if emissive is Some(c) {
+    m.emissive = c
+  }
+  m.emissive_intensity = emissive_intensity.unwrap_or(1.0)
+  m.map = map
+  m.vertex_colors = vertex_colors.unwrap_or(false)
+  m.flat_shading = flat_shading.unwrap_or(false)
+  m.wireframe = wireframe.unwrap_or(false)
+  apply_common(m, opacity, transparent, side, blending, None, None, None)
+}
+
+///| Namespace for `MeshPhongMaterial::new`.
+pub struct MeshPhongMaterial {}
+
+///| Blinn-Phong material.
+pub fn MeshPhongMaterial::new(
+  into color? : math::Color,
+  into specular? : math::Color,
+  shininess? : Double,
+  into emissive? : math::Color,
+  emissive_intensity? : Double,
+  map? : textures::Texture,
+  vertex_colors? : Bool,
+  flat_shading? : Bool,
+  opacity? : Double,
+  transparent? : Bool,
+  side? : Side,
+  blending? : Blending,
+  fog? : Bool,
+  wireframe? : Bool,
+) -> Material {
+  let m = base(Phong)
+  m.fog = fog.unwrap_or(true)
+  if color is Some(c) {
+    m.color = c
+  }
+  if specular is Some(c) {
+    m.specular = c
+  }
+  m.shininess = shininess.unwrap_or(30.0)
+  if emissive is Some(c) {
+    m.emissive = c
+  }
+  m.emissive_intensity = emissive_intensity.unwrap_or(1.0)
+  m.map = map
+  m.vertex_colors = vertex_colors.unwrap_or(false)
+  m.flat_shading = flat_shading.unwrap_or(false)
+  m.wireframe = wireframe.unwrap_or(false)
+  apply_common(m, opacity, transparent, side, blending, None, None, None)
+}
+
+///| Namespace for `MeshStandardMaterial::new`.
+pub struct MeshStandardMaterial {}
+
+///| Metallic-roughness PBR material.
+pub fn MeshStandardMaterial::new(
+  into color? : math::Color,
+  roughness? : Double,
+  metalness? : Double,
+  into emissive? : math::Color,
+  emissive_intensity? : Double,
+  map? : textures::Texture,
+  vertex_colors? : Bool,
+  flat_shading? : Bool,
+  opacity? : Double,
+  transparent? : Bool,
+  side? : Side,
+  blending? : Blending,
+  fog? : Bool,
+  wireframe? : Bool,
+) -> Material {
+  let m = base(Standard)
+  m.fog = fog.unwrap_or(true)
+  if color is Some(c) {
+    m.color = c
+  }
+  m.roughness = roughness.unwrap_or(1.0)
+  m.metalness = metalness.unwrap_or(0.0)
+  if emissive is Some(c) {
+    m.emissive = c
+  }
+  m.emissive_intensity = emissive_intensity.unwrap_or(1.0)
+  m.map = map
+  m.vertex_colors = vertex_colors.unwrap_or(false)
+  m.flat_shading = flat_shading.unwrap_or(false)
+  m.wireframe = wireframe.unwrap_or(false)
+  apply_common(m, opacity, transparent, side, blending, None, None, None)
+}
+
+///| Namespace for `LineBasicMaterial::new`.
+pub struct LineBasicMaterial {}
+
+///| Unlit line material.
+pub fn LineBasicMaterial::new(
+  into color? : math::Color,
+  linewidth? : Double,
+  vertex_colors? : Bool,
+  opacity? : Double,
+  transparent? : Bool,
+  fog? : Bool,
+) -> Material {
+  let m = base(LineBasic)
+  m.fog = fog.unwrap_or(true)
+  if color is Some(c) {
+    m.color = c
+  }
+  m.linewidth = linewidth.unwrap_or(1.0)
+  m.vertex_colors = vertex_colors.unwrap_or(false)
+  apply_common(m, opacity, transparent, None, None, None, None, None)
+}
+
+///| Namespace for `PointsMaterial::new`.
+pub struct PointsMaterial {}
+
+///| Unlit point sprite material.
+pub fn PointsMaterial::new(
+  into color? : math::Color,
+  size? : Double,
+  size_attenuation? : Bool,
+  map? : textures::Texture,
+  vertex_colors? : Bool,
+  opacity? : Double,
+  transparent? : Bool,
+  fog? : Bool,
+) -> Material {
+  let m = base(Points)
+  m.fog = fog.unwrap_or(true)
+  if color is Some(c) {
+    m.color = c
+  }
+  m.size = size.unwrap_or(1.0)
+  m.size_attenuation = size_attenuation.unwrap_or(true)
+  m.map = map
+  m.vertex_colors = vertex_colors.unwrap_or(false)
+  apply_common(m, opacity, transparent, None, None, None, None, None)
+}
+
+///| Marks the material for a program / state refresh (`material.needsUpdate = true`).
+pub fn Material::needs_update(self : Material) -> Unit {
+  self.version = self.version + 1
+}
+
+///| Whether the renderer draws it in the transparent (back-to-front) list.
+pub fn Material::is_transparent(self : Material) -> Bool {
+  self.transparent
+}
+
+///|
+pub fn DepthFunc::to_int(self : DepthFunc) -> Int {
+  match self {
+    NeverDepth => 0
+    AlwaysDepth => 1
+    LessDepth => 2
+    LessEqualDepth => 3
+    EqualDepth => 4
+    GreaterEqualDepth => 5
+    GreaterDepth => 6
+    NotEqualDepth => 7
+  }
+}

@@ -1,0 +1,117 @@
+///| ThreeP facade: `import "threep"` and write Three.js-style code (`threep::Scene::new()`,
+///| `threep::Mesh::new(...)`, `threep::PerspectiveCamera::new(...)`, ...).
+
+import "math"
+import "core"
+import "geometries"
+import "textures"
+import "materials"
+import "lights"
+import "renderer"
+
+pub use math::Vector2
+pub use math::Vector3
+pub use math::Vector4
+pub use math::Matrix3
+pub use math::Matrix4
+pub use math::Quaternion
+pub use math::Euler
+pub use math::EulerOrder
+pub use math::Color
+pub use math::ColorSpace
+pub use math::Box3
+pub use math::Sphere
+pub use math::Plane
+pub use math::Frustum
+pub use math::Ray
+pub use math::CoordinateSystem
+pub use math::Decomposed
+pub use math::PI
+pub use math::DEG2RAD
+pub use math::RAD2DEG
+pub use math::deg_to_rad
+pub use math::rad_to_deg
+pub use math::clamp
+pub use math::lerp
+pub use math::inverse_lerp
+pub use math::smoothstep
+pub use math::smootherstep
+pub use math::is_power_of_two
+pub use math::euclidean_modulo
+pub use math::srgb_to_linear
+pub use math::linear_to_srgb
+
+pub use core::Object3D
+pub use core::Kind
+pub use core::Scene
+pub use core::SceneProps
+pub use core::Group
+pub use core::Mesh
+pub use core::Line
+pub use core::LineSegments
+pub use core::LineLoop
+pub use core::LineMode
+pub use core::Points
+pub use core::Drawable
+pub use core::Camera
+pub use core::CameraKind
+pub use core::PerspectiveCamera
+pub use core::OrthographicCamera
+pub use core::Light
+pub use core::LightKind
+pub use core::Fog
+pub use core::BufferAttribute
+pub use core::AttributeArray
+pub use core::BufferGeometry
+pub use core::GeometryGroup
+pub use core::Raycaster
+pub use core::Intersection
+pub use core::Clock
+pub use core::DEFAULT_UP
+
+pub use geometries::BoxGeometry
+pub use geometries::PlaneGeometry
+pub use geometries::SphereGeometry
+pub use geometries::CylinderGeometry
+pub use geometries::ConeGeometry
+pub use geometries::TorusGeometry
+pub use geometries::TorusKnotGeometry
+pub use geometries::CircleGeometry
+pub use geometries::RingGeometry
+pub use geometries::IcosahedronGeometry
+
+pub use textures::Texture
+pub use textures::TextureImage
+pub use textures::TextureFormat
+pub use textures::DataTexture
+pub use textures::RenderTarget
+pub use textures::TextureLoader
+pub use textures::Wrapping
+pub use textures::Filter
+
+pub use materials::Material
+pub use materials::MaterialKind
+pub use materials::MeshBasicMaterial
+pub use materials::MeshNormalMaterial
+pub use materials::MeshDepthMaterial
+pub use materials::MeshLambertMaterial
+pub use materials::MeshPhongMaterial
+pub use materials::MeshStandardMaterial
+pub use materials::LineBasicMaterial
+pub use materials::PointsMaterial
+pub use materials::Side
+pub use materials::Blending
+pub use materials::ToneMapping
+pub use materials::DepthPacking
+pub use materials::DepthFunc
+
+pub use lights::AmbientLight
+pub use lights::HemisphereLight
+pub use lights::DirectionalLight
+pub use lights::PointLight
+pub use lights::SpotLight
+
+pub use renderer::WebGLRenderer
+
+///| Three.js revision whose behavior ThreeP follows.
+pub let REVISION : String = "187"

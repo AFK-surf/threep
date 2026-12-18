@@ -1,0 +1,774 @@
+import "math"
+import "core"
+import "geometries"
+import "textures"
+import "materials"
+import "lights"
+
+///| Offscreen rendering on the real device (Mesa llvmpipe on Linux, Metal on macOS).
+
+let N : Int = 16
+
+fn renderer(w : Int, h : Int) -> WebGLRenderer {
+  match WebGLRenderer::new(w, h) {
+    Ok(r) => r
+    Err(e) => panic("no renderer: \{e}")
+  }
+}
+
+///| Orthographic camera at z = 5 seeing x, y in [-1, 1].
+fn ortho() -> core::Object3D {
+  let cam = core::OrthographicCamera::new(left=-1.0, right=1.0, top=1.0, bottom=-1.0, near=0.1, far=10.0)
+  cam.set_position(0.0, 0.0, 5.0)
+  cam
+}
+
+fn quad(color : Int, w : Double, h : Double, x : Double, y : Double, z : Double) -> core::Object3D {
+  let m = core::Mesh::new(
+    geometries::PlaneGeometry::new(width=w, height=h),
+    materials::MeshBasicMaterial::new(color~),
+  )
+  m.set_position(x, y, z)
+  m
+}
+
+fn draw(r : WebGLRenderer, scene : core::Object3D, cam : core::Object3D) -> Bytes {
+  match r.render(scene, cam) {
+    Ok(_) => ()
+    Err(e) => panic("render: \{e}")
+  }
+  match r.read_pixels_rgba() {
+    Ok(b) => b
+    Err(e) => panic("read: \{e}")
+  }
+}
+
+fn expect_px(px : Bytes, w : Int, x : Int, y : Int, r : Int, g : Int, b : Int, what : String) -> Unit {
+  let i = (y * w + x) * 4
+  let got = (px[i].to_int(), px[i + 1].to_int(), px[i + 2].to_int())
+  let (gr, gg, gb) = got
+  if (gr - r).abs() > 1 || (gg - g).abs() > 1 || (gb - b).abs() > 1 || px[i + 3].to_int() != 255 {
+    panic("\{what} at (\{x}, \{y}): got \{gr},\{gg},\{gb},\{px[i + 3].to_int()} want \{r},\{g},\{b},255")
+  }
+}
+
+fn expect_all(px : Bytes, w : Int, h : Int, r : Int, g : Int, b : Int, what : String) -> Unit {
+  for y in 0..h {
+    for x in 0..w {
+      expect_px(px, w, x, y, r, g, b, what)
+    }
+  }
+}
+
+test "clear color fills the drawing buffer in sRGB output" {
+  let r = renderer(N, N)
+  r.set_clear_color(0x336699)
+  let px = draw(r, core::Scene::new(), ortho())
+  if px.length() != N * N * 4 {
+    panic("readback size \{px.length()}")
+  }
+  expect_all(px, N, N, 0x33, 0x66, 0x99, "clear")
+  r.dispose()
+}
+
+test "basic material writes its sRGB color exactly" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  scene.add(quad(0x3388ff, 2.0, 2.0, 0.0, 0.0, 0.0))
+  let px = draw(r, scene, ortho())
+  expect_all(px, N, N, 0x33, 0x88, 0xff, "quad")
+  r.dispose()
+}
+
+test "readback rows are top-down and columns left-to-right" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  // Red fills the top half (y > 0), green the left half of the bottom half.
+  scene.add(quad(0xff0000, 2.0, 1.0, 0.0, 0.5, 0.0))
+  scene.add(quad(0x00ff00, 1.0, 1.0, -0.5, -0.5, 0.0))
+  let px = draw(r, scene, ortho())
+  expect_px(px, N, 3, 2, 255, 0, 0, "top-left")
+  expect_px(px, N, 12, 2, 255, 0, 0, "top-right")
+  expect_px(px, N, 3, 13, 0, 255, 0, "bottom-left")
+  expect_px(px, N, 12, 13, 0, 0, 0, "bottom-right")
+  r.dispose()
+}
+
+test "depth test keeps the nearer surface regardless of draw order" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  scene.add(quad(0x00ff00, 2.0, 2.0, 0.0, 0.0, 0.5))
+  scene.add(quad(0xff0000, 2.0, 2.0, 0.0, 0.0, 0.0))
+  expect_all(draw(r, scene, ortho()), N, N, 0, 255, 0, "near wins")
+  // Without sorting the far quad is drawn last and still loses the depth test.
+  r.sort_objects = false
+  let scene2 = core::Scene::new()
+  scene2.add(quad(0x00ff00, 2.0, 2.0, 0.0, 0.0, 0.5))
+  scene2.add(quad(0xff0000, 2.0, 2.0, 0.0, 0.0, 0.0))
+  expect_all(draw(r, scene2, ortho()), N, N, 0, 255, 0, "near wins unsorted")
+  r.dispose()
+}
+
+test "normal blending mixes in output space like WebGL" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  let m = core::Mesh::new(
+    geometries::PlaneGeometry::new(width=2.0, height=2.0),
+    materials::MeshBasicMaterial::new(color=0xff0000, opacity=0.5, transparent=true),
+  )
+  scene.add(m)
+  // src * 0.5 + black * 0.5 on the sRGB-encoded output: 0.5 -> 127.5.
+  let px = draw(r, scene, ortho())
+  let v = px[0].to_int()
+  if v < 127 || v > 128 || px[1].to_int() != 0 || px[2].to_int() != 0 {
+    panic("blend got \{v},\{px[1].to_int()},\{px[2].to_int()}")
+  }
+  r.dispose()
+}
+
+test "render target receives the frame and the drawing buffer is untouched" {
+  let r = renderer(N, N)
+  r.set_clear_color(0x000000)
+  let scene = core::Scene::new()
+  scene.add(quad(0x00ff00, 2.0, 2.0, 0.0, 0.0, 0.0))
+  let rt = textures::RenderTarget::new(8, 4)
+  r.set_render_target(target=rt)
+  let px = draw(r, scene, ortho())
+  if px.length() != 8 * 4 * 4 {
+    panic("target readback size \{px.length()}")
+  }
+  expect_all(px, 8, 4, 0, 255, 0, "target")
+  r.set_render_target()
+  match r.read_pixels_rgba() {
+    Ok(b) => if b.length() != N * N * 4 || b[0].to_int() != 0 || b[1].to_int() != 0 {
+      panic("drawing buffer was written by a render-target pass")
+    }
+    Err(e) => panic(e)
+  }
+  r.dispose()
+}
+
+test "pixel ratio resizes the drawing buffer and the PNG" {
+  let r = renderer(N, N)
+  match r.set_pixel_ratio(2.0) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  if r.drawing_buffer_size() != (2 * N, 2 * N) {
+    panic("drawing buffer size")
+  }
+  let px = draw(r, core::Scene::new(), ortho())
+  if px.length() != 4 * N * N * 4 {
+    panic("readback size after resize")
+  }
+  match r.to_png() {
+    Ok(png) => {
+      // IHDR width / height, big-endian at bytes 16 and 20.
+      let w = (png[18].to_int() << 8) | png[19].to_int()
+      let h = (png[22].to_int() << 8) | png[23].to_int()
+      if w != 2 * N || h != 2 * N {
+        panic("png size \{w}x\{h}")
+      }
+    }
+    Err(e) => panic(e)
+  }
+  r.dispose()
+}
+
+test "lit materials shade on the device" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  let m = core::Mesh::new(
+    geometries::PlaneGeometry::new(width=2.0, height=2.0),
+    materials::MeshLambertMaterial::new(color=0xffffff),
+  )
+  scene.add(m)
+  // A light straight along the normal with intensity pi cancels Lambert's 1/pi: white.
+  let light = lights::DirectionalLight::new(color=0xffffff, intensity=math::PI)
+  light.set_position(0.0, 0.0, 1.0)
+  scene.add(light)
+  expect_all(draw(r, scene, ortho()), N, N, 255, 255, 255, "lambert")
+  r.dispose()
+}
+
+test "NaN poisoning: degenerate input renders nothing and does not fail" {
+  let r = renderer(N, N)
+  r.set_clear_color(0x102030)
+  let scene = core::Scene::new()
+  // Zero scale.
+  let flat = quad(0xff0000, 2.0, 2.0, 0.0, 0.0, 0.0)
+  flat.set_scale(0.0, 0.0, 0.0)
+  scene.add(flat)
+  // Degenerate triangles (all three vertices equal).
+  let g = core::BufferGeometry::new()
+  g.set_attribute("position", core::BufferAttribute::float32([0.2, 0.2, 0.0, 0.2, 0.2, 0.0, 0.2, 0.2, 0.0], 3))
+  g.set_attribute("normal", core::BufferAttribute::float32([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 3))
+  scene.add(core::Mesh::new(g, materials::MeshStandardMaterial::new(color=0xffffff, roughness=0.0)))
+  // A point light at zero distance from a lit mesh's origin, and roughness 0.
+  let pl = lights::PointLight::new(color=0xffffff, intensity=10.0, distance=0.0, decay=2.0)
+  scene.add(pl)
+  expect_all(draw(r, scene, ortho()), N, N, 0x10, 0x20, 0x30, "degenerate")
+  r.dispose()
+}
+
+test "re-rendering is deterministic" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  let s = core::Mesh::new(
+    geometries::SphereGeometry::new(radius=0.8, width_segments=16, height_segments=8),
+    materials::MeshStandardMaterial::new(color=0x88aaff, roughness=0.4, metalness=0.2),
+  )
+  scene.add(s)
+  let light = lights::DirectionalLight::new(color=0xffffff, intensity=2.0)
+  light.set_position(1.0, 2.0, 3.0)
+  scene.add(light)
+  let a = draw(r, scene, ortho())
+  let b = draw(r, scene, ortho())
+  if a != b {
+    panic("two renders of one scene differ")
+  }
+  // The sphere covers the center and not the corner.
+  let c = (N / 2 * N + N / 2) * 4
+  if a[c].to_int() == 0 && a[c + 1].to_int() == 0 && a[c + 2].to_int() == 0 {
+    panic("sphere not drawn")
+  }
+  expect_px(a, N, 0, 0, 0, 0, 0, "corner")
+  r.dispose()
+}
+
+fn count_px(px : Bytes, w : Int, h : Int, r : Int, g : Int, b : Int) -> Int {
+  let mut n = 0
+  for i in 0..(w * h) {
+    if (px[i * 4].to_int() - r).abs() <= 1 && (px[i * 4 + 1].to_int() - g).abs() <= 1 && (px[i * 4 + 2].to_int() - b).abs() <= 1 {
+      n += 1
+    }
+  }
+  n
+}
+
+fn tri_geometry() -> core::BufferGeometry {
+  // A counter-clockwise triangle covering the center.
+  let g = core::BufferGeometry::new()
+  g.set_attribute("position", core::BufferAttribute::float32([-0.9, -0.9, 0.0, 0.9, -0.9, 0.0, 0.0, 0.9, 0.0], 3))
+  g
+}
+
+test "one geometry drawn as a mesh and as a line loop in the same frame keeps both buffers" {
+  let r = renderer(N, N)
+  let g = tri_geometry()
+  let scene = core::Scene::new()
+  scene.add(core::Mesh::new(g, materials::MeshBasicMaterial::new(color=0xff0000)))
+  scene.add(core::LineLoop::new(g, materials::LineBasicMaterial::new(color=0x00ff00)))
+  let px = draw(r, scene, ortho())
+  expect_px(px, N, 8, 9, 255, 0, 0, "mesh interior")
+  if count_px(px, N, N, 0, 255, 0) < 8 {
+    panic("line loop over the mesh not drawn")
+  }
+  // Both modes stay cached for the same geometry.
+  let (geos, _, _, _) = r.resource_counts()
+  if geos != 2 {
+    panic("expected 2 geometry buffer sets, got \{geos}")
+  }
+  r.dispose()
+}
+
+test "same-length index and attribute replacement rebuilds the buffers" {
+  let r = renderer(N, N)
+  let g = tri_geometry()
+  g.set_index([0, 1, 2])
+  g.set_attribute("color", core::BufferAttribute::float32([1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 3))
+  let scene = core::Scene::new()
+  scene.add(core::Mesh::new(g, materials::MeshBasicMaterial::new(vertex_colors=true)))
+  expect_px(draw(r, scene, ortho()), N, 8, 9, 255, 0, 0, "red triangle")
+  // Same length, other values: blue.
+  g.set_attribute("color", core::BufferAttribute::float32([0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], 3))
+  expect_px(draw(r, scene, ortho()), N, 8, 9, 0, 0, 255, "recolored triangle")
+  // Same length, reversed winding: culled (FrontSide).
+  g.set_index([0, 2, 1])
+  expect_all(draw(r, scene, ortho()), N, N, 0, 0, 0, "reversed winding is culled")
+  r.dispose()
+}
+
+test "render target texture is sampled upright and samplers are shared" {
+  let r = renderer(N, N)
+  // Into the target: red top half, blue bottom half.
+  let rt = textures::RenderTarget::new(N, N)
+  let inner = core::Scene::new()
+  inner.add(quad(0xff0000, 2.0, 1.0, 0.0, 0.5, 0.0))
+  inner.add(quad(0x0000ff, 2.0, 1.0, 0.0, -0.5, 0.0))
+  let outer = core::Scene::new()
+  outer.add(
+    core::Mesh::new(
+      geometries::PlaneGeometry::new(width=2.0, height=2.0),
+      materials::MeshBasicMaterial::new(map=rt.texture),
+    ),
+  )
+  for _ in 0..40 {
+    r.set_render_target(target=rt)
+    let _ = draw(r, inner, ortho())
+    r.set_render_target()
+    let px = draw(r, outer, ortho())
+    expect_px(px, N, 8, 2, 255, 0, 0, "top of the sampled target")
+    expect_px(px, N, 8, 13, 0, 0, 255, "bottom of the sampled target")
+  }
+  let (_, _, targets, samplers) = r.resource_counts()
+  if targets != 1 || samplers != 1 {
+    panic("leak: \{targets} targets, \{samplers} samplers after 40 frames")
+  }
+  r.dispose_render_target(rt)
+  let (_, _, targets2, _) = r.resource_counts()
+  if targets2 != 0 {
+    panic("dispose_render_target")
+  }
+  r.dispose()
+}
+
+test "dispose_geometry and dispose_texture free the cached GPU objects" {
+  let r = renderer(N, N)
+  let white = Bytes::new(4)
+  for i in 0..4 {
+    white[i] = (255).to_byte()
+  }
+  let tex = textures::DataTexture::new(white, 1, 1)
+  let g = geometries::PlaneGeometry::new(width=2.0, height=2.0)
+  let scene = core::Scene::new()
+  scene.add(core::Mesh::new(g, materials::MeshBasicMaterial::new(map=tex)))
+  expect_all(draw(r, scene, ortho()), N, N, 255, 255, 255, "textured")
+  let (geos, texs, _, _) = r.resource_counts()
+  if geos != 1 || texs != 1 {
+    panic("cached \{geos} geometries, \{texs} textures")
+  }
+  r.dispose_geometry(g)
+  r.dispose_texture(tex)
+  let (geos2, texs2, _, _) = r.resource_counts()
+  if geos2 != 0 || texs2 != 0 {
+    panic("dispose left \{geos2} geometries, \{texs2} textures")
+  }
+  // Disposed objects are re-uploaded on the next render.
+  expect_all(draw(r, scene, ortho()), N, N, 255, 255, 255, "re-uploaded")
+  r.dispose()
+}
+
+test "a mirrored object (negative determinant) keeps its front faces" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  let q = quad(0xff0000, 2.0, 2.0, 0.0, 0.0, 0.0)
+  q.set_scale(-1.0, 1.0, 1.0)
+  scene.add(q)
+  expect_all(draw(r, scene, ortho()), N, N, 255, 0, 0, "mirrored FrontSide plane")
+  // Mirrored and turned around: its back faces the camera and is culled.
+  q.set_rotation_xyz(0.0, math::PI, 0.0)
+  expect_all(draw(r, scene, ortho()), N, N, 0, 0, 0, "mirrored back face")
+  r.dispose()
+}
+
+test "33 directional lights all reach the program" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  scene.add(
+    core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), materials::MeshLambertMaterial::new(color=0xffffff)),
+  )
+  for _ in 0..33 {
+    let l = lights::DirectionalLight::new(color=0xffffff, intensity=math::PI / 33.0)
+    l.set_position(0.0, 0.0, 1.0)
+    scene.add(l)
+  }
+  expect_all(draw(r, scene, ortho()), N, N, 255, 255, 255, "33 lights sum to white")
+  // Past the uniform array (128 directional lights) the rest are dropped, without failing.
+  for _ in 0..100 {
+    let l = lights::DirectionalLight::new(color=0xffffff, intensity=0.0)
+    l.set_position(0.0, 0.0, 1.0)
+    scene.add(l)
+  }
+  let _ = draw(r, scene, ortho())
+  r.dispose()
+}
+
+test "layers filter objects and lights by the camera's layers" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  let hidden = quad(0xff0000, 2.0, 2.0, 0.0, 0.0, 0.5)
+  hidden.layers = 1 << 2
+  scene.add(hidden)
+  let lit = core::Mesh::new(
+    geometries::PlaneGeometry::new(width=2.0, height=2.0),
+    materials::MeshLambertMaterial::new(color=0xffffff),
+  )
+  scene.add(lit)
+  let amb = lights::AmbientLight::new(color=0xffffff, intensity=math::PI)
+  amb.layers = 1 << 3
+  scene.add(amb)
+  let cam = ortho()
+  // Camera on layer 0: the red quad and the light are skipped, the plane is black.
+  expect_all(draw(r, scene, cam), N, N, 0, 0, 0, "layer 0")
+  // Camera on layers 0 and 3: the light counts, the red quad still does not.
+  cam.layers = 1 | (1 << 3)
+  expect_all(draw(r, scene, cam), N, N, 255, 255, 255, "layers 0 and 3")
+  // Camera on layer 2 only: the red quad.
+  cam.layers = 1 << 2
+  expect_all(draw(r, scene, cam), N, N, 255, 0, 0, "layer 2")
+  r.dispose()
+}
+
+test "colorWrite false writes depth only" {
+  let r = renderer(N, N)
+  r.set_clear_color(0x000000)
+  let scene = core::Scene::new()
+  let mask = core::Mesh::new(
+    geometries::PlaneGeometry::new(width=1.0, height=2.0),
+    materials::MeshBasicMaterial::new(color=0x00ff00),
+  )
+  mask.set_position(-0.5, 0.0, 0.5)
+  match mask.drawable() {
+    Some(d) => d.material.color_write = false
+    None => panic("mask")
+  }
+  mask.render_order = -1
+  scene.add(mask)
+  scene.add(quad(0xff0000, 2.0, 2.0, 0.0, 0.0, 0.0))
+  let px = draw(r, scene, ortho())
+  // Left half: hidden behind the invisible occluder; right half: red.
+  expect_px(px, N, 3, 8, 0, 0, 0, "occluded by a colorWrite=false surface")
+  expect_px(px, N, 12, 8, 255, 0, 0, "not occluded")
+  r.dispose()
+}
+
+test "points are size x size pixel squares" {
+  let r = renderer(N, N)
+  let g = core::BufferGeometry::new()
+  // Pixel centers: x = -1 + (col + 0.5) / 8, y = 1 - (row + 0.5) / 8; 8 is a pixel corner.
+  g.set_attribute("position", core::BufferAttribute::float32([0.0, 0.0, 0.0], 3))
+  let m = materials::PointsMaterial::new(color=0xffffff, size=4.0, size_attenuation=false)
+  let scene = core::Scene::new()
+  scene.add(core::Points::new(g, m))
+  let px = draw(r, scene, ortho())
+  if count_px(px, N, N, 255, 255, 255) != 16 {
+    panic("a size 4 point covers \{count_px(px, N, N, 255, 255, 255)} pixels, want 16")
+  }
+  expect_px(px, N, 6, 6, 255, 255, 255, "point")
+  expect_px(px, N, 9, 9, 255, 255, 255, "point")
+  expect_px(px, N, 10, 10, 0, 0, 0, "outside the point")
+  // Pixel ratio 2 doubles the drawing buffer and the point size.
+  match r.set_pixel_ratio(2.0) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  let px2 = draw(r, scene, ortho())
+  if count_px(px2, 2 * N, 2 * N, 255, 255, 255) != 64 {
+    panic("pixel ratio 2: \{count_px(px2, 2 * N, 2 * N, 255, 255, 255)} pixels, want 64")
+  }
+  r.dispose()
+}
+
+test "draw range: line strips and wireframes draw only the range" {
+  let r = renderer(N, N)
+  // Row 7 center is y = 0.0625; columns 2, 6, 9, 13 at x = -0.6875, -0.1875, 0.1875, 0.6875.
+  let g = core::BufferGeometry::new()
+  g.set_attribute("position", core::BufferAttribute::float32([-0.875, 0.0625, 0.0, -0.125, 0.0625, 0.0, 0.125, 0.0625, 0.0, 0.875, 0.0625, 0.0], 3))
+  g.set_draw_range(0, 2)
+  let scene = core::Scene::new()
+  scene.add(core::Line::new(g, materials::LineBasicMaterial::new(color=0x00ff00)))
+  let px = draw(r, scene, ortho())
+  expect_px(px, N, 2, 7, 0, 255, 0, "first segment")
+  expect_px(px, N, 13, 7, 0, 0, 0, "outside the range")
+  g.set_draw_range(2, 2)
+  let px2 = draw(r, scene, ortho())
+  expect_px(px2, N, 13, 7, 0, 255, 0, "last segment")
+  expect_px(px2, N, 2, 7, 0, 0, 0, "first segment outside the range")
+  // Wireframe plane (2 triangles): range 3..6 is the second triangle only, with the
+  // bottom edge (row 13) and not the top edge (row 2).
+  let pg = geometries::PlaneGeometry::new(width=1.375, height=1.375)
+  pg.set_draw_range(3, 3)
+  let wire = core::Scene::new()
+  wire.add(core::Mesh::new(pg, materials::MeshBasicMaterial::new(color=0xffffff, wireframe=true)))
+  let px3 = draw(r, wire, ortho())
+  expect_px(px3, N, 8, 13, 255, 255, 255, "bottom edge of triangle 2")
+  expect_px(px3, N, 8, 2, 0, 0, 0, "top edge belongs to triangle 1")
+  r.dispose()
+}
+
+test "65535 and above need 32-bit indices" {
+  if needs_u32([0, 65534]) || !needs_u32([65535]) {
+    panic("arrayNeedsUint32")
+  }
+  // A 65536-point strip (non-indexed): its line list indices reach 65535.
+  let vals : Array[Double] = []
+  for i in 0..65536 {
+    vals.push(-0.9 + 1.8 * i.to_double() / 65535.0)
+    vals.push(0.0625)
+    vals.push(0.0)
+  }
+  let g = core::BufferGeometry::new()
+  g.set_attribute("position", core::BufferAttribute::float32(vals, 3))
+  let scene = core::Scene::new()
+  scene.add(core::Line::new(g, materials::LineBasicMaterial::new(color=0x00ff00)))
+  let r = renderer(N, N)
+  let px = draw(r, scene, ortho())
+  expect_px(px, N, 2, 7, 0, 255, 0, "start of a long strip")
+  expect_px(px, N, 13, 7, 0, 255, 0, "end of a long strip")
+  r.dispose()
+}
+
+test "viewport and scissor use Three.js bottom-left rectangles" {
+  let r = renderer(N, N)
+  r.set_clear_color(0x000000)
+  let scene = core::Scene::new()
+  scene.add(quad(0xff0000, 2.0, 2.0, 0.0, 0.0, 0.0))
+  // Bottom-left quadrant.
+  r.set_viewport(Some((0, 0, 8, 8)))
+  let px = draw(r, scene, ortho())
+  expect_px(px, N, 3, 12, 255, 0, 0, "inside the viewport")
+  expect_px(px, N, 12, 3, 0, 0, 0, "outside the viewport")
+  // Full red frame, then clear and draw only inside the top-right scissor box.
+  r.set_viewport(None)
+  let _ = draw(r, scene, ortho())
+  r.set_scissor(Some((8, 8, 8, 8)))
+  r.set_scissor_test(true)
+  r.set_clear_color(0x0000ff)
+  let px2 = draw(r, core::Scene::new(), ortho())
+  expect_px(px2, N, 12, 3, 0, 0, 255, "cleared inside the scissor box")
+  expect_px(px2, N, 3, 12, 255, 0, 0, "kept outside the scissor box")
+  // Draws are clipped to the box too.
+  let green = core::Scene::new()
+  green.add(quad(0x00ff00, 2.0, 2.0, 0.0, 0.0, 0.0))
+  let px3 = draw(r, green, ortho())
+  expect_px(px3, N, 12, 3, 0, 255, 0, "drawn inside the box")
+  expect_px(px3, N, 3, 12, 255, 0, 0, "not drawn outside the box")
+  // A viewport outside the drawing buffer is refused, not clamped.
+  r.set_scissor_test(false)
+  r.set_viewport(Some((8, 8, 16, 16)))
+  if r.render(scene, ortho()) is Ok(_) {
+    panic("viewport outside the buffer accepted")
+  }
+  r.dispose()
+}
+
+test "render targets honour samples and depth_buffer" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  scene.add(quad(0x00ff00, 2.0, 2.0, 0.0, 0.0, 0.5))
+  scene.add(quad(0xff0000, 2.0, 2.0, 0.0, 0.0, 0.0))
+  // With depth: the nearer green quad wins.
+  let rt = textures::RenderTarget::new(8, 8, samples=4)
+  r.set_render_target(target=rt)
+  expect_all(draw(r, scene, ortho()), 8, 8, 0, 255, 0, "multisampled target with depth")
+  // Without a depth buffer: draw order decides (red is drawn last when sorted by id).
+  let flat = textures::RenderTarget::new(8, 8, depth_buffer=false)
+  r.set_render_target(target=flat)
+  r.sort_objects = false
+  expect_all(draw(r, scene, ortho()), 8, 8, 255, 0, 0, "target without depth")
+  r.dispose()
+}
+
+test "NaN poisoning: visible fragments with zero normals, a zero-distance light and penumbra 0 stay finite" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  // A sphere whose normals are all zero, lit by an ambient light of intensity pi (white)
+  // and a directional light that must contribute nothing (not NaN).
+  let s = geometries::SphereGeometry::new(radius=0.9, width_segments=16, height_segments=8)
+  match s.get_attribute("normal") {
+    Some(n) => {
+      for i in 0..n.count() {
+        n.set_xyz(i, 0.0, 0.0, 0.0)
+      }
+      n.needs_update()
+    }
+    None => panic("normals")
+  }
+  scene.add(core::Mesh::new(s, materials::MeshLambertMaterial::new(color=0xffffff)))
+  scene.add(lights::AmbientLight::new(color=0xffffff, intensity=math::PI))
+  let d = lights::DirectionalLight::new(color=0xffffff, intensity=1.0)
+  scene.add(d)
+  // A point light at the sphere's front surface and a spot light with penumbra 0.
+  let p = lights::PointLight::new(color=0xffffff, intensity=1.0)
+  p.set_position(0.0, 0.0, 0.9)
+  scene.add(p)
+  let sp = lights::SpotLight::new(color=0xffffff, intensity=1.0, penumbra=0.0)
+  sp.set_position(0.0, 0.0, 3.0)
+  scene.add(sp)
+  let px = draw(r, scene, ortho())
+  expect_px(px, N, 8, 8, 255, 255, 255, "zero-normal sphere: ambient only")
+  expect_px(px, N, 0, 0, 0, 0, 0, "background")
+  // MeshNormalMaterial packs normalize(normal) * 0.5 + 0.5: a zero normal is mid grey,
+  // not NaN (which the GPU would write as 0 or leave undefined).
+  let scene_n = core::Scene::new()
+  scene_n.add(core::Mesh::new(s, materials::MeshNormalMaterial::new()))
+  expect_px(draw(r, scene_n, ortho()), N, 8, 8, 128, 128, 128, "zero normal packs to 0.5")
+  // Roughness 0 and a zero-normal standard material: still finite (ambient only).
+  let scene2 = core::Scene::new()
+  scene2.add(core::Mesh::new(s, materials::MeshStandardMaterial::new(color=0xffffff, roughness=0.0, metalness=0.0)))
+  scene2.add(lights::AmbientLight::new(color=0xffffff, intensity=math::PI))
+  scene2.add(lights::DirectionalLight::new(color=0xffffff, intensity=1.0))
+  let px2 = draw(r, scene2, ortho())
+  let c = (8 * N + 8) * 4
+  if px2[c].to_int() < 16 || px2[c + 3].to_int() != 255 {
+    panic("standard zero-normal center \{px2[c].to_int()}")
+  }
+  r.dispose()
+}
+
+fn point_at_pixel(col : Int, row : Int) -> core::BufferGeometry {
+  // The center of pixel (col, row) of the 16 x 16 orthographic view.
+  let g = core::BufferGeometry::new()
+  let x = -1.0 + (col.to_double() + 0.5) / 8.0
+  let y = 1.0 - (row.to_double() + 0.5) / 8.0
+  g.set_attribute("position", core::BufferAttribute::float32([x, y, 0.0], 3))
+  g
+}
+
+test "points with a uv attribute sample the map at that uv (USE_POINTS_UV)" {
+  let r = renderer(N, N)
+  // 2 x 1 texture: left texel red, right texel blue, nearest filtering.
+  let data = Bytes::new(8)
+  for i in [0, 3, 6, 7] {
+    data[i] = (255).to_byte()
+  }
+  let tex = textures::DataTexture::new(data, 2, 1)
+  tex.mag_filter = .Nearest
+  tex.min_filter = .Nearest
+  let g = point_at_pixel(8, 8)
+  g.set_attribute("uv", core::BufferAttribute::float32([0.25, 0.5], 2))
+  let scene = core::Scene::new()
+  scene.add(core::Points::new(g, materials::PointsMaterial::new(size=8.0, size_attenuation=false, map=tex)))
+  let px = draw(r, scene, ortho())
+  // The whole 8 x 8 sprite (pixels 4..11) is red: every corner samples uv (0.25, 0.5).
+  if count_px(px, N, N, 255, 0, 0) != 64 || count_px(px, N, N, 0, 0, 255) != 0 {
+    panic("points uv: \{count_px(px, N, N, 255, 0, 0)} red, \{count_px(px, N, N, 0, 0, 255)} blue pixels")
+  }
+  // Without a uv attribute the sprite spans the texture (gl_PointCoord): left red, right blue.
+  g.delete_attribute("uv")
+  let px2 = draw(r, scene, ortho())
+  if count_px(px2, N, N, 255, 0, 0) != 32 || count_px(px2, N, N, 0, 0, 255) != 32 {
+    panic("point coord: \{count_px(px2, N, N, 255, 0, 0)} red, \{count_px(px2, N, N, 0, 0, 255)} blue pixels")
+  }
+  r.dispose()
+}
+
+test "a Points object under an override material stays a 1-pixel sprite" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  scene.add(core::Points::new(point_at_pixel(5, 9), materials::PointsMaterial::new(color=0xff0000, size=6.0)))
+  match scene.scene_props() {
+    Some(s) => s.override_material = Some(materials::MeshBasicMaterial::new(color=0x00ff00))
+    None => panic("scene")
+  }
+  let px = draw(r, scene, ortho())
+  if count_px(px, N, N, 0, 255, 0) != 1 {
+    panic("override: \{count_px(px, N, N, 0, 255, 0)} green pixels, want 1")
+  }
+  expect_px(px, N, 5, 9, 0, 255, 0, "the point's pixel")
+  r.dispose()
+}
+
+test "replacing an attribute with an equal-length one rebuilds the buffers" {
+  let r = renderer(N, N)
+  let g = tri_geometry()
+  let scene = core::Scene::new()
+  scene.add(core::Mesh::new(g, materials::MeshBasicMaterial::new(color=0xff0000)))
+  expect_px(draw(r, scene, ortho()), N, 8, 9, 255, 0, 0, "first triangle")
+  // Same length, moved to the top-left corner.
+  g.set_attribute("position", core::BufferAttribute::float32([-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0], 3))
+  let px = draw(r, scene, ortho())
+  expect_px(px, N, 1, 5, 255, 0, 0, "moved triangle")
+  expect_px(px, N, 12, 12, 0, 0, 0, "old position")
+  r.dispose()
+}
+
+test "viewport and scissor round like Three.js under a fractional pixel ratio" {
+  // DPR 1.5: (1, 1, 3, 3) -> (1.5, 1.5, 4.5, 4.5) -> Math.round -> (2, 2, 5, 5).
+  if device_rect((1, 1, 3, 3), 1.5, 24) != (2, 24 - 2 - 5, 5, 5) {
+    panic("device_rect rounding")
+  }
+  let r = renderer(N, N)
+  match r.set_pixel_ratio(1.5) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  r.set_viewport(Some((1, 1, 3, 3)))
+  let scene = core::Scene::new()
+  scene.add(quad(0xff0000, 2.0, 2.0, 0.0, 0.0, 0.0))
+  let px = draw(r, scene, ortho())
+  let w = 24
+  if count_px(px, w, w, 255, 0, 0) != 25 {
+    panic("viewport covers \{count_px(px, w, w, 255, 0, 0)} pixels, want 25")
+  }
+  // Rows 17..21 (24 - 2 - 5 = 17), columns 2..6.
+  expect_px(px, w, 2, 17, 255, 0, 0, "viewport corner")
+  expect_px(px, w, 6, 21, 255, 0, 0, "viewport corner")
+  expect_px(px, w, 7, 21, 0, 0, 0, "right of the viewport")
+  r.dispose()
+}
+
+test "unsupported polygonOffset and mipmap filters are refused, not ignored" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  let q = quad(0xff0000, 2.0, 2.0, 0.0, 0.0, 0.0)
+  scene.add(q)
+  match q.drawable() {
+    Some(d) => d.material.polygon_offset = true
+    None => panic("quad")
+  }
+  match r.render(scene, ortho()) {
+    Ok(_) => panic("polygonOffset accepted")
+    Err(e) => if !e.contains("polygonOffset") { panic(e) }
+  }
+  let data = Bytes::new(4)
+  for f in [textures::Filter::NearestMipmapNearest, textures::Filter::LinearMipmapNearest, textures::Filter::NearestMipmapLinear] {
+    let tex = textures::DataTexture::new(data, 1, 1)
+    tex.min_filter = f
+    let s2 = core::Scene::new()
+    s2.add(core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), materials::MeshBasicMaterial::new(map=tex)))
+    match r.render(s2, ortho()) {
+      Ok(_) => panic("mipmap filter accepted")
+      Err(e) => if !e.contains("minFilter") { panic(e) }
+    }
+  }
+  r.dispose()
+}
+
+test "NaN poisoning: a zero-distance point light at the exact center of a 17 x 17 plane" {
+  let r = renderer(17, 17)
+  let scene = core::Scene::new()
+  scene.add(
+    core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), materials::MeshLambertMaterial::new(color=0xffffff)),
+  )
+  // Pixel (8, 8) is centered on the origin, where the light sits in the plane.
+  scene.add(lights::PointLight::new(color=0xffffff, intensity=5.0, distance=0.0))
+  scene.add(lights::AmbientLight::new(color=0xffffff, intensity=math::PI))
+  // The light lies in the plane: dot(n, l) = 0 everywhere, the center included, so
+  // only the ambient light remains (white), with no NaN at the light's position.
+  expect_all(draw(r, scene, ortho()), 17, 17, 255, 255, 255, "ambient only")
+  r.dispose()
+}
+
+test "a refused texture update neither leaks nor damages the cached texture" {
+  let r = renderer(N, N)
+  let white = Bytes::new(4)
+  for i in 0..4 {
+    white[i] = (255).to_byte()
+  }
+  let tex = textures::DataTexture::new(white, 1, 1)
+  let scene = core::Scene::new()
+  scene.add(core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), materials::MeshBasicMaterial::new(map=tex)))
+  expect_all(draw(r, scene, ortho()), N, N, 255, 255, 255, "valid texture")
+  // New content with an unsupported filter: refused every time. Each refusal used to
+  // leave a GPU texture behind; past the device's 16384 object slots the error would
+  // change to an allocation failure.
+  tex.image.data[0] = (0).to_byte()
+  tex.min_filter = .NearestMipmapNearest
+  tex.needs_update()
+  for i in 0..17000 {
+    match r.render(scene, ortho()) {
+      Ok(_) => panic("unsupported filter accepted")
+      Err(e) => if !e.contains("minFilter") { panic("refusal \{i}: \{e}") }
+    }
+  }
+  let (_, texs, _, _) = r.resource_counts()
+  if texs != 1 {
+    panic("cached textures \{texs}")
+  }
+  // A supported filter again: the new content (red channel 0 -> cyan) is drawn.
+  tex.min_filter = .Linear
+  expect_all(draw(r, scene, ortho()), N, N, 0, 255, 255, "updated texture")
+  r.dispose()
+}

@@ -1,0 +1,33 @@
+test "every oracle scene builds" {
+  let expected_meshes = [4, 1, 2, 5, 5, 2, 4, 4, 6, 15]
+  for i, name in SCENE_NAMES {
+    match build(name) {
+      Some(s) => {
+        let meshes : Array[Int] = []
+        s.scene.traverse(fn(o) { if o.drawable() is Some(_) { meshes.push(o.id) } })
+        if meshes.length() != expected_meshes[i] {
+          panic("\{name}: \{meshes.length()} meshes")
+        }
+        if s.camera.camera() is None {
+          panic("\{name}: no camera")
+        }
+      }
+      None => panic("missing \{name}")
+    }
+  }
+  if build("nope") is Some(_) {
+    panic("unknown scene built")
+  }
+}
+
+test "checker texture matches scenes.mjs" {
+  let d = checker_data(64)
+  // Texel (8, 0) is a light cell, (63, 63) a dark cell with full gradient.
+  if d[8 * 4].to_int() != 240 || d[(63 * 64 + 63) * 4].to_int() != 255 || d[(63 * 64 + 63) * 4 + 2].to_int() != 96 {
+    panic("checker")
+  }
+  // (x * 255 / 63) | 0 at x = 5.
+  if d[5 * 4].to_int() != 20 {
+    panic("gradient truncation")
+  }
+}

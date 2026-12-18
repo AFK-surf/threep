@@ -1,0 +1,181 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# The Pion toolchain is pinned by TOOLCHAIN (AFK-surf/pion commit) and TOOLCHAIN.sha256
+# (reviewed archive digests); scripts/check.sh is the whole gate.
+
+jobs:
+  linux:
+    name: Linux x86_64 (GLES3 on Mesa llvmpipe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Read the toolchain pin
+        run: |
+          set -eu
+          echo "PION_REV=$(tr -d ' \n' < TOOLCHAIN)" >> "$GITHUB_ENV"
+          {
+            echo "PION_TOOLCHAIN_SHA256<<EOF_SHA"
+            cat TOOLCHAIN.sha256
+            echo "EOF_SHA"
+          } >> "$GITHUB_ENV"
+
+      - name: Ensure the Mesa EGL / GLES runtime is installed
+        run: |
+          # gpu: runtime libraries only (loaded with dlopen), rendering on Mesa's llvmpipe.
+          MISSING=""
+          /sbin/ldconfig -p | grep -q 'libEGL\.so\.1 ' || MISSING="$MISSING libegl1"
+          /sbin/ldconfig -p | grep -q 'libGLESv2\.so\.2 ' || MISSING="$MISSING libgles2"
+          ls /usr/share/glvnd/egl_vendor.d/*mesa*.json >/dev/null 2>&1 || MISSING="$MISSING libegl-mesa0"
+          ls /usr/lib/x86_64-linux-gnu/dri/swrast_dri.so >/dev/null 2>&1 || MISSING="$MISSING libgl1-mesa-dri"
+          if [ -n "$MISSING" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends $MISSING
+          fi
+
+      - name: Fetch the prebuilt Pion toolchain
+        id: pion
+        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_REV }}
+          toolchain-sha256: ${{ env.PION_TOOLCHAIN_SHA256 }}
+
+      - name: Require the pinned toolchain
+        if: steps.pion.outputs.toolchain-hit != 'true'
+        run: |
+          echo "::error title=Pion toolchain::no prebuilt toolchain for ${PION_REV}: ${{ steps.pion.outputs.miss-reason }}"
+          exit 1
+
+      - name: Restore Pion caches
+        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        with:
+          mode: restore
+          pion-id: ${{ env.PION_REV }}
+
+      - name: Check (fmt, check, tests, oracle pixel gates, hygiene)
+        run: sh scripts/check.sh "$RUNNER_TEMP/threep-check"
+
+      - name: Upload oracle comparisons
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: oracle-linux
+          path: ${{ runner.temp }}/threep-check
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Save Pion caches
+        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        with:
+          mode: save
+          job-timeout-s: 180
+          save-reserve-s: 35
+          drop-testbin: true
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job linux duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::linux took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  macos:
+    name: macOS ARM64 (Metal)
+    runs-on: macos-15
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Read the toolchain pin
+        run: |
+          set -eu
+          echo "PION_REV=$(tr -d ' \n' < TOOLCHAIN)" >> "$GITHUB_ENV"
+          {
+            echo "PION_TOOLCHAIN_SHA256<<EOF_SHA"
+            cat TOOLCHAIN.sha256
+            echo "EOF_SHA"
+          } >> "$GITHUB_ENV"
+
+      - name: Fetch the prebuilt Pion toolchain
+        id: pion
+        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_REV }}
+          toolchain-sha256: ${{ env.PION_TOOLCHAIN_SHA256 }}
+
+      - name: Require the pinned toolchain
+        if: steps.pion.outputs.toolchain-hit != 'true'
+        run: |
+          echo "::error title=Pion toolchain::no prebuilt toolchain for ${PION_REV}: ${{ steps.pion.outputs.miss-reason }}"
+          exit 1
+
+      - name: Restore Pion caches
+        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        with:
+          mode: restore
+          pion-id: ${{ env.PION_REV }}
+
+      - name: Check (fmt, check, tests, oracle pixel gates, hygiene)
+        run: sh scripts/check.sh "$RUNNER_TEMP/threep-check"
+
+      - name: Upload oracle comparisons
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: oracle-macos
+          path: ${{ runner.temp }}/threep-check
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Save Pion caches
+        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        with:
+          mode: save
+          job-timeout-s: 180
+          save-reserve-s: 35
+          drop-testbin: true
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job macos duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::macos took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  ci-policy:
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@76e8077b672c066751ee8359dd23c3cae36a961f
+    with:
+      policy-ref: 76e8077b672c066751ee8359dd23c3cae36a961f
+      default-branch: main
+      max-timeout: 3
+      forbid-pr-cache-save: true

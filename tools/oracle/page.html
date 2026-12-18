@@ -1,0 +1,35 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>ThreeP oracle</title></head>
+<body style="margin:0">
+<script type="importmap">{ "imports": { "three": "/node_modules/three/build/three.module.js" } }</script>
+<script type="module">
+import * as THREE from 'three';
+import { SIZE, SCENE_NAMES, renderScene } from '/scenes.mjs';
+
+function toBase64(bytes) {
+	let s = '';
+	for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+	return btoa(s);
+}
+
+window.renderAll = (names) => {
+	const out = {};
+	for (const name of names) {
+		// A fresh renderer per scene so no GL state or program cache leaks between scenes.
+		const canvas = document.createElement('canvas');
+		canvas.width = SIZE; canvas.height = SIZE;
+		const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, preserveDrawingBuffer: true });
+		renderer.setPixelRatio(1);
+		renderer.setSize(SIZE, SIZE, false);
+		out[name] = toBase64(renderScene(renderer, name));
+		renderer.dispose();
+		renderer.forceContextLoss();
+	}
+	return { revision: THREE.REVISION, renderer: navigator.userAgent, images: out };
+};
+window.sceneNames = SCENE_NAMES;
+window.oracleReady = true;
+</script>
+</body>
+</html>

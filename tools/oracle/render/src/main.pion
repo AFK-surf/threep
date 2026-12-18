@@ -1,0 +1,67 @@
+///| Renders every oracle scene with ThreeP: `pionc run tools/oracle/render -- <out_dir> [scene ...]`.
+///| Writes `<out_dir>/<scene>.png` (512x512, top-down RGBA8, `antialias: false`).
+
+import "oracle_scenes"
+import "renderer"
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  if args.length() < 2 {
+    io_eprintln(world, "usage: oracle_render <out_dir> [scene ...]")
+    return 2
+  }
+  let out = args[1]
+  let names : Array[String] = []
+  for i in 2..args.length() {
+    names.push(args[i])
+  }
+  if names.length() == 0 {
+    for n in oracle_scenes::SCENE_NAMES {
+      names.push(n)
+    }
+  }
+  let _ = fs_mkdir_p(world, out)
+  let mut failed = 0
+  for name in names {
+    match oracle_scenes::build(name) {
+      Some(s) => {
+        // A fresh renderer per scene, like the Three.js side.
+        match renderer::WebGLRenderer::new(oracle_scenes::SIZE, oracle_scenes::SIZE, antialias=false) {
+          Ok(r) => {
+            r.tone_mapping = s.tone_mapping
+            r.tone_mapping_exposure = 1.0
+            r.set_clear_color(s.clear, alpha=1.0)
+            match r.render(s.scene, s.camera) {
+              Ok(_) =>
+              match r.save_png(world, "\{out}/\{name}.png") {
+                Ok(_) => io_println(world, "\{name}: ok (\{r.backend_name()})")
+                Err(e) => {
+                  io_eprintln(world, "\{name}: save failed: \{e}")
+                  failed += 1
+                }
+              }
+              Err(e) => {
+                io_eprintln(world, "\{name}: render failed: \{e}")
+                failed += 1
+              }
+            }
+            r.dispose()
+          }
+          Err(e) => {
+            io_eprintln(world, "\{name}: no renderer: \{e}")
+            failed += 1
+          }
+        }
+      }
+      None => {
+        io_eprintln(world, "unknown scene \{name}")
+        failed += 1
+      }
+    }
+  }
+  if failed > 0 {
+    1
+  } else {
+    0
+  }
+}

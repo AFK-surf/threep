@@ -1,0 +1,225 @@
+///| `Color` (Three.js r187) with `ColorManagement` enabled: components are stored
+///| in the Linear-sRGB working color space; hex values, CSS strings and the
+///| default `from_rgb` input space are sRGB, converted with Three.js's exact
+///| `SRGBToLinear` / `LinearToSRGB` transfer functions. CSS parsing is
+///| `css_color` from pion-packages.
+
+import "css_color"
+
+///| Texture / color space tags (`NoColorSpace`, `SRGBColorSpace`, `LinearSRGBColorSpace`).
+pub enum ColorSpace {
+  NoColorSpace
+  SRGB
+  LinearSRGB
+}
+
+///|
+pub fn ColorSpace::eq(self : ColorSpace, o : ColorSpace) -> Bool {
+  self.to_int() == o.to_int()
+}
+
+///|
+pub fn ColorSpace::to_int(self : ColorSpace) -> Int {
+  match self {
+    NoColorSpace => 0
+    SRGB => 1
+    LinearSRGB => 2
+  }
+}
+
+///| `SRGBToLinear` from `ColorManagement.js`.
+pub fn srgb_to_linear(c : Double) -> Double {
+  if c < 0.04045 {
+    c * 0.0773993808
+  } else {
+    (c * 0.9478672986 + 0.0521327014).pow(2.4)
+  }
+}
+
+///| `LinearToSRGB` from `ColorManagement.js`.
+pub fn linear_to_srgb(c : Double) -> Double {
+  if c < 0.0031308 {
+    c * 12.92
+  } else {
+    1.055 * c.pow(0.41666) - 0.055
+  }
+}
+
+///| A linear-sRGB color.
+pub val struct Color {
+  r : Double
+  g : Double
+  b : Double
+}
+
+///| Linear-sRGB components, no conversion (`Color.setRGB` in the working space).
+pub fn Color::new(r : Double, g : Double, b : Double) -> Color {
+  Color::{ r, g, b }
+}
+
+///|
+pub fn Color::white() -> Color {
+  Color::{ r: 1.0, g: 1.0, b: 1.0 }
+}
+
+///|
+pub fn Color::black() -> Color {
+  Color::{ r: 0.0, g: 0.0, b: 0.0 }
+}
+
+///| `Color.setScalar`.
+pub fn Color::scalar(s : Double) -> Color {
+  Color::{ r: s, g: s, b: s }
+}
+
+fn to_working(r : Double, g : Double, b : Double, space : ColorSpace) -> Color {
+  match space {
+    SRGB => Color::{ r: srgb_to_linear(r), g: srgb_to_linear(g), b: srgb_to_linear(b) }
+    _ => Color::{ r, g, b }
+  }
+}
+
+///| `Color.setHex(hex, SRGBColorSpace)`: `0xRRGGBB` in sRGB.
+pub fn Color::from_hex(hex : Int, color_space~ : ColorSpace = SRGB) -> Color {
+  to_working(
+    ((hex >> 16) & 255).to_double() / 255.0,
+    ((hex >> 8) & 255).to_double() / 255.0,
+    (hex & 255).to_double() / 255.0,
+    color_space,
+  )
+}
+
+///| `Color.setRGB(r, g, b, colorSpace)`; the default space is the linear working space.
+pub fn Color::from_rgb(r : Double, g : Double, b : Double, color_space~ : ColorSpace = LinearSRGB) -> Color {
+  to_working(r, g, b, color_space)
+}
+
+fn hue2rgb(p : Double, q : Double, t0 : Double) -> Double {
+  let mut t = t0
+  if t < 0.0 {
+    t += 1.0
+  }
+  if t > 1.0 {
+    t -= 1.0
+  }
+  if t < 1.0 / 6.0 {
+    return p + (q - p) * 6.0 * t
+  }
+  if t < 1.0 / 2.0 {
+    return q
+  }
+  if t < 2.0 / 3.0 {
+    return p + (q - p) * 6.0 * (2.0 / 3.0 - t)
+  }
+  p
+}
+
+///| `Color.setHSL(h, s, l, colorSpace)` (`h`, `s`, `l` in `[0, 1]`).
+pub fn Color::from_hsl(h0 : Double, s0 : Double, l0 : Double, color_space~ : ColorSpace = LinearSRGB) -> Color {
+  let h = euclidean_modulo(h0, 1.0)
+  let s = clamp(s0, 0.0, 1.0)
+  let l = clamp(l0, 0.0, 1.0)
+  if s == 0.0 {
+    return to_working(l, l, l, color_space)
+  }
+  let p = if l <= 0.5 { l * (1.0 + s) } else { l + s - l * s }
+  let q = 2.0 * l - p
+  to_working(hue2rgb(q, p, h + 1.0 / 3.0), hue2rgb(q, p, h), hue2rgb(q, p, h - 1.0 / 3.0), color_space)
+}
+
+///| `Color.setStyle` for any CSS Color 4/5 string (`"red"`, `"#3388ff"`, `"rgb(…)"`,
+///| `"hsl(…)"`, …), parsed by `css_color` and interpreted as sRGB. Alpha is ignored.
+pub fn Color::from_style(style : String) -> Result[Color, String] {
+  match css_color::parse(style) {
+    Ok(c) => {
+      let s = c.convert(css_color::ColorSpace::Srgb)
+      Ok(to_working(s.c0, s.c1, s.c2, SRGB))
+    }
+    Err(e) => Err(e.to_string())
+  }
+}
+
+///| Components in `color_space` (`Color.getRGB`).
+pub fn Color::get_rgb(self : Color, color_space~ : ColorSpace = LinearSRGB) -> (Double, Double, Double) {
+  match color_space {
+    SRGB => (linear_to_srgb(self.r), linear_to_srgb(self.g), linear_to_srgb(self.b))
+    _ => (self.r, self.g, self.b)
+  }
+}
+
+///| `Color.getHex`: sRGB `0xRRGGBB`.
+pub fn Color::get_hex(self : Color, color_space~ : ColorSpace = SRGB) -> Int {
+  let (r, g, b) = self.get_rgb(color_space~)
+  let ch = fn(v : Double) -> Int { (clamp(v * 255.0, 0.0, 255.0).round()).to_int() }
+  (ch(r) << 16) | (ch(g) << 8) | ch(b)
+}
+
+///| `Color.getHexString`.
+pub fn Color::get_hex_string(self : Color) -> String {
+  let digits = "0123456789abcdef"
+  let h = self.get_hex()
+  let sb = StringBuilder::new()
+  let mut shift = 20
+  while shift >= 0 {
+    sb.write_byte(digits[(h >> shift) & 15].to_byte())
+    shift -= 4
+  }
+  sb.to_string()
+}
+
+///| `Color.getHSL` (in `color_space`, default linear working space).
+pub fn Color::get_hsl(self : Color, color_space~ : ColorSpace = LinearSRGB) -> (Double, Double, Double) {
+  let (r, g, b) = self.get_rgb(color_space~)
+  let max = r.max(g).max(b)
+  let min = r.min(g).min(b)
+  let lightness = (min + max) / 2.0
+  if min == max {
+    return (0.0, 0.0, lightness)
+  }
+  let delta = max - min
+  let saturation = if lightness <= 0.5 { delta / (max + min) } else { delta / (2.0 - max - min) }
+  let mut hue = 0.0
+  if max == r {
+    hue = (g - b) / delta + (if g < b { 6.0 } else { 0.0 })
+  } else if max == g {
+    hue = (b - r) / delta + 2.0
+  } else {
+    hue = (r - g) / delta + 4.0
+  }
+  (hue / 6.0, saturation, lightness)
+}
+
+///|
+pub fn Color::add(self : Color, c : Color) -> Color {
+  Color::{ r: self.r + c.r, g: self.g + c.g, b: self.b + c.b }
+}
+
+///|
+pub fn Color::multiply(self : Color, c : Color) -> Color {
+  Color::{ r: self.r * c.r, g: self.g * c.g, b: self.b * c.b }
+}
+
+///|
+pub fn Color::multiply_scalar(self : Color, s : Double) -> Color {
+  Color::{ r: self.r * s, g: self.g * s, b: self.b * s }
+}
+
+///|
+pub fn Color::lerp(self : Color, c : Color, alpha : Double) -> Color {
+  Color::{
+    r: self.r + (c.r - self.r) * alpha,
+    g: self.g + (c.g - self.g) * alpha,
+    b: self.b + (c.b - self.b) * alpha,
+  }
+}
+
+///|
+pub fn Color::equals(self : Color, c : Color) -> Bool {
+  self.r == c.r && self.g == c.g && self.b == c.b
+}
+
+///| Lets `into color? : Color` parameters take an sRGB hex `Int` (`0x3388ff`).
+#into
+pub fn Color::from_hex_int(hex : Int) -> Color {
+  Color::from_hex(hex)
+}

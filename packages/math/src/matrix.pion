@@ -1,0 +1,907 @@
+///| Column-major matrices (Three.js r187 `Matrix3`, `Matrix4`); field `eN` is
+///| `elements[N]` of the Three.js matrix.
+
+///|
+pub val struct Matrix3 {
+  e0 : Double
+  e1 : Double
+  e2 : Double
+  e3 : Double
+  e4 : Double
+  e5 : Double
+  e6 : Double
+  e7 : Double
+  e8 : Double
+}
+
+///| Row-major arguments, like `Matrix3.set(n11, n12, ...)`.
+pub fn Matrix3::set(
+  n11 : Double,
+  n12 : Double,
+  n13 : Double,
+  n21 : Double,
+  n22 : Double,
+  n23 : Double,
+  n31 : Double,
+  n32 : Double,
+  n33 : Double,
+) -> Matrix3 {
+  Matrix3::{ e0: n11, e1: n21, e2: n31, e3: n12, e4: n22, e5: n32, e6: n13, e7: n23, e8: n33 }
+}
+
+///|
+pub fn Matrix3::identity() -> Matrix3 {
+  Matrix3::set(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+///| Upper-left 3x3 of a `Matrix4` (`Matrix3.setFromMatrix4`).
+pub fn Matrix3::from_matrix4(m : Matrix4) -> Matrix3 {
+  Matrix3::set(m.e0, m.e4, m.e8, m.e1, m.e5, m.e9, m.e2, m.e6, m.e10)
+}
+
+///|
+pub fn Matrix3::elements(self : Matrix3) -> FixedArray[Double] {
+  [self.e0, self.e1, self.e2, self.e3, self.e4, self.e5, self.e6, self.e7, self.e8]
+}
+
+///|
+pub fn Matrix3::multiply(self : Matrix3, b : Matrix3) -> Matrix3 {
+  let a11 = self.e0
+  let a12 = self.e3
+  let a13 = self.e6
+  let a21 = self.e1
+  let a22 = self.e4
+  let a23 = self.e7
+  let a31 = self.e2
+  let a32 = self.e5
+  let a33 = self.e8
+  let b11 = b.e0
+  let b12 = b.e3
+  let b13 = b.e6
+  let b21 = b.e1
+  let b22 = b.e4
+  let b23 = b.e7
+  let b31 = b.e2
+  let b32 = b.e5
+  let b33 = b.e8
+  Matrix3::set(
+    a11 * b11 + a12 * b21 + a13 * b31,
+    a11 * b12 + a12 * b22 + a13 * b32,
+    a11 * b13 + a12 * b23 + a13 * b33,
+    a21 * b11 + a22 * b21 + a23 * b31,
+    a21 * b12 + a22 * b22 + a23 * b32,
+    a21 * b13 + a22 * b23 + a23 * b33,
+    a31 * b11 + a32 * b21 + a33 * b31,
+    a31 * b12 + a32 * b22 + a33 * b32,
+    a31 * b13 + a32 * b23 + a33 * b33,
+  )
+}
+
+///|
+pub fn Matrix3::determinant(self : Matrix3) -> Double {
+  let a = self.e0
+  let b = self.e1
+  let c = self.e2
+  let d = self.e3
+  let e = self.e4
+  let f = self.e5
+  let g = self.e6
+  let h = self.e7
+  let i = self.e8
+  a * e * i - a * f * h - b * d * i + b * f * g + c * d * h - c * e * g
+}
+
+///| A singular matrix inverts to all zeros, like Three.js.
+pub fn Matrix3::invert(self : Matrix3) -> Matrix3 {
+  let n11 = self.e0
+  let n21 = self.e1
+  let n31 = self.e2
+  let n12 = self.e3
+  let n22 = self.e4
+  let n32 = self.e5
+  let n13 = self.e6
+  let n23 = self.e7
+  let n33 = self.e8
+  let t11 = n33 * n22 - n32 * n23
+  let t12 = n32 * n13 - n33 * n12
+  let t13 = n23 * n12 - n22 * n13
+  let det = n11 * t11 + n21 * t12 + n31 * t13
+  if det == 0.0 {
+    return Matrix3::{ e0: 0.0, e1: 0.0, e2: 0.0, e3: 0.0, e4: 0.0, e5: 0.0, e6: 0.0, e7: 0.0, e8: 0.0 }
+  }
+  let inv = 1.0 / det
+  Matrix3::{
+    e0: t11 * inv,
+    e1: (n31 * n23 - n33 * n21) * inv,
+    e2: (n32 * n21 - n31 * n22) * inv,
+    e3: t12 * inv,
+    e4: (n33 * n11 - n31 * n13) * inv,
+    e5: (n31 * n12 - n32 * n11) * inv,
+    e6: t13 * inv,
+    e7: (n21 * n13 - n23 * n11) * inv,
+    e8: (n22 * n11 - n21 * n12) * inv,
+  }
+}
+
+///|
+pub fn Matrix3::transpose(self : Matrix3) -> Matrix3 {
+  Matrix3::{
+    e0: self.e0,
+    e1: self.e3,
+    e2: self.e6,
+    e3: self.e1,
+    e4: self.e4,
+    e5: self.e7,
+    e6: self.e2,
+    e7: self.e5,
+    e8: self.e8,
+  }
+}
+
+///| `Matrix3.getNormalMatrix`: inverse transpose of the upper 3x3.
+pub fn Matrix3::normal_matrix(m : Matrix4) -> Matrix3 {
+  Matrix3::from_matrix4(m).invert().transpose()
+}
+
+///| `Matrix3.setUvTransform` (texture `repeat`/`offset`/`rotation`/`center`).
+pub fn Matrix3::uv_transform(
+  tx : Double,
+  ty : Double,
+  sx : Double,
+  sy : Double,
+  rotation : Double,
+  cx : Double,
+  cy : Double,
+) -> Matrix3 {
+  let c = rotation.cos()
+  let s = rotation.sin()
+  Matrix3::set(
+    sx * c,
+    sx * s,
+    -sx * (c * cx + s * cy) + cx + tx,
+    -sy * s,
+    sy * c,
+    -sy * (-s * cx + c * cy) + cy + ty,
+    0.0,
+    0.0,
+    1.0,
+  )
+}
+
+///|
+pub fn Matrix3::equals(self : Matrix3, m : Matrix3) -> Bool {
+  let a = self.elements()
+  let b = m.elements()
+  for i in 0..9 {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+///| Coordinate system of clip space depth: OpenGL/WebGL `[-1, 1]` or WebGPU/Metal `[0, 1]`.
+pub enum CoordinateSystem {
+  WebGL
+  WebGPU
+}
+
+///|
+pub val struct Matrix4 {
+  e0 : Double
+  e1 : Double
+  e2 : Double
+  e3 : Double
+  e4 : Double
+  e5 : Double
+  e6 : Double
+  e7 : Double
+  e8 : Double
+  e9 : Double
+  e10 : Double
+  e11 : Double
+  e12 : Double
+  e13 : Double
+  e14 : Double
+  e15 : Double
+}
+
+///| Row-major arguments, like `Matrix4.set(n11, n12, ...)`.
+pub fn Matrix4::set(
+  n11 : Double,
+  n12 : Double,
+  n13 : Double,
+  n14 : Double,
+  n21 : Double,
+  n22 : Double,
+  n23 : Double,
+  n24 : Double,
+  n31 : Double,
+  n32 : Double,
+  n33 : Double,
+  n34 : Double,
+  n41 : Double,
+  n42 : Double,
+  n43 : Double,
+  n44 : Double,
+) -> Matrix4 {
+  Matrix4::{
+    e0: n11,
+    e1: n21,
+    e2: n31,
+    e3: n41,
+    e4: n12,
+    e5: n22,
+    e6: n32,
+    e7: n42,
+    e8: n13,
+    e9: n23,
+    e10: n33,
+    e11: n43,
+    e12: n14,
+    e13: n24,
+    e14: n34,
+    e15: n44,
+  }
+}
+
+///|
+pub fn Matrix4::identity() -> Matrix4 {
+  Matrix4::set(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+///|
+pub fn Matrix4::zero() -> Matrix4 {
+  Matrix4::set(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+}
+
+///| Column-major `elements` (`Matrix4.fromArray`).
+pub fn Matrix4::from_array(a : FixedArray[Double]) -> Matrix4 {
+  Matrix4::{
+    e0: a[0],
+    e1: a[1],
+    e2: a[2],
+    e3: a[3],
+    e4: a[4],
+    e5: a[5],
+    e6: a[6],
+    e7: a[7],
+    e8: a[8],
+    e9: a[9],
+    e10: a[10],
+    e11: a[11],
+    e12: a[12],
+    e13: a[13],
+    e14: a[14],
+    e15: a[15],
+  }
+}
+
+///|
+pub fn Matrix4::elements(self : Matrix4) -> FixedArray[Double] {
+  [
+    self.e0, self.e1, self.e2, self.e3, self.e4, self.e5, self.e6, self.e7, self.e8,
+    self.e9, self.e10, self.e11, self.e12, self.e13, self.e14, self.e15,
+  ]
+}
+
+///|
+pub fn Matrix4::from_matrix3(m : Matrix3) -> Matrix4 {
+  Matrix4::set(m.e0, m.e3, m.e6, 0.0, m.e1, m.e4, m.e7, 0.0, m.e2, m.e5, m.e8, 0.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+///| `Matrix4.makeBasis`.
+pub fn Matrix4::make_basis(x : Vector3, y : Vector3, z : Vector3) -> Matrix4 {
+  Matrix4::set(x.x, y.x, z.x, 0.0, x.y, y.y, z.y, 0.0, x.z, y.z, z.z, 0.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+///| `Matrix4.makeTranslation`.
+pub fn Matrix4::make_translation(x : Double, y : Double, z : Double) -> Matrix4 {
+  Matrix4::set(1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z, 0.0, 0.0, 0.0, 1.0)
+}
+
+///| `Matrix4.makeScale`.
+pub fn Matrix4::make_scale(x : Double, y : Double, z : Double) -> Matrix4 {
+  Matrix4::set(x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, z, 0.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+///|
+pub fn Matrix4::make_rotation_x(theta : Double) -> Matrix4 {
+  let c = theta.cos()
+  let s = theta.sin()
+  Matrix4::set(1.0, 0.0, 0.0, 0.0, 0.0, c, -s, 0.0, 0.0, s, c, 0.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+///|
+pub fn Matrix4::make_rotation_y(theta : Double) -> Matrix4 {
+  let c = theta.cos()
+  let s = theta.sin()
+  Matrix4::set(c, 0.0, s, 0.0, 0.0, 1.0, 0.0, 0.0, -s, 0.0, c, 0.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+///|
+pub fn Matrix4::make_rotation_z(theta : Double) -> Matrix4 {
+  let c = theta.cos()
+  let s = theta.sin()
+  Matrix4::set(c, -s, 0.0, 0.0, s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+///| `Matrix4.makeRotationAxis` (axis must be normalized).
+pub fn Matrix4::make_rotation_axis(axis : Vector3, angle : Double) -> Matrix4 {
+  let c = angle.cos()
+  let s = angle.sin()
+  let t = 1.0 - c
+  let x = axis.x
+  let y = axis.y
+  let z = axis.z
+  let tx = t * x
+  let ty = t * y
+  Matrix4::set(
+    tx * x + c,
+    tx * y - s * z,
+    tx * z + s * y,
+    0.0,
+    tx * y + s * z,
+    ty * y + c,
+    ty * z - s * x,
+    0.0,
+    tx * z - s * y,
+    ty * z + s * x,
+    t * z * z + c,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+  )
+}
+
+///| `Matrix4.makeRotationFromEuler`.
+pub fn Matrix4::make_rotation_from_euler(euler : Euler) -> Matrix4 {
+  let a = euler.x.cos()
+  let b = euler.x.sin()
+  let c = euler.y.cos()
+  let d = euler.y.sin()
+  let e = euler.z.cos()
+  let f = euler.z.sin()
+  let te = FixedArray::make(16, 0.0)
+  match euler.order {
+    XYZ => {
+      let ae = a * e
+      let af = a * f
+      let be = b * e
+      let bf = b * f
+      te[0] = c * e
+      te[4] = -c * f
+      te[8] = d
+      te[1] = af + be * d
+      te[5] = ae - bf * d
+      te[9] = -b * c
+      te[2] = bf - ae * d
+      te[6] = be + af * d
+      te[10] = a * c
+    }
+    YXZ => {
+      let ce = c * e
+      let cf = c * f
+      let de = d * e
+      let df = d * f
+      te[0] = ce + df * b
+      te[4] = de * b - cf
+      te[8] = a * d
+      te[1] = a * f
+      te[5] = a * e
+      te[9] = -b
+      te[2] = cf * b - de
+      te[6] = df + ce * b
+      te[10] = a * c
+    }
+    ZXY => {
+      let ce = c * e
+      let cf = c * f
+      let de = d * e
+      let df = d * f
+      te[0] = ce - df * b
+      te[4] = -a * f
+      te[8] = de + cf * b
+      te[1] = cf + de * b
+      te[5] = a * e
+      te[9] = df - ce * b
+      te[2] = -a * d
+      te[6] = b
+      te[10] = a * c
+    }
+    ZYX => {
+      let ae = a * e
+      let af = a * f
+      let be = b * e
+      let bf = b * f
+      te[0] = c * e
+      te[4] = be * d - af
+      te[8] = ae * d + bf
+      te[1] = c * f
+      te[5] = bf * d + ae
+      te[9] = af * d - be
+      te[2] = -d
+      te[6] = b * c
+      te[10] = a * c
+    }
+    YZX => {
+      let ac = a * c
+      let ad = a * d
+      let bc = b * c
+      let bd = b * d
+      te[0] = c * e
+      te[4] = bd - ac * f
+      te[8] = bc * f + ad
+      te[1] = f
+      te[5] = a * e
+      te[9] = -b * e
+      te[2] = -d * e
+      te[6] = ad * f + bc
+      te[10] = ac - bd * f
+    }
+    XZY => {
+      let ac = a * c
+      let ad = a * d
+      let bc = b * c
+      let bd = b * d
+      te[0] = c * e
+      te[4] = -f
+      te[8] = d * e
+      te[1] = ac * f + bd
+      te[5] = a * e
+      te[9] = ad * f - bc
+      te[2] = bc * f - ad
+      te[6] = b * e
+      te[10] = bd * f + ac
+    }
+  }
+  te[15] = 1.0
+  Matrix4::from_array(te)
+}
+
+///| `Matrix4.makeRotationFromQuaternion`.
+pub fn Matrix4::make_rotation_from_quaternion(q : Quaternion) -> Matrix4 {
+  Matrix4::compose(Vector3::zero(), q, Vector3::one())
+}
+
+///| `Matrix4.compose(position, quaternion, scale)`.
+pub fn Matrix4::compose(position : Vector3, q : Quaternion, scale : Vector3) -> Matrix4 {
+  let x = q.x
+  let y = q.y
+  let z = q.z
+  let w = q.w
+  let x2 = x + x
+  let y2 = y + y
+  let z2 = z + z
+  let xx = x * x2
+  let xy = x * y2
+  let xz = x * z2
+  let yy = y * y2
+  let yz = y * z2
+  let zz = z * z2
+  let wx = w * x2
+  let wy = w * y2
+  let wz = w * z2
+  let sx = scale.x
+  let sy = scale.y
+  let sz = scale.z
+  Matrix4::{
+    e0: (1.0 - (yy + zz)) * sx,
+    e1: (xy + wz) * sx,
+    e2: (xz - wy) * sx,
+    e3: 0.0,
+    e4: (xy - wz) * sy,
+    e5: (1.0 - (xx + zz)) * sy,
+    e6: (yz + wx) * sy,
+    e7: 0.0,
+    e8: (xz + wy) * sz,
+    e9: (yz - wx) * sz,
+    e10: (1.0 - (xx + yy)) * sz,
+    e11: 0.0,
+    e12: position.x,
+    e13: position.y,
+    e14: position.z,
+    e15: 1.0,
+  }
+}
+
+///| Result of `Matrix4.decompose`.
+pub val struct Decomposed {
+  position : Vector3
+  quaternion : Quaternion
+  scale : Vector3
+}
+
+///| `Matrix4.decompose`; a singular upper 3x3 gives unit scale and identity rotation.
+pub fn Matrix4::decompose(self : Matrix4) -> Decomposed {
+  let position = Vector3::new(self.e12, self.e13, self.e14)
+  let det = self.determinant_affine()
+  if det == 0.0 {
+    return Decomposed::{ position, quaternion: Quaternion::identity(), scale: Vector3::one() }
+  }
+  let mut sx = Vector3::new(self.e0, self.e1, self.e2).length()
+  let sy = Vector3::new(self.e4, self.e5, self.e6).length()
+  let sz = Vector3::new(self.e8, self.e9, self.e10).length()
+  if det < 0.0 {
+    sx = -sx
+  }
+  let ix = 1.0 / sx
+  let iy = 1.0 / sy
+  let iz = 1.0 / sz
+  let m = Matrix4::{
+    ..self,
+    e0: self.e0 * ix,
+    e1: self.e1 * ix,
+    e2: self.e2 * ix,
+    e4: self.e4 * iy,
+    e5: self.e5 * iy,
+    e6: self.e6 * iy,
+    e8: self.e8 * iz,
+    e9: self.e9 * iz,
+    e10: self.e10 * iz,
+  }
+  Decomposed::{
+    position,
+    quaternion: Quaternion::from_rotation_matrix(m),
+    scale: Vector3::new(sx, sy, sz),
+  }
+}
+
+///| `Matrix4.lookAt(eye, target, up)`: replaces only the rotation part.
+pub fn Matrix4::look_at(self : Matrix4, eye : Vector3, target : Vector3, up : Vector3) -> Matrix4 {
+  let mut z = eye.sub(target)
+  if z.length_sq() == 0.0 {
+    z = z.with_z(1.0)
+  }
+  z = z.normalize()
+  let mut x = up.cross(z)
+  if x.length_sq() == 0.0 {
+    if up.z.abs() == 1.0 {
+      z = z.with_x(z.x + 0.0001)
+    } else {
+      z = z.with_z(z.z + 0.0001)
+    }
+    z = z.normalize()
+    x = up.cross(z)
+  }
+  x = x.normalize()
+  let y = z.cross(x)
+  Matrix4::{
+    ..self,
+    e0: x.x,
+    e4: y.x,
+    e8: z.x,
+    e1: x.y,
+    e5: y.y,
+    e9: z.y,
+    e2: x.z,
+    e6: y.z,
+    e10: z.z,
+  }
+}
+
+///| `a.multiply(b)` is `multiplyMatrices(a, b)`.
+pub fn Matrix4::multiply(self : Matrix4, b : Matrix4) -> Matrix4 {
+  let a11 = self.e0
+  let a12 = self.e4
+  let a13 = self.e8
+  let a14 = self.e12
+  let a21 = self.e1
+  let a22 = self.e5
+  let a23 = self.e9
+  let a24 = self.e13
+  let a31 = self.e2
+  let a32 = self.e6
+  let a33 = self.e10
+  let a34 = self.e14
+  let a41 = self.e3
+  let a42 = self.e7
+  let a43 = self.e11
+  let a44 = self.e15
+  let b11 = b.e0
+  let b12 = b.e4
+  let b13 = b.e8
+  let b14 = b.e12
+  let b21 = b.e1
+  let b22 = b.e5
+  let b23 = b.e9
+  let b24 = b.e13
+  let b31 = b.e2
+  let b32 = b.e6
+  let b33 = b.e10
+  let b34 = b.e14
+  let b41 = b.e3
+  let b42 = b.e7
+  let b43 = b.e11
+  let b44 = b.e15
+  Matrix4::{
+    e0: a11 * b11 + a12 * b21 + a13 * b31 + a14 * b41,
+    e4: a11 * b12 + a12 * b22 + a13 * b32 + a14 * b42,
+    e8: a11 * b13 + a12 * b23 + a13 * b33 + a14 * b43,
+    e12: a11 * b14 + a12 * b24 + a13 * b34 + a14 * b44,
+    e1: a21 * b11 + a22 * b21 + a23 * b31 + a24 * b41,
+    e5: a21 * b12 + a22 * b22 + a23 * b32 + a24 * b42,
+    e9: a21 * b13 + a22 * b23 + a23 * b33 + a24 * b43,
+    e13: a21 * b14 + a22 * b24 + a23 * b34 + a24 * b44,
+    e2: a31 * b11 + a32 * b21 + a33 * b31 + a34 * b41,
+    e6: a31 * b12 + a32 * b22 + a33 * b32 + a34 * b42,
+    e10: a31 * b13 + a32 * b23 + a33 * b33 + a34 * b43,
+    e14: a31 * b14 + a32 * b24 + a33 * b34 + a34 * b44,
+    e3: a41 * b11 + a42 * b21 + a43 * b31 + a44 * b41,
+    e7: a41 * b12 + a42 * b22 + a43 * b32 + a44 * b42,
+    e11: a41 * b13 + a42 * b23 + a43 * b33 + a44 * b43,
+    e15: a41 * b14 + a42 * b24 + a43 * b34 + a44 * b44,
+  }
+}
+
+///|
+pub fn Matrix4::premultiply(self : Matrix4, a : Matrix4) -> Matrix4 {
+  a.multiply(self)
+}
+
+///|
+pub fn Matrix4::multiply_scalar(self : Matrix4, s : Double) -> Matrix4 {
+  let a = self.elements()
+  for i in 0..16 {
+    a[i] = a[i] * s
+  }
+  Matrix4::from_array(a)
+}
+
+///|
+pub fn Matrix4::determinant(self : Matrix4) -> Double {
+  let n11 = self.e0
+  let n12 = self.e4
+  let n13 = self.e8
+  let n14 = self.e12
+  let n21 = self.e1
+  let n22 = self.e5
+  let n23 = self.e9
+  let n24 = self.e13
+  let n31 = self.e2
+  let n32 = self.e6
+  let n33 = self.e10
+  let n34 = self.e14
+  let n41 = self.e3
+  let n42 = self.e7
+  let n43 = self.e11
+  let n44 = self.e15
+  let t11 = n23 * n34 - n24 * n33
+  let t12 = n22 * n34 - n24 * n32
+  let t13 = n22 * n33 - n23 * n32
+  let t21 = n21 * n34 - n24 * n31
+  let t22 = n21 * n33 - n23 * n31
+  let t23 = n21 * n32 - n22 * n31
+  n11 * (n42 * t11 - n43 * t12 + n44 * t13) -
+  n12 * (n41 * t11 - n43 * t21 + n44 * t22) +
+  n13 * (n41 * t12 - n42 * t21 + n44 * t23) -
+  n14 * (n41 * t13 - n42 * t22 + n43 * t23)
+}
+
+///|
+pub fn Matrix4::determinant_affine(self : Matrix4) -> Double {
+  let n11 = self.e0
+  let n12 = self.e4
+  let n13 = self.e8
+  let n21 = self.e1
+  let n22 = self.e5
+  let n23 = self.e9
+  let n31 = self.e2
+  let n32 = self.e6
+  let n33 = self.e10
+  n11 * (n22 * n33 - n23 * n32) - n12 * (n21 * n33 - n23 * n31) + n13 * (n21 * n32 - n22 * n31)
+}
+
+///|
+pub fn Matrix4::transpose(self : Matrix4) -> Matrix4 {
+  Matrix4::{
+    e0: self.e0,
+    e1: self.e4,
+    e2: self.e8,
+    e3: self.e12,
+    e4: self.e1,
+    e5: self.e5,
+    e6: self.e9,
+    e7: self.e13,
+    e8: self.e2,
+    e9: self.e6,
+    e10: self.e10,
+    e11: self.e14,
+    e12: self.e3,
+    e13: self.e7,
+    e14: self.e11,
+    e15: self.e15,
+  }
+}
+
+///|
+pub fn Matrix4::set_position(self : Matrix4, v : Vector3) -> Matrix4 {
+  Matrix4::{ ..self, e12: v.x, e13: v.y, e14: v.z }
+}
+
+///| A singular matrix inverts to all zeros, like Three.js.
+pub fn Matrix4::invert(self : Matrix4) -> Matrix4 {
+  let n11 = self.e0
+  let n21 = self.e1
+  let n31 = self.e2
+  let n41 = self.e3
+  let n12 = self.e4
+  let n22 = self.e5
+  let n32 = self.e6
+  let n42 = self.e7
+  let n13 = self.e8
+  let n23 = self.e9
+  let n33 = self.e10
+  let n43 = self.e11
+  let n14 = self.e12
+  let n24 = self.e13
+  let n34 = self.e14
+  let n44 = self.e15
+  let t1 = n11 * n22 - n21 * n12
+  let t2 = n11 * n32 - n31 * n12
+  let t3 = n11 * n42 - n41 * n12
+  let t4 = n21 * n32 - n31 * n22
+  let t5 = n21 * n42 - n41 * n22
+  let t6 = n31 * n42 - n41 * n32
+  let t7 = n13 * n24 - n23 * n14
+  let t8 = n13 * n34 - n33 * n14
+  let t9 = n13 * n44 - n43 * n14
+  let t10 = n23 * n34 - n33 * n24
+  let t11 = n23 * n44 - n43 * n24
+  let t12 = n33 * n44 - n43 * n34
+  let det = t1 * t12 - t2 * t11 + t3 * t10 + t4 * t9 - t5 * t8 + t6 * t7
+  if det == 0.0 {
+    return Matrix4::zero()
+  }
+  let d = 1.0 / det
+  Matrix4::{
+    e0: (n22 * t12 - n32 * t11 + n42 * t10) * d,
+    e1: (n31 * t11 - n21 * t12 - n41 * t10) * d,
+    e2: (n24 * t6 - n34 * t5 + n44 * t4) * d,
+    e3: (n33 * t5 - n23 * t6 - n43 * t4) * d,
+    e4: (n32 * t9 - n12 * t12 - n42 * t8) * d,
+    e5: (n11 * t12 - n31 * t9 + n41 * t8) * d,
+    e6: (n34 * t3 - n14 * t6 - n44 * t2) * d,
+    e7: (n13 * t6 - n33 * t3 + n43 * t2) * d,
+    e8: (n12 * t11 - n22 * t9 + n42 * t7) * d,
+    e9: (n21 * t9 - n11 * t11 - n41 * t7) * d,
+    e10: (n14 * t5 - n24 * t3 + n44 * t1) * d,
+    e11: (n23 * t3 - n13 * t5 - n43 * t1) * d,
+    e12: (n22 * t8 - n12 * t10 - n32 * t7) * d,
+    e13: (n11 * t10 - n21 * t8 + n31 * t7) * d,
+    e14: (n24 * t2 - n14 * t4 - n34 * t1) * d,
+    e15: (n13 * t4 - n23 * t2 + n33 * t1) * d,
+  }
+}
+
+///| `Matrix4.scale(v)`: scales the basis columns.
+pub fn Matrix4::scale(self : Matrix4, v : Vector3) -> Matrix4 {
+  Matrix4::{
+    ..self,
+    e0: self.e0 * v.x,
+    e4: self.e4 * v.y,
+    e8: self.e8 * v.z,
+    e1: self.e1 * v.x,
+    e5: self.e5 * v.y,
+    e9: self.e9 * v.z,
+    e2: self.e2 * v.x,
+    e6: self.e6 * v.y,
+    e10: self.e10 * v.z,
+    e3: self.e3 * v.x,
+    e7: self.e7 * v.y,
+    e11: self.e11 * v.z,
+  }
+}
+
+///|
+pub fn Matrix4::max_scale_on_axis(self : Matrix4) -> Double {
+  let sx = self.e0 * self.e0 + self.e1 * self.e1 + self.e2 * self.e2
+  let sy = self.e4 * self.e4 + self.e5 * self.e5 + self.e6 * self.e6
+  let sz = self.e8 * self.e8 + self.e9 * self.e9 + self.e10 * self.e10
+  sx.max(sy).max(sz).sqrt()
+}
+
+///| `Matrix4.extractRotation`: rotation part with scale removed.
+pub fn Matrix4::extract_rotation(self : Matrix4) -> Matrix4 {
+  if self.determinant_affine() == 0.0 {
+    return Matrix4::identity()
+  }
+  let sx = 1.0 / Vector3::from_matrix_column(self, 0).length()
+  let sy = 1.0 / Vector3::from_matrix_column(self, 1).length()
+  let sz = 1.0 / Vector3::from_matrix_column(self, 2).length()
+  Matrix4::{
+    e0: self.e0 * sx,
+    e1: self.e1 * sx,
+    e2: self.e2 * sx,
+    e3: 0.0,
+    e4: self.e4 * sy,
+    e5: self.e5 * sy,
+    e6: self.e6 * sy,
+    e7: 0.0,
+    e8: self.e8 * sz,
+    e9: self.e9 * sz,
+    e10: self.e10 * sz,
+    e11: 0.0,
+    e12: 0.0,
+    e13: 0.0,
+    e14: 0.0,
+    e15: 1.0,
+  }
+}
+
+///| `Matrix4.makePerspective` (frustum bounds).
+pub fn Matrix4::make_perspective(
+  left : Double,
+  right : Double,
+  top : Double,
+  bottom : Double,
+  near : Double,
+  far : Double,
+  coordinate_system~ : CoordinateSystem = WebGL,
+  reversed_depth~ : Bool = false,
+) -> Matrix4 {
+  let x = 2.0 * near / (right - left)
+  let y = 2.0 * near / (top - bottom)
+  let a = (right + left) / (right - left)
+  let b = (top + bottom) / (top - bottom)
+  let (c, d) = if reversed_depth {
+    (near / (far - near), far * near / (far - near))
+  } else {
+    match coordinate_system {
+      WebGL => (-(far + near) / (far - near), -2.0 * far * near / (far - near))
+      WebGPU => (-far / (far - near), -far * near / (far - near))
+    }
+  }
+  Matrix4::set(x, 0.0, a, 0.0, 0.0, y, b, 0.0, 0.0, 0.0, c, d, 0.0, 0.0, -1.0, 0.0)
+}
+
+///| `Matrix4.makeOrthographic`.
+pub fn Matrix4::make_orthographic(
+  left : Double,
+  right : Double,
+  top : Double,
+  bottom : Double,
+  near : Double,
+  far : Double,
+  coordinate_system~ : CoordinateSystem = WebGL,
+  reversed_depth~ : Bool = false,
+) -> Matrix4 {
+  let x = 2.0 / (right - left)
+  let y = 2.0 / (top - bottom)
+  let a = -(right + left) / (right - left)
+  let b = -(top + bottom) / (top - bottom)
+  let (c, d) = if reversed_depth {
+    (1.0 / (far - near), far / (far - near))
+  } else {
+    match coordinate_system {
+      WebGL => (-2.0 / (far - near), -(far + near) / (far - near))
+      WebGPU => (-1.0 / (far - near), -near / (far - near))
+    }
+  }
+  Matrix4::set(x, 0.0, 0.0, a, 0.0, y, 0.0, b, 0.0, 0.0, c, d, 0.0, 0.0, 0.0, 1.0)
+}
+
+///|
+pub fn Matrix4::equals(self : Matrix4, m : Matrix4) -> Bool {
+  let a = self.elements()
+  let b = m.elements()
+  for i in 0..16 {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+///|
+pub fn Matrix4::is_finite(self : Matrix4) -> Bool {
+  let a = self.elements()
+  for i in 0..16 {
+    if !a[i].is_finite() {
+      return false
+    }
+  }
+  true
+}

@@ -1,0 +1,12 @@
+[package]
+name = "textures"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+math = { workspace = true }
+png = { workspace = true }
+jpeg = { workspace = true }
+webp = { workspace = true }
+bmp = { workspace = true }
+gif = { workspace = true }

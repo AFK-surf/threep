@@ -17,21 +17,38 @@ packages/materials   Basic, Normal, Depth, Lambert, Phong, Standard, LineBasic, 
 packages/lights      Ambient, Hemisphere, Directional, Point, Spot
 packages/shaders     WGSL shader generator (r187 ShaderChunk semantics)
 packages/renderer    WebGLRenderer-compatible renderer on the pion-native gpu device
-packages/threep      Facade: `import "threep"`
+packages/threep      Facade: `import "threep"` (consumer/: its tests, as a downstream package sees it)
 tools/oracle         Three.js r187 reference renders and pixel comparison
 ```
 
 ## Quick start
 
 ```sh
-pionc check .
-pionc test .
+sh scripts/check.sh    # fmt, check, unit tests (offscreen GPU), oracle pixel gates, hygiene, clean worktree
 ```
+
+The unit tests render on the real device: EGL/GLES3 (Mesa llvmpipe on headless Linux: `libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri`) or Metal on macOS.
 
 ## Three.js r187 parity
 
-`tools/oracle` renders every benchmark scene with real Three.js `0.187.0` (headless Chromium, WebGL2, `antialias: false`, 512×512) and `tools/oracle/compare.py` reports PSNR, MAE, max difference, share of pixels within 2 levels, and SSIM against ThreeP's output, with side-by-side `Three.js | ThreeP | 10× diff` images.
+`tools/oracle` renders the ten benchmark scenes with real Three.js `0.187.0` in headless Chromium (WebGL2, `antialias: false`, 512×512); `pionc run tools/oracle/render -- <dir>` renders the same scenes (`tools/oracle/scenes`, identical parameters and creation order) with ThreeP. Two references are kept, each with a `manifest.json` naming the browser and GL renderer:
+
+| Reference | Command (in `tools/oracle`, after `npm ci`) | Gate (`compare.py --gate`) |
+|---|---|---|
+| `ref/gl-egl` | `node render.mjs --angle gl-egl` (ANGLE on Mesa llvmpipe, the rasterizer ThreeP's GLES3 backend uses) | `primary`: every scene alpha difference ≤ 1, MAE ≤ 0.15/255, ≥ 99.9 % of pixels within 1 level, interior pixels PSNR ≥ 60 dB and max difference ≤ 1, PSNR ≥ 60 dB and max difference ≤ 1 over the whole image except row 164 of `07_alpha_fog`; every other scene also SSIM ≥ 0.999 |
+| `ref/swiftshader` | `node render.mjs --angle swiftshader` (a different rasterizer) | `secondary`: alpha difference ≤ 1, SSIM ≥ 0.995 and MAE ≤ 1.0/255 |
+
+Interior pixels exclude 1-pixel edges (silhouettes, nearest-filtered texel boundaries): a pixel is interior when its 8 neighbours lie within 8 levels of it in the reference (the image under test never decides which of its own pixels are checked). `python3 tools/oracle/test_compare.py` checks that corrupted renders (alpha cleared, one wrong pixel, a sharp-edged defect) fail. `07_alpha_fog` has a plane edge projected 0.001 px from a pixel centre (row 164); ThreeP's GPU layer uses a top-left framebuffer origin on every backend while WebGL on GLES is bottom-left, so that one row's fill-rule tie breaks the other way (whole image 41.95 dB, 99.94 % within 1 level, interior identical). `compare.py` reports whole-image and interior PSNR, MAE, max difference, within-1 share and SSIM for every scene and writes `Three.js | ThreeP | 10× diff` triptychs. CI runs both gates on Linux and the secondary gate on macOS (Metal).
+
+## Renderer notes
+
+- Framebuffer, viewport and scissor follow the `gpu` device's top-left origin; `set_viewport` / `set_scissor` take Three.js bottom-left rectangles and convert them, scaled by the pixel ratio and rounded like `setViewport` / `setScissor` (`Math.round`). A viewport outside the drawing buffer is refused (`render` returns an error) rather than clamped.
+- Points are drawn as screen-space squares of `size` pixels (times the pixel ratio, with `sizeAttenuation` under a perspective camera), expanded in the vertex shader: neither WGSL nor Metal can size point primitives.
+- Lights share 256 `vec4` uniform slots (directional 2, point 2, spot 4, hemisphere 3 each; for example 128 directional lights). Lights past that are dropped in slot order, the same way for the program and the uniform block.
+- Line width is always 1 pixel (as in WebGL on most platforms).
+- Not supported yet by the `gpu` device (pion-native `gpu` 0.1), to be added upstream in M2: `material.polygon_offset` and the `NearestMipmapNearest` / `LinearMipmapNearest` / `NearestMipmapLinear` minification filters. `render` returns an error for them instead of drawing without them.
+- A `Points` object is always drawn as sprites: with a `PointsMaterial` of its `size`, with any other material (for example `scene.override_material`) of 1 pixel. A points geometry with a `uv` attribute samples its map at that uv (`USE_POINTS_UV`), otherwise across the sprite (`gl_PointCoord`).
 
 ## License
 
-MIT
+MIT. ThreeP ports formulas, data and algorithms from three.js r187 (MIT); see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

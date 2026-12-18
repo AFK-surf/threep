@@ -1,0 +1,273 @@
+import "materials"
+import "math"
+
+///| Decodes an IEEE 754 binary16 bit pattern.
+fn half_to_double(h : Int) -> Double {
+  let sign = if (h & 0x8000) != 0 { -1.0 } else { 1.0 }
+  let exp = (h >> 10) & 0x1F
+  let mant = (h & 0x3FF).to_double()
+  if exp == 0 {
+    sign * mant * (2.0).pow(-24.0)
+  } else if exp == 31 {
+    if mant == 0.0 { sign / 0.0 } else { 0.0 / 0.0 }
+  } else {
+    sign * (1.0 + mant / 1024.0) * (2.0).pow((exp - 15).to_double())
+  }
+}
+
+fn kinds() -> Array[materials::MaterialKind] {
+  [.Basic, .Normal, .Depth, .Lambert, .Phong, .Standard, .LineBasic, .Points]
+}
+
+fn tone_mappings() -> Array[materials::ToneMapping] {
+  [
+    .NoToneMapping, .LinearToneMapping, .ReinhardToneMapping, .CineonToneMapping, .ACESFilmicToneMapping, .AgXToneMapping,
+    .NeutralToneMapping,
+  ]
+}
+
+fn must_compile(key : ProgramKey) -> CompiledProgram {
+  match compile(key) {
+    Ok(p) => {
+      if !p.glsl_vertex.starts_with("#version 300 es") || !p.glsl_fragment.starts_with("#version 300 es") {
+        panic("\{key.cache_key()}: not GLSL ES 3.00")
+      }
+      // GLSL ES 3.00 has no relational operators on vectors (needs lessThanEqual & co.).
+      for bad in ["<= vec", "< vec", ">= vec", "> vec"] {
+        if p.glsl_fragment.contains(bad) || p.glsl_vertex.contains(bad) {
+          panic("\{key.cache_key()}: vector relational operator `\{bad}` in GLSL")
+        }
+      }
+      if !p.msl_source.contains("vertex ") || !p.msl_source.contains("fragment ") {
+        panic("\{key.cache_key()}: MSL lacks entry points")
+      }
+      p
+    }
+    Err(e) => panic("\{key.cache_key()}: \{e}\n\{generate_wgsl(key)}")
+  }
+}
+
+test "every material variant translates to GLSL ES 3.00 and MSL" {
+  let fogs : Array[FogMode] = [NoFog, LinearFog, Exp2Fog]
+  let mut n = 0
+  let seen : Map[String, Bool] = Map::new()
+  for kind in kinds() {
+    for bits in 0..32 {
+      for side in 0..3 {
+        for fog in fogs {
+          let k = ProgramKey::new(kind)
+          let key = ProgramKey::{
+            ..k,
+            use_map: (bits & 1) != 0,
+            map_flip_y: (bits & 2) != 0,
+            vertex_colors: (bits & 4) != 0,
+            vertex_alpha: (bits & 4) != 0 && (bits & 16) != 0,
+            flat_shading: (bits & 8) != 0,
+            alpha_test: (bits & 16) != 0,
+            opaque: (bits & 2) == 0,
+            premultiplied_alpha: (bits & 1) != 0 && (bits & 8) != 0,
+            double_sided: side == 2,
+            flip_sided: side == 1,
+            fog,
+            tone_mapping: tone_mappings()[(bits + side) % 7],
+            srgb_output: (bits & 16) == 0 || side != 1,
+            num_dir: if kind.is_lit() { bits % 3 } else { 0 },
+            num_point: if kind.is_lit() { side } else { 0 },
+            num_spot: if kind.is_lit() { (bits >> 2) % 2 } else { 0 },
+            num_hemi: if kind.is_lit() { (bits >> 3) % 2 } else { 0 },
+            depth_packing: if (bits & 1) != 0 { .RGBADepthPacking } else { .BasicDepthPacking },
+          }
+          let ck = key.cache_key()
+          if seen.contains(ck) {
+            continue
+          }
+          seen.set(ck, true)
+          let _ = must_compile(key)
+          n += 1
+        }
+      }
+    }
+  }
+  if n < 500 {
+    panic("only \{n} variants")
+  }
+}
+
+test "every tone mapping and the light limit translate" {
+  for tm in tone_mappings() {
+    let _ = must_compile(ProgramKey::{ ..ProgramKey::new(.Standard), tone_mapping: tm, num_dir: 1 })
+  }
+  // 256 light slots: 32 directional + 32 point + 16 spot + 21 hemi = 64 + 64 + 64 + 63.
+  let k = ProgramKey::{ ..ProgramKey::new(.Phong), num_dir: 32, num_point: 32, num_spot: 16, num_hemi: 21 }
+  if k.light_vec4s() > MAX_LIGHT_VEC4 {
+    panic("limit")
+  }
+  let _ = must_compile(k)
+}
+
+test "uniform blocks use only vec4 / mat4 members" {
+  let src = generate_wgsl(ProgramKey::new(.Standard))
+  // std140 and MSL agree byte for byte only for vec4f / mat4x4f / array<vec4f, N>.
+  for bad in [": vec3f,", ": f32,", ": vec2f,", ": mat3x3f,"] {
+    let start = src.index_of("struct Frame")
+    let end = src.index_of("@group(0) @binding(0)")
+    if start < 0 || end < start {
+      panic("layout markers")
+    }
+    if src.slice(start, end).contains(bad) {
+      panic("uniform block member \{bad}")
+    }
+  }
+}
+
+test "uniform packing layout" {
+  let m = materials::MeshPhongMaterial::new(color=0xff0000, shininess=0.0, opacity=0.5)
+  let buf = pack_object(math::Matrix4::identity(), math::Matrix3::identity(), m)
+  if buf.length() != OBJECT_FLOATS || buf[48] != 1.0.to_float() || buf[51] != 0.5.to_float() {
+    panic("object block")
+  }
+  if buf[59].to_double() <= 0.0 {
+    panic("shininess must be clamped above 0")
+  }
+  let fv = FrameValues::{
+    projection: math::Matrix4::identity(),
+    view: math::Matrix4::identity(),
+    is_orthographic: true,
+    tone_mapping_exposure: 1.0,
+    depth_zero_to_one: false,
+    fog_color: (0.0, 0.0, 0.0),
+    fog_near: 1.0,
+    fog_far: 10.0,
+    fog_density: 0.0,
+    ambient: math::Color::black(),
+    directional: [PackedDirectional::{ direction: math::Vector3::new(0.0, 1.0, 0.0), color: math::Color::white() }],
+    point: [],
+    spot: [],
+    hemi: [],
+    viewport_width: 640,
+    viewport_height: 480,
+    point_scale: 240.0,
+  }
+  let f = pack_frame(fv)
+  let l = FRAME_LIGHTS_OFFSET
+  if f.length() != FRAME_FLOATS || f[32] != 1.0.to_float() || f[48] != 640.0.to_float() || f[50] != 240.0.to_float() {
+    panic("frame block")
+  }
+  if f[l + 1] != 1.0.to_float() || f[l + 4] != 1.0.to_float() {
+    panic("light slots")
+  }
+}
+
+fn frame_with_dirs(n : Int) -> FrameValues {
+  let dirs : Array[PackedDirectional] = []
+  for i in 0..n {
+    dirs.push(PackedDirectional::{ direction: math::Vector3::new(0.0, 0.0, 1.0), color: math::Color::new(i.to_double(), 0.0, 0.0) })
+  }
+  FrameValues::{
+    projection: math::Matrix4::identity(),
+    view: math::Matrix4::identity(),
+    is_orthographic: false,
+    tone_mapping_exposure: 1.0,
+    depth_zero_to_one: false,
+    fog_color: (0.0, 0.0, 0.0),
+    fog_near: 1.0,
+    fog_far: 10.0,
+    fog_density: 0.0,
+    ambient: math::Color::black(),
+    directional: dirs,
+    point: [PackedPoint::{ position: math::Vector3::zero(), color: math::Color::white(), distance: 0.0, decay: 2.0 }],
+    spot: [],
+    hemi: [],
+    viewport_width: 1,
+    viewport_height: 1,
+    point_scale: 0.5,
+  }
+}
+
+test "light limit: one shared fit for program and uniforms" {
+  if fit_lights(33, 1, 0, 0) != (33, 1, 0, 0) || fit_lights(129, 1, 0, 0) != (128, 0, 0, 0) || fit_lights(0, 0, 65, 1) != (0, 0, 64, 0) {
+    panic("fit_lights")
+  }
+  if fit_lights(-1, 0, 0, 0) != (0, 0, 0, 0) {
+    panic("negative counts")
+  }
+  // The program reads exactly the slots pack_frame fills, never past the array.
+  let key = ProgramKey::{ ..ProgramKey::new(.Lambert), num_dir: 129, num_point: 1 }
+  let src = generate_wgsl(key)
+  if src.contains("frame.lights[256]") || !src.contains("frame.lights[255]") {
+    panic("light slots in the program")
+  }
+  let _ = must_compile(key)
+  let f = pack_frame(frame_with_dirs(129))
+  if f.length() != FRAME_FLOATS {
+    panic("frame size")
+  }
+  // Light 127 (the last kept) is in slots 254..255; light 128 and the point light are dropped.
+  if f[FRAME_LIGHTS_OFFSET + 255 * 4] != 127.0.to_float() {
+    panic("last kept light")
+  }
+}
+
+test "degenerate vectors and equal smoothstep edges are guarded in every program" {
+  for kind in kinds() {
+    let key = ProgramKey::{ ..ProgramKey::new(kind), num_dir: 1, num_point: 1, num_spot: 1, fog: .LinearFog, flat_shading: true }
+    let src = generate_wgsl(key)
+    // Only safe_normalize itself may call normalize; only safe_smoothstep may call smoothstep.
+    let body = src.slice(src.index_of("fn safe_smoothstep"), src.length())
+    let after = body.slice(body.index_of("\n}\n"), body.length())
+    if after.replace("safe_normalize(", "").contains("normalize(") {
+      panic("\{kind.to_int()}: raw normalize")
+    }
+    if after.replace("safe_smoothstep(", "").contains("smoothstep(") {
+      panic("\{kind.to_int()}: raw smoothstep")
+    }
+  }
+}
+
+test "points expand to screen-space sprites sized by the material" {
+  let key = ProgramKey::{ ..ProgramKey::new(.Points), use_map: true, sprite: true }
+  if key.needs_uv() {
+    panic("points map coordinates come from the sprite corner")
+  }
+  // With a uv attribute (USE_POINTS_UV) the sprite samples at the vertex uv.
+  let with_uv = ProgramKey::{ ..key, points_uv: true }
+  if !with_uv.needs_uv() || !generate_wgsl(with_uv).contains("o.v_map_uv = (map_transform * vec3f(i.uv, 1.0)).xy") {
+    panic("points uv")
+  }
+  let _ = must_compile(with_uv)
+  // A Points object drawn with another material is still a sprite.
+  let _ = must_compile(ProgramKey::{ ..ProgramKey::new(.Basic), sprite: true })
+  let src = generate_wgsl(key)
+  if !src.contains("@location(4) corner : vec2f") || !src.contains("object.params.w") || !src.contains("frame.viewport.z") {
+    panic("point sprite expansion")
+  }
+  let _ = must_compile(key)
+  let m = materials::PointsMaterial::new(size=4.0, size_attenuation=false)
+  let buf = pack_object(math::Matrix4::identity(), math::Matrix3::identity(), m, pixel_ratio=2.0)
+  if buf[63] != 8.0.to_float() || buf[55] != 0.0.to_float() {
+    panic("point size uniform")
+  }
+  let other = pack_object(math::Matrix4::identity(), math::Matrix3::identity(), materials::MeshBasicMaterial::new(), pixel_ratio=2.0)
+  if other[63] != 1.0.to_float() || other[55] != 0.0.to_float() {
+    panic("non-points material on a Points object: 1 pixel, no attenuation")
+  }
+}
+
+test "dfg lut matches the r187 data" {
+  // First texel of DFGLUTData.js: 0x30b5, 0x3ad1.
+  let t = dfg_lut_texture()
+  if t.image.width != 16 || t.image.data.length() != 1024 || t.image.data.read_u16_le(0) != 0x30b5 {
+    panic("lut texture")
+  }
+  let v = half_to_double(0x3c00)
+  if v != 1.0 || half_to_double(0x3800) != 0.5 {
+    panic("half decode")
+  }
+  // Every entry is a finite value in [0, 1].
+  for h in DFG_LUT_DATA {
+    let d = half_to_double(h)
+    if d.is_nan() || d < 0.0 || d > 1.0 {
+      panic("lut value \{h}")
+    }
+  }
+}
