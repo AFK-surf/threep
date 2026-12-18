@@ -56,7 +56,8 @@ pub fn Skeleton::calculate_inverses(self : Skeleton) -> Unit {
 ///| inverses, then local transforms relative to a parent bone).
 pub fn Skeleton::pose(self : Skeleton) -> Unit {
   for i, bone in self.bones {
-    bone.matrix_world = self.bone_inverses[i].invert()
+    let inv = if i < self.bone_inverses.length() { self.bone_inverses[i] } else { math::Matrix4::identity() }
+    bone.matrix_world = inv.invert()
   }
   for bone in self.bones {
     bone.matrix = match bone.parent {
@@ -76,7 +77,8 @@ pub fn Skeleton::update(self : Skeleton) -> Unit {
     self.bone_matrices = FixedArray::make(self.bones.length() * 16, 0.0)
   }
   for i, bone in self.bones {
-    let e = bone.matrix_world.multiply(self.bone_inverses[i]).elements()
+    let inv = if i < self.bone_inverses.length() { self.bone_inverses[i] } else { math::Matrix4::identity() }
+    let e = bone.matrix_world.multiply(inv).elements()
     for k in 0..16 {
       self.bone_matrices[i * 16 + k] = e[k].to_float()
     }
@@ -170,6 +172,9 @@ pub fn Object3D::bind(self : Object3D, skeleton : Skeleton, bind_matrix? : math:
 pub fn Object3D::normalize_skin_weights(self : Object3D) -> Unit {
   guard self.kind is SkinnedMesh(d, _) else { return }
   guard d.geometry.get_attribute("skinWeight") is Some(w) else { return }
+  if w.item_size < 4 {
+    return
+  }
   for i in 0..w.count() {
     let v = math::Vector4::new(w.get(i, 0), w.get(i, 1), w.get(i, 2), w.get(i, 3))
     let manhattan = v.x.abs() + v.y.abs() + v.z.abs() + v.w.abs()
@@ -194,6 +199,9 @@ pub fn Object3D::apply_bone_transform(self : Object3D, index : Int, v : math::Ve
   guard skin.skeleton is Some(skeleton) else { return v }
   guard d.geometry.get_attribute("skinIndex") is Some(si) else { return v }
   guard d.geometry.get_attribute("skinWeight") is Some(sw) else { return v }
+  if si.item_size < 4 || sw.item_size < 4 || index < 0 || index >= si.count() || index >= sw.count() {
+    return v
+  }
   // `Vector3` points throughout (w = 1 after every step), unlike the GPU path whose
   // vec4 carries w = sum of the weights into `bindMatrixInverse`.
   let base = v.apply_matrix4(skin.bind_matrix)
@@ -202,7 +210,7 @@ pub fn Object3D::apply_bone_transform(self : Object3D, index : Int, v : math::Ve
     let weight = sw.get(index, k)
     if weight != 0.0 {
       let bi = si.get(index, k).to_int()
-      if bi >= 0 && bi < skeleton.bones.length() {
+      if bi >= 0 && bi < skeleton.bones.length() && bi < skeleton.bone_inverses.length() {
         let m = skeleton.bones[bi].matrix_world.multiply(skeleton.bone_inverses[bi])
         acc = acc.add(base.apply_matrix4(m).multiply_scalar(weight))
       }

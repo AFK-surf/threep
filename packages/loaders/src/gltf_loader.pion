@@ -602,6 +602,18 @@ fn Parser::load_mesh(self : Parser, index : Int) -> Result[core::Object3D, Strin
       Triangles | TriangleStrip | TriangleFan => {
         let skinned = self.skinned_mesh.contains(index) && g.has_attribute("skinIndex") && g.has_attribute("skinWeight")
         if skinned {
+          let vcount = g.vertex_count()
+          match (g.get_attribute("skinIndex"), g.get_attribute("skinWeight")) {
+            (Some(si), Some(sw)) => {
+              if si.item_size != 4 || si.count() < vcount {
+                return Err("GLTFLoader: invalid JOINTS_0 attribute (expected VEC4 with at least \{vcount} vertices)")
+              }
+              if sw.item_size != 4 || sw.count() < vcount {
+                return Err("GLTFLoader: invalid WEIGHTS_0 attribute (expected VEC4 with at least \{vcount} vertices)")
+              }
+            }
+            _ => return Err("GLTFLoader: missing skinning attributes")
+          }
           let m = core::SkinnedMesh::new(g, material)
           m.normalize_skin_weights()
           m

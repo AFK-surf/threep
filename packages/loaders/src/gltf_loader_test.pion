@@ -134,3 +134,39 @@ fn glb_of(json : String, bin : Bytes) -> Bytes {
   }
   out
 }
+
+test "malformed skinning attributes (VEC3 WEIGHTS_0 or short JOINTS_0) return Err" {
+  // Buffer: 3 VEC3 positions (36 B) + 3 VEC4 uint16 joints (24 B) + 3 VEC3 float weights (36 B) = 96 B.
+  let bin = Bytes::new(96)
+  // Case 1: WEIGHTS_0 is VEC3 instead of VEC4.
+  let json_vec3_weights = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}]," +
+  "\"nodes\":[{\"mesh\":0,\"skin\":0},{\"name\":\"bone0\"}]," +
+  "\"skins\":[{\"joints\":[1]}]," +
+  "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2}}]}]," +
+  "\"buffers\":[{\"byteLength\":96}]," +
+  "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}," +
+  "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24}," +
+  "{\"buffer\":0,\"byteOffset\":60,\"byteLength\":36}]," +
+  "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}," +
+  "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"VEC4\"}," +
+  "{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}]}"
+  if GLTFLoader::new().parse(glb_of(json_vec3_weights, bin)) is Ok(_) {
+    panic("VEC3 WEIGHTS_0 should fail")
+  }
+  // Case 2: JOINTS_0 has count 2 < POSITION count 3.
+  let bin2 = Bytes::new(108)
+  let json_short_joints = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}]," +
+  "\"nodes\":[{\"mesh\":0,\"skin\":0},{\"name\":\"bone0\"}]," +
+  "\"skins\":[{\"joints\":[1]}]," +
+  "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2}}]}]," +
+  "\"buffers\":[{\"byteLength\":108}]," +
+  "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}," +
+  "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":16}," +
+  "{\"buffer\":0,\"byteOffset\":60,\"byteLength\":48}]," +
+  "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}," +
+  "{\"bufferView\":1,\"componentType\":5123,\"count\":2,\"type\":\"VEC4\"}," +
+  "{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"}]}"
+  if GLTFLoader::new().parse(glb_of(json_short_joints, bin2)) is Ok(_) {
+    panic("short JOINTS_0 should fail")
+  }
+}

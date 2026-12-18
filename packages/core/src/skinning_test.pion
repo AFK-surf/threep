@@ -109,3 +109,35 @@ test "nan poisoning: zero weights, zero-scale bones, out-of-range indices, no sk
   let p = lone.apply_bone_transform(0, math::Vector3::new(1.0, 2.0, 3.0))
   near_s(p.y, 2.0, 0.0, "unbound mesh leaves points as they are")
 }
+
+test "malformed skin attributes and short bone_inverses do not panic" {
+  let g = BufferGeometry::new()
+  g.set_attribute("position", BufferAttribute::float32([0.0, 0.0, 0.0, 1.0, 0.0, 0.0], 3))
+  // item_size = 3 (< 4) and fewer vertices than position
+  g.set_attribute("skinIndex", BufferAttribute::float32([0.0, 0.0, 0.0], 3))
+  g.set_attribute("skinWeight", BufferAttribute::float32([1.0, 0.0, 0.0], 3))
+  let b0 = Bone::new()
+  let b1 = Bone::new()
+  let sk = Skeleton::new([b0, b1])
+  // Mutate bone_inverses shorter than bones to verify defensive fallback
+  sk.bone_inverses = [math::Matrix4::identity()]
+  sk.update()
+  sk.pose()
+  let m = SkinnedMesh::new(g, materials::MeshBasicMaterial::new())
+  m.bind(sk)
+  m.normalize_skin_weights()
+  let p0 = m.apply_bone_transform(0, math::Vector3::new(1.0, 2.0, 3.0))
+  near_s(p0.x, 1.0, 0.0, "item_size < 4 returns original x")
+  let p1 = m.apply_bone_transform(1, math::Vector3::new(4.0, 5.0, 6.0))
+  near_s(p1.y, 5.0, 0.0, "oob index returns original y")
+  // Valid item_size = 4, but short attribute count (1 < 2 vertices)
+  g.set_attribute("skinIndex", BufferAttribute::float32([0.0, 1.0, 0.0, 0.0], 4))
+  g.set_attribute("skinWeight", BufferAttribute::float32([0.5, 0.5, 0.0, 0.0], 4))
+  sk.bone_inverses = [math::Matrix4::identity()]
+  let p_oob = m.apply_bone_transform(1, math::Vector3::new(7.0, 8.0, 9.0))
+  near_s(p_oob.z, 9.0, 0.0, "short attribute count returns original z")
+  let p_in = m.apply_bone_transform(0, math::Vector3::new(1.0, 2.0, 3.0))
+  if p_in.x.is_nan() || p_in.y.is_nan() || p_in.z.is_nan() {
+    panic("NaN with short bone_inverses")
+  }
+}
