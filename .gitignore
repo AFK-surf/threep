@@ -1,0 +1,5 @@
+tools/oracle/node_modules/
+tools/oracle/out/
+/out/
+*.tmp.png
+.DS_Store
