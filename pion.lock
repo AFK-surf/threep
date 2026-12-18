@@ -4,29 +4,29 @@ version = 1
 [[package]]
 name = "bmp"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:8f1712699c0c1142345e63921bcc255f317930ab"
-rev = "8f1712699c0c1142345e63921bcc255f317930ab"
+ref = "tag:bmp-v0.1.1"
+rev = "10266437b03634097529869b15280cfe99e589d0"
 subdir = "packages/bmp"
 
 [[package]]
 name = "css_color"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:8f1712699c0c1142345e63921bcc255f317930ab"
-rev = "8f1712699c0c1142345e63921bcc255f317930ab"
+ref = "tag:css_color-v0.1.2"
+rev = "944191f30c2484dddc83ae485f1e29927b75690c"
 subdir = "packages/css_color"
 
 [[package]]
 name = "gif"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:8f1712699c0c1142345e63921bcc255f317930ab"
-rev = "8f1712699c0c1142345e63921bcc255f317930ab"
+ref = "tag:gif-v0.1.1"
+rev = "944191f30c2484dddc83ae485f1e29927b75690c"
 subdir = "packages/gif"
 
 [[package]]
 name = "glsl"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:8f1712699c0c1142345e63921bcc255f317930ab"
-rev = "8f1712699c0c1142345e63921bcc255f317930ab"
+ref = "tag:glsl-v0.2.0"
+rev = "b0757153f90c6adef89c9bbc3371240db13a827b"
 subdir = "packages/glsl"
 
 [[package]]
@@ -39,34 +39,34 @@ subdir = "packages/gpu"
 [[package]]
 name = "jpeg"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:8f1712699c0c1142345e63921bcc255f317930ab"
-rev = "8f1712699c0c1142345e63921bcc255f317930ab"
+ref = "tag:jpeg-v0.1.1"
+rev = "9afcbaf6fc0a23e4319b272463a36bac6cd86eec"
 subdir = "packages/jpeg"
 
 [[package]]
 name = "png"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:8f1712699c0c1142345e63921bcc255f317930ab"
-rev = "8f1712699c0c1142345e63921bcc255f317930ab"
+ref = "tag:png-v0.1.2"
+rev = "944191f30c2484dddc83ae485f1e29927b75690c"
 subdir = "packages/png"
 
 [[package]]
 name = "rgbe"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:8f1712699c0c1142345e63921bcc255f317930ab"
-rev = "8f1712699c0c1142345e63921bcc255f317930ab"
+ref = "tag:rgbe-v0.1.0"
+rev = "6938ed7cabb606c97c5bd3e579c8a93ac23f1130"
 subdir = "packages/rgbe"
 
 [[package]]
 name = "webp"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:8f1712699c0c1142345e63921bcc255f317930ab"
-rev = "8f1712699c0c1142345e63921bcc255f317930ab"
+ref = "tag:webp-v0.2.3"
+rev = "944191f30c2484dddc83ae485f1e29927b75690c"
 subdir = "packages/webp"
 
 [[package]]
 name = "wgsl"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:8f1712699c0c1142345e63921bcc255f317930ab"
-rev = "8f1712699c0c1142345e63921bcc255f317930ab"
+ref = "tag:wgsl-v0.1.2"
+rev = "b0757153f90c6adef89c9bbc3371240db13a827b"
 subdir = "packages/wgsl"

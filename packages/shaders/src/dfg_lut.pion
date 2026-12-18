@@ -2,7 +2,7 @@
 ///| used by `MeshStandardMaterial` for multi-scattering energy compensation.
 ///| Copied verbatim from `three/src/renderers/shaders/DFGLUTData.js`.
 
-import "textures"
+import "threep_textures" as textures
 
 ///| Half-float bit patterns, row-major, `(scale, bias)` per texel.
 pub let DFG_LUT_DATA : FixedArray[Int] = [

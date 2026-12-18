@@ -1,8 +1,8 @@
 ///| Hardware instancing (Three.js r187 `InstancedBufferAttribute`,
 ///| `InstancedBufferGeometry`, `InstancedMesh`).
 
-import "math"
-import "materials"
+import "threep_math" as math
+import "threep_materials" as materials
 
 ///| Namespace for `InstancedBufferAttribute::new`.
 pub struct InstancedBufferAttribute {}

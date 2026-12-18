@@ -1,6 +1,6 @@
 import "rgbe"
 import "png"
-import "math"
+import "threep_math" as math
 
 test "texture defaults follow three" {
   let t = Texture::new(TextureImage::{ width: 1, height: 1, format: Rgba8, data: Bytes::new(4) })

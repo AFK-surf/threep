@@ -2,8 +2,8 @@
 ///| `Material` properties plus the properties of each concrete material kind;
 ///| `MeshBasicMaterial::new(...)` etc. build it with that kind's defaults.
 
-import "math"
-import "textures"
+import "threep_math" as math
+import "threep_textures" as textures
 
 ///|
 pub enum Side {

@@ -10,7 +10,7 @@
 ///| `dpdy` grows downwards (WebGL's `dFdy` is `-dpdy`), and textures uploaded
 ///| top-down with `flip_y = true` are sampled at `(u, 1 - v)`.
 
-import "materials"
+import "threep_materials" as materials
 
 ///| Fog variant (`USE_FOG` / `FOG_EXP2`).
 pub enum FogMode {

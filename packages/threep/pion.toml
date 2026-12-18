@@ -4,10 +4,10 @@ version = "0.1.0"
 license = "MIT"
 
 [dependencies]
-math = { workspace = true }
-core = { workspace = true }
-geometries = { workspace = true }
-textures = { workspace = true }
-materials = { workspace = true }
-lights = { workspace = true }
-renderer = { workspace = true }
+threep_math = { workspace = true }
+threep_core = { workspace = true }
+threep_geometries = { workspace = true }
+threep_textures = { workspace = true }
+threep_materials = { workspace = true }
+threep_lights = { workspace = true }
+threep_renderer = { workspace = true }

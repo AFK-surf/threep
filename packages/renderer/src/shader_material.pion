@@ -5,10 +5,10 @@
 ///| reflected std140 block, and every vertex attribute fed from the geometry (one
 ///| stream per custom or instanced attribute).
 
-import "math"
-import "core"
-import "textures"
-import "materials"
+import "threep_math" as math
+import "threep_core" as core
+import "threep_textures" as textures
+import "threep_materials" as materials
 import "gpu"
 import "glsl"
 

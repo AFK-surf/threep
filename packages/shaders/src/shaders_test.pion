@@ -1,5 +1,5 @@
-import "materials"
-import "math"
+import "threep_materials" as materials
+import "threep_math" as math
 
 ///| Decodes an IEEE 754 binary16 bit pattern.
 fn half_to_double(h : Int) -> Double {

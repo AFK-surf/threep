@@ -1,6 +1,6 @@
 ///| `Raycaster` (mesh triangle picking) and `Clock` (Three.js r187).
 
-import "math"
+import "threep_math" as math
 
 ///| One ray hit (`Intersection`).
 pub struct Intersection {

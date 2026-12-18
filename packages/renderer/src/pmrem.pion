@@ -12,9 +12,9 @@
 ///| fraction. The faces themselves are drawn texel by texel from the GL direction of
 ///| each texel centre, as `CubeCamera` (fov -90) draws them.
 
-import "math"
-import "textures"
-import "shaders"
+import "threep_math" as math
+import "threep_textures" as textures
+import "threep_shaders" as shaders
 import "gpu"
 import "rgbe"
 

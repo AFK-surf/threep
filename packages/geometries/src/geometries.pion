@@ -1,8 +1,8 @@
 ///| Built-in geometries, ported formula-for-formula from Three.js r187 so that
 ///| vertices, normals, UVs, indices and groups match exactly.
 
-import "math"
-import "core"
+import "threep_math" as math
+import "threep_core" as core
 
 fn finish(
   indices : Array[Int],

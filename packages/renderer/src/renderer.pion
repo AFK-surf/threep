@@ -4,12 +4,12 @@
 ///| two-pass transparent `DoubleSide`, program and pipeline caches, `WebGLLights`
 ///| uniforms, background clear in the output color space, readback and PNG export.
 
-import "math"
-import "core"
-import "textures"
-import "materials"
-import "lights"
-import "shaders"
+import "threep_math" as math
+import "threep_core" as core
+import "threep_textures" as textures
+import "threep_materials" as materials
+import "threep_lights" as lights
+import "threep_shaders" as shaders
 import "gpu"
 import "png"
 

@@ -24,6 +24,8 @@ packages/threep      Facade: `import "threep"` (consumer/: its tests, as a downs
 tools/oracle         Three.js r187 reference renders and pixel comparison
 ```
 
+The internal packages are named `threep_<dir>` (`threep_math`, `threep_core`, ...) so they never collide with a host's own packages; downstream code imports only `threep`.
+
 ## Quick start
 
 ```sh

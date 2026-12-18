@@ -3,9 +3,9 @@
 ///| node it is lives in `kind`, whose payload structs hold the kind's mutable
 ///| properties.
 
-import "math"
-import "materials"
-import "textures"
+import "threep_math" as math
+import "threep_materials" as materials
+import "threep_textures" as textures
 
 ///| Linear (`Fog`) or exponential squared (`FogExp2`) fog.
 pub enum Fog {
