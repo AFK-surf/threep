@@ -23,7 +23,9 @@ packages/shaders     WGSL shader generator (r187 ShaderChunk semantics)
 packages/renderer    WebGLRenderer-compatible renderer on the pion-native gpu device: shadow maps, PMREMGenerator,
                      instancing, ShaderMaterial, batched pipeline compilation (`compile`, `compile_passes`)
 packages/postprocessing  EffectComposer, RenderPass, ShaderPass, UnrealBloomPass, OutputPass (examples/jsm r187)
+packages/controls    OrbitControls, Spherical (examples/jsm r187, platform-independent)
 packages/threep      Facade: `import "threep"` (consumer/: its tests, as a downstream package sees it)
+examples/invar_viewer  Standalone interactive 3D viewport (`ThreeViewport`) on `AFK-surf/invar` `ui::ShaderTarget`
 tools/oracle         Three.js r187 reference renders and pixel comparison
 ```
 
@@ -33,7 +35,10 @@ The internal packages are named `threep_<dir>` (`threep_math`, `threep_core`, ..
 
 ```sh
 sh scripts/check.sh    # fmt, check, unit tests (offscreen GPU), oracle pixel gates, hygiene, clean worktree
+pionc test examples/invar_viewer  # standalone Invar interactive 3D viewport tests
 ```
+
+`OrbitControls` (`threep::OrbitControls`) is platform-independent and accepts direct pointer/wheel inputs (`on_pointer_down`, `on_pointer_move`, `on_pointer_up`, `on_wheel`) or programmatic calls (`rotate_left`, `rotate_up`, `dolly_in`, `dolly_out`, `pan`, `update`). `examples/invar_viewer` stays outside the root workspace so `threep` itself never pulls `invar` into downstream dependency graphs; it mounts a reusable `ThreeViewport` backed by `WebGLRenderer`, `OrbitControls`, and `ui::ShaderTarget::upload_rgba`.
 
 The unit tests render on the real device: EGL/GLES3 (Mesa llvmpipe on headless Linux: `libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri`) or Metal on macOS.
 

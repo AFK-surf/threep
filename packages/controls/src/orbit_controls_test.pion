@@ -1,0 +1,303 @@
+import "threep_math" as math
+import "threep_core" as core
+
+fn approx(got : Double, want : Double, tol : Double, label : String) -> Unit {
+  if !got.is_finite() || (got - want).abs() > tol {
+    panic("\{label}: got \{got}, want \{want} (tol \{tol})")
+  }
+}
+
+fn approx_vec3(got : math::Vector3, wx : Double, wy : Double, wz : Double, tol : Double, label : String) -> Unit {
+  approx(got.x, wx, tol, "\{label}.x")
+  approx(got.y, wy, tol, "\{label}.y")
+  approx(got.z, wz, tol, "\{label}.z")
+}
+
+fn approx_quat(
+  got : math::Quaternion,
+  wx : Double,
+  wy : Double,
+  wz : Double,
+  ww : Double,
+  tol : Double,
+  label : String,
+) -> Unit {
+  // Quaternions q and -q represent the same rotation.
+  let sign = if got.x * wx + got.y * wy + got.z * wz + got.w * ww < 0.0 { -1.0 } else { 1.0 }
+  approx(got.x * sign, wx, tol, "\{label}.x")
+  approx(got.y * sign, wy, tol, "\{label}.y")
+  approx(got.z * sign, wz, tol, "\{label}.z")
+  approx(got.w * sign, ww, tol, "\{label}.w")
+}
+
+fn assert_camera_finite(cam : core::Object3D, controls : OrbitControls, label : String) -> Unit {
+  if !cam.position.is_finite() {
+    panic("\{label}: camera.position not finite")
+  }
+  let q = cam.quaternion()
+  if !q.x.is_finite() || !q.y.is_finite() || !q.z.is_finite() || !q.w.is_finite() {
+    panic("\{label}: camera.quaternion not finite")
+  }
+  if !cam.matrix.is_finite() || !cam.matrix_world.is_finite() {
+    panic("\{label}: camera matrix not finite")
+  }
+  if !controls.target.is_finite() {
+    panic("\{label}: controls.target not finite")
+  }
+  if !controls.get_polar_angle().is_finite() ||
+  !controls.get_azimuthal_angle().is_finite() ||
+  !controls.get_distance().is_finite() {
+    panic("\{label}: controls angles/distance not finite")
+  }
+  if cam.camera() is Some(c) {
+    if !c.zoom.is_finite() || c.zoom <= 0.0 {
+      panic("\{label}: camera.zoom invalid (\{c.zoom})")
+    }
+    if !c.projection_matrix.is_finite() || !c.matrix_world_inverse.is_finite() {
+      panic("\{label}: camera projection/view matrix not finite")
+    }
+  }
+}
+
+test "r187 parity: PerspectiveCamera rotate, dolly, pan (screen & horizontal)" {
+  let cam = core::PerspectiveCamera::new(fov=50.0, aspect=800.0 / 600.0, near=0.1, far=1000.0)
+  cam.set_position(0.0, 2.0, 5.0)
+  cam.update_matrix_world()
+  let c = OrbitControls::new(cam)
+
+  approx_vec3(cam.position, 0.0, 2.0, 5.0, 1.0e-9, "init pos")
+  approx(c.get_polar_angle(), 1.190289949683, 1.0e-9, "init polar")
+  approx(c.get_azimuthal_angle(), 0.0, 1.0e-9, "init az")
+  approx(c.get_distance(), 5.385164807135, 1.0e-9, "init dist")
+
+  c.rotate_left(0.3)
+  c.rotate_up(0.2)
+  approx_vec3(cam.position, -1.330725784740, 2.953479809658, 4.301874695964, 1.0e-9, "rot pos")
+  approx(c.get_polar_angle(), 0.990289949683, 1.0e-9, "rot polar")
+  approx(c.get_azimuthal_angle(), -0.3, 1.0e-9, "rot az")
+
+  c.dolly_in(0.95)
+  approx_vec3(cam.position, -1.264189495503, 2.805805819175, 4.086780961165, 1.0e-9, "dollyIn pos")
+  approx(c.get_distance(), 5.115906566778, 1.0e-9, "dollyIn dist")
+
+  c.dolly_out(0.95)
+  c.dolly_out(0.95)
+  approx_vec3(cam.position, -1.400763983937, 3.108926115429, 4.528289153646, 1.0e-9, "dollyOut pos")
+  approx(c.get_distance(), 5.668594533826, 1.0e-9, "dollyOut dist")
+
+  c.pan(50.0, -30.0, 800.0, 600.0)
+  approx_vec3(cam.position, -1.864480952784, 2.887896568801, 4.536593945989, 1.0e-9, "panScreen pos")
+  approx_vec3(c.target, -0.463716968847, -0.221029546628, 0.008304792343, 1.0e-9, "panScreen tgt")
+
+  c.screen_space_panning = false
+  c.pan(40.0, 20.0, 800.0, 600.0)
+  approx_vec3(cam.position, -2.149104147818, 2.887896568801, 4.264090476074, 1.0e-9, "panHoriz pos")
+  approx_vec3(c.target, -0.748340163881, -0.221029546628, -0.264198677572, 1.0e-9, "panHoriz tgt")
+}
+
+test "r187 parity: OrthographicCamera dolly, pan, save_state, reset" {
+  let cam = core::OrthographicCamera::new(left=-4.0, right=4.0, top=3.0, bottom=-3.0, near=0.1, far=100.0)
+  cam.set_position(0.0, 0.0, 10.0)
+  cam.update_matrix_world()
+  let c = OrbitControls::new(cam)
+
+  c.dolly_in(0.95)
+  let zoom1 = match cam.camera() {
+    Some(p) => p.zoom
+    None => panic("missing camera")
+  }
+  approx(zoom1, 1.052631578947, 1.0e-9, "ortho dollyIn zoom")
+  approx_vec3(cam.position, 0.0, 0.0, 10.0, 1.0e-9, "ortho dollyIn pos")
+
+  c.pan(100.0, 60.0, 800.0, 600.0)
+  approx_vec3(cam.position, -0.95, 0.57, 10.0, 1.0e-9, "ortho pan pos")
+  approx_vec3(c.target, -0.95, 0.57, 0.0, 1.0e-9, "ortho pan tgt")
+
+  c.reset()
+  let zoom_reset = match cam.camera() {
+    Some(p) => p.zoom
+    None => panic("missing camera")
+  }
+  approx(zoom_reset, 1.0, 1.0e-9, "ortho reset zoom")
+  approx_vec3(cam.position, 0.0, 0.0, 10.0, 1.0e-9, "ortho reset pos")
+  approx_vec3(c.target, 0.0, 0.0, 0.0, 1.0e-9, "ortho reset tgt")
+
+  // save_state updates reset anchor.
+  c.dolly_in(0.5)
+  c.save_state()
+  c.dolly_out(0.5)
+  c.reset()
+  let zoom_saved = match cam.camera() {
+    Some(p) => p.zoom
+    None => panic("missing camera")
+  }
+  approx(zoom_saved, 2.0, 1.0e-9, "ortho saved zoom")
+}
+
+test "r187 parity: damping, auto_rotate, wheel, Z-up" {
+  // Damping over 5 updates (1 inside rotate_left + 4 explicit updates).
+  let cam1 = core::PerspectiveCamera::new(fov=50.0, aspect=1.0, near=0.1, far=100.0)
+  cam1.set_position(0.0, 0.0, 5.0)
+  let c1 = OrbitControls::new(cam1)
+  c1.enable_damping = true
+  c1.damping_factor = 0.1
+  c1.rotate_left(0.5)
+  for _ in 0..4 {
+    let _ = c1.update()
+  }
+  approx_vec3(cam1.position, -1.016636419282, 0.0, 4.895554145446, 1.0e-9, "damp5 pos")
+  approx(c1.get_azimuthal_angle(), -0.204755, 1.0e-9, "damp5 az")
+
+  // Auto-rotate with explicit delta_time and default 60fps step.
+  let cam2 = core::PerspectiveCamera::new(fov=50.0, aspect=1.0, near=0.1, far=100.0)
+  cam2.set_position(0.0, 0.0, 5.0)
+  let c2 = OrbitControls::new(cam2)
+  c2.auto_rotate = true
+  c2.auto_rotate_speed = 2.0
+  let changed1 = c2.update(delta_time=0.5)
+  if !changed1 {
+    panic("auto_rotate should report changed")
+  }
+  approx_vec3(cam2.position, -0.522642316338, 0.0, 4.972609476841, 1.0e-9, "autoDt05 pos")
+  approx(c2.get_azimuthal_angle(), -0.104719755120, 1.0e-9, "autoDt05 az")
+  let _ = c2.update()
+  approx_vec3(cam2.position, -0.539996778530, 0.0, 4.970754819862, 1.0e-9, "autoNoDt pos")
+  approx(c2.get_azimuthal_angle(), -0.108210413624, 1.0e-9, "autoNoDt az")
+
+  // Wheel dolly.
+  let cam3 = core::PerspectiveCamera::new(fov=50.0, aspect=1.0, near=0.1, far=100.0)
+  cam3.set_position(0.0, 0.0, 5.0)
+  let c3 = OrbitControls::new(cam3)
+  c3.on_wheel(-120.0)
+  approx(c3.get_distance(), 4.701520463013, 1.0e-9, "wheelNeg120 dist")
+  c3.on_wheel(240.0)
+  approx(c3.get_distance(), 5.317428733252, 1.0e-9, "wheelPos240 dist")
+
+  // Z-up camera.
+  let cam_z = core::PerspectiveCamera::new(fov=50.0, aspect=1.0, near=0.1, far=100.0)
+  cam_z.up = math::Vector3::new(0.0, 0.0, 1.0)
+  cam_z.set_position(0.0, -5.0, 2.0)
+  let c_z = OrbitControls::new(cam_z)
+  c_z.rotate_left(0.4)
+  approx_vec3(cam_z.position, -1.947091711543, -4.605304970014, 2.0, 1.0e-9, "zUp pos")
+  approx_quat(cam_z.quaternion(), 0.549453558575, -0.111379750369, -0.164511562531, 0.811561016788, 1.0e-9, "zUp quat")
+}
+
+test "pointer events: left rotate, right pan, shift+left pan, middle dolly, limits" {
+  let cam = core::PerspectiveCamera::new(fov=50.0, aspect=1.0, near=0.1, far=100.0)
+  cam.set_position(0.0, 0.0, 5.0)
+  let c = OrbitControls::new(cam)
+  c.min_distance = 2.0
+  c.max_distance = 8.0
+  c.min_polar_angle = 0.2
+  c.max_polar_angle = 2.5
+  c.min_azimuth_angle = -1.0
+  c.max_azimuth_angle = 1.0
+
+  // Left drag rotates.
+  c.on_pointer_down(0, 100.0, 100.0)
+  c.on_pointer_move(160.0, 130.0, 400.0, 400.0)
+  c.on_pointer_up()
+  if c.get_azimuthal_angle() >= 0.0 {
+    panic("left drag right should decrease azimuth")
+  }
+
+  // Clamp azimuth and polar angles.
+  c.rotate_left(10.0)
+  approx(c.get_azimuthal_angle(), -1.0, 1.0e-9, "min_azimuth_angle clamp")
+  c.rotate_up(10.0)
+  approx(c.get_polar_angle(), 0.2, 1.0e-9, "min_polar_angle clamp")
+  c.rotate_up(-10.0)
+  approx(c.get_polar_angle(), 2.5, 1.0e-9, "max_polar_angle clamp")
+
+  // Clamp distance.
+  c.dolly_in(0.01)
+  approx(c.get_distance(), 2.0, 1.0e-9, "min_distance clamp")
+  c.dolly_out(0.01)
+  approx(c.get_distance(), 8.0, 1.0e-9, "max_distance clamp")
+
+  // Right drag pans target.
+  let t0 = c.target
+  c.on_pointer_down(2, 50.0, 50.0)
+  c.on_pointer_move(90.0, 70.0, 400.0, 400.0)
+  c.on_pointer_up()
+  if c.target.distance_to(t0) <= 1.0e-4 {
+    panic("right drag should pan target")
+  }
+
+  // Shift + left drag also pans target.
+  let t1 = c.target
+  c.on_pointer_down(0, 50.0, 50.0, shift=true)
+  c.on_pointer_move(20.0, 40.0, 400.0, 400.0)
+  c.on_pointer_up()
+  if c.target.distance_to(t1) <= 1.0e-4 {
+    panic("shift+left drag should pan target")
+  }
+
+  // Disabled controls ignore pointer/wheel input.
+  let p_before = cam.position
+  c.enabled = false
+  c.on_pointer_down(0, 0.0, 0.0)
+  c.on_pointer_move(100.0, 100.0, 400.0, 400.0)
+  c.on_wheel(-120.0)
+  approx_vec3(cam.position, p_before.x, p_before.y, p_before.z, 1.0e-12, "disabled ignores input")
+}
+
+test "NaN poisoning: degenerate target, zero viewport, zero dt, extreme angles, negative zoom" {
+  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+
+  // 1. Degenerate zero vector: camera.position == target.
+  let cam = core::PerspectiveCamera::new(fov=50.0, aspect=1.0, near=0.1, far=100.0)
+  cam.set_position(1.0, 2.0, 3.0)
+  let c = OrbitControls::new(cam, target=math::Vector3::new(1.0, 2.0, 3.0))
+  assert_camera_finite(cam, c, "coincident camera and target")
+
+  // 2. Zero viewport height/width on pointer move and pan.
+  c.on_pointer_down(0, 10.0, 10.0)
+  c.on_pointer_move(50.0, 50.0, 0.0, 0.0)
+  c.on_pointer_up()
+  c.pan(25.0, -25.0, 0.0, 0.0)
+  c.pan(nan, inf, 800.0, 600.0)
+  assert_camera_finite(cam, c, "zero/nan viewport and pan")
+
+  // 3. Zero and non-finite delta_time with auto_rotate.
+  c.auto_rotate = true
+  let _ = c.update(delta_time=0.0)
+  let _ = c.update(delta_time=nan)
+  let _ = c.update(delta_time=inf)
+  assert_camera_finite(cam, c, "zero/nan/inf delta_time")
+
+  // 4. Extreme polar/azimuth angles and inverted/NaN limits.
+  c.min_polar_angle = -10.0
+  c.max_polar_angle = 10.0
+  c.rotate_up(1000.0)
+  c.rotate_up(-1000.0)
+  c.min_polar_angle = 2.0
+  c.max_polar_angle = 1.0
+  c.min_azimuth_angle = 3.0
+  c.max_azimuth_angle = -3.0
+  c.rotate_left(nan)
+  c.rotate_up(inf)
+  c.dolly_in(0.0)
+  c.dolly_in(-5.0)
+  c.dolly_out(0.0)
+  c.dolly_out(nan)
+  c.on_wheel(nan)
+  c.on_wheel(inf)
+  c.camera.up = math::Vector3::zero()
+  let _ = c.update()
+  assert_camera_finite(cam, c, "extreme angles and zero up")
+
+  // 5. OrthographicCamera with negative / zero / NaN zoom.
+  let ortho = core::OrthographicCamera::new(left=-2.0, right=2.0, top=2.0, bottom=-2.0, near=0.1, far=100.0)
+  ortho.set_position(0.0, 0.0, 5.0)
+  if ortho.camera() is Some(p) {
+    p.zoom = -2.0
+  }
+  let co = OrbitControls::new(ortho)
+  co.min_zoom = -1.0
+  co.dolly_out(0.5)
+  co.pan(20.0, 20.0, 0.0, 0.0)
+  assert_camera_finite(ortho, co, "ortho negative zoom")
+}
