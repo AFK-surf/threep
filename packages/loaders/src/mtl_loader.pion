@@ -5,6 +5,11 @@
 ///| Color channels (`Kd`, `Ks`, `Ke`) follow r187 `MTLLoader.createMaterial_`:
 ///| values in the MTL file are interpreted as sRGB and converted to the Linear-sRGB
 ///| working color space (`Color::from_rgb(..., color_space=.SRGB)`).
+///|
+///| Supported texture maps: `map_Kd` (`map`), `map_Ke` (`emissive_map`), `norm`
+///| (`normal_map`), and `map_d` (`alpha_map`). `map_Ks`, `map_Bump` / `bump`, and
+///| `disp` are not yet wired into ThreeP's shaders and are omitted rather than
+///| stored on dead material fields.
 
 import "threep_math" as math
 import "threep_textures" as textures
@@ -167,10 +172,14 @@ fn apply_mtl_texture(
   wrap : textures::Wrapping,
   srgb : Bool,
 ) -> Option[textures::Texture] {
-  let tex = match tex_map.get(info.path) {
+  let src = match tex_map.get(info.path) {
     Some(t) => t
     None => return None
   }
+  // Clone before applying per-material wrap / repeat / offset / color_space so
+  // two materials referencing the same path with different `-s` / `-o` options
+  // never clobber each other or the caller's original Texture.
+  let tex = clone_texture(src)
   tex.wrap_s = wrap
   tex.wrap_t = wrap
   if srgb {
@@ -190,6 +199,7 @@ fn apply_mtl_texture(
       tex.offset = math::Vector2::new(ox, oy)
     }
   }
+  tex.needs_update()
   Some(tex)
 }
 
@@ -222,23 +232,11 @@ fn MaterialCreator::create_material(self : MaterialCreator, info : obj::MtlMater
   if info.map_kd is Some(t) {
     m.map = apply_mtl_texture(self.textures, t, self.options.wrap, true)
   }
-  if info.map_ks is Some(t) {
-    m.specular_map = apply_mtl_texture(self.textures, t, self.options.wrap, false)
-  }
   if info.map_ke is Some(t) {
     m.emissive_map = apply_mtl_texture(self.textures, t, self.options.wrap, true)
   }
   if info.map_normal is Some(t) {
     m.normal_map = apply_mtl_texture(self.textures, t, self.options.wrap, false)
-  }
-  if info.map_bump is Some(t) {
-    if t.option("bm") is Some(_) {
-      let bm = t.bump_multiplier()
-      if bm.is_finite() {
-        m.bump_scale = bm
-      }
-    }
-    m.bump_map = apply_mtl_texture(self.textures, t, self.options.wrap, false)
   }
   if info.map_d is Some(t) {
     m.alpha_map = apply_mtl_texture(self.textures, t, self.options.wrap, false)

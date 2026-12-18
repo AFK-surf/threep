@@ -25,7 +25,7 @@ fn expect_attr(g : core::BufferGeometry, name : String) -> core::BufferAttribute
   }
 }
 
-test "MTLLoader parses Kd/Ks/Ke in sRGB, Ns, d/Tr, and texture maps" {
+test "MTLLoader parses Kd/Ks/Ke in sRGB, Ns, d/Tr, and active texture maps" {
   let mtl =
   #|newmtl gloss
   #|Kd 0.5 0.25 0.75
@@ -34,18 +34,18 @@ test "MTLLoader parses Kd/Ks/Ke in sRGB, Ns, d/Tr, and texture maps" {
   #|Ns 64
   #|d 0.75
   #|map_Kd -s 2 3 -o 0.25 0.5 albedo.png
-  #|map_Ks spec.png
   #|map_Ke glow.png
-  #|map_Bump -bm 2.5 bump.png
+  #|norm normal.png
+  #|map_d alpha.png
   #|
   #|newmtl ghost
   #|Kd 1 1 1
   #|Tr 0.4
   let tex_map : Map[String, textures::Texture] = Map::new()
   tex_map.set("albedo.png", white_1x1_texture())
-  tex_map.set("spec.png", white_1x1_texture())
   tex_map.set("glow.png", white_1x1_texture())
-  tex_map.set("bump.png", white_1x1_texture())
+  tex_map.set("normal.png", white_1x1_texture())
+  tex_map.set("alpha.png", white_1x1_texture())
   let creator = match MTLLoader::new().set_textures(tex_map).parse(mtl) {
     Ok(c) => c
     Err(e) => panic(e)
@@ -81,16 +81,15 @@ test "MTLLoader parses Kd/Ks/Ke in sRGB, Ns, d/Tr, and texture maps" {
     }
     None => panic("expected map_Kd")
   }
-  if gloss.specular_map is None {
-    panic("expected map_Ks")
-  }
   if gloss.emissive_map is None {
     panic("expected map_Ke")
   }
-  if gloss.bump_map is None {
-    panic("expected map_Bump")
+  if gloss.normal_map is None {
+    panic("expected norm")
   }
-  near(gloss.bump_scale, 2.5, 1.0e-6, "bump_scale")
+  if gloss.alpha_map is None {
+    panic("expected map_d")
+  }
   let ghost = expect_mat(creator.create("ghost"), "ghost")
   near(ghost.opacity, 0.6, 1.0e-6, "Tr opacity")
   if !ghost.transparent {
@@ -99,6 +98,38 @@ test "MTLLoader parses Kd/Ks/Ke in sRGB, Ns, d/Tr, and texture maps" {
   if creator.create("missing") is Some(_) {
     panic("unknown material should return None")
   }
+}
+
+test "MTLLoader clones shared textures so distinct -s/-o transforms do not clobber each other" {
+  let mtl =
+  #|newmtl mat_a
+  #|map_Kd -s 2 2 -o 0.1 0.2 shared.png
+  #|newmtl mat_b
+  #|map_Kd -s 4 5 -o 0.3 0.4 shared.png
+  let orig = white_1x1_texture()
+  let tex_map : Map[String, textures::Texture] = Map::new()
+  tex_map.set("shared.png", orig)
+  let creator = match MTLLoader::new().set_textures(tex_map).parse(mtl) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  let ma = expect_mat(creator.create("mat_a"), "mat_a")
+  let mb = expect_mat(creator.create("mat_b"), "mat_b")
+  let ta = match ma.map {
+    Some(t) => t
+    None => panic("missing mat_a map")
+  }
+  let tb = match mb.map {
+    Some(t) => t
+    None => panic("missing mat_b map")
+  }
+  near(ta.repeat.x, 2.0, 1.0e-6, "mat_a repeat.x preserved")
+  near(ta.offset.x, 0.1, 1.0e-6, "mat_a offset.x preserved")
+  near(tb.repeat.x, 4.0, 1.0e-6, "mat_b repeat.x")
+  near(tb.offset.x, 0.3, 1.0e-6, "mat_b offset.x")
+  // Caller's original texture stays untouched.
+  near(orig.repeat.x, 1.0, 1.0e-6, "orig repeat.x untouched")
+  near(orig.offset.x, 0.0, 1.0e-6, "orig offset.x untouched")
 }
 
 test "MTLLoader parse_bytes and MaterialOptions" {
@@ -190,6 +221,71 @@ test "OBJLoader builds multi-material meshes, computes missing normals, and pres
   }
 }
 
+test "OBJLoader reuses MTL material without forcing vertex_colors, and honors s off/on on default material" {
+  let mtl =
+  #|newmtl tinted
+  #|Kd 0.6 0.4 0.2
+  let obj_with_mtl =
+  #|v 0 0 0 1 0 0
+  #|v 1 0 0 0 1 0
+  #|v 0 1 0 0 0 1
+  #|o tri
+  #|usemtl tinted
+  #|f 1 2 3
+  #|o edge
+  #|usemtl tinted
+  #|l 1 2
+  let mats = match MTLLoader::new().parse(mtl) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  let expected = expect_mat(mats.create("tinted"), "tinted")
+  let root = match OBJLoader::new().set_materials(mats).parse(obj_with_mtl) {
+    Ok(g) => g
+    Err(e) => panic(e)
+  }
+  let md = match root.children[0].drawable() {
+    Some(d) => d
+    None => panic("expected mesh drawable")
+  }
+  if !physical_equal(md.material, expected) {
+    panic("OBJLoader should reuse MaterialCreator material instance without cloning")
+  }
+  if md.material.vertex_colors {
+    panic("OBJLoader should not override vertex_colors on MTL material")
+  }
+  let ld = match root.children[1].drawable() {
+    Some(d) => d
+    None => panic("expected line drawable")
+  }
+  if ld.material.vertex_colors {
+    panic("OBJLoader should not force vertex_colors on MTL-derived line material")
+  }
+  // Without MTL: s off -> flat_shading = true, s 1 -> flat_shading = false.
+  let obj_smooth =
+  #|v 0 0 0
+  #|v 1 0 0
+  #|v 0 1 0
+  #|o flat_part
+  #|s off
+  #|f 1 2 3
+  #|o smooth_part
+  #|s 1
+  #|f 1 2 3
+  let root_s = match OBJLoader::new().parse(obj_smooth) {
+    Ok(g) => g
+    Err(e) => panic(e)
+  }
+  let flat_m = root_s.children[0].drawable().unwrap_or(md).material
+  let smooth_m = root_s.children[1].drawable().unwrap_or(md).material
+  if !flat_m.flat_shading {
+    panic("s off should set flat_shading = true on default material")
+  }
+  if smooth_m.flat_shading {
+    panic("s 1 should set flat_shading = false on default material")
+  }
+}
+
 test "OBJLoader default white MeshPhongMaterial, vertex colors, and degenerate triangle produces no NaN" {
   let obj =
   #|v 0 0 0 1 0.5 0
@@ -209,7 +305,7 @@ test "OBJLoader default white MeshPhongMaterial, vertex colors, and degenerate t
     panic("default OBJ material must be MeshPhongMaterial")
   }
   if !d.material.vertex_colors {
-    panic("vertex_colors should be enabled")
+    panic("vertex_colors should be enabled on default material")
   }
   near(d.material.color.r, 1.0, 1.0e-6, "default white color")
   let col = expect_attr(d.geometry, "color")

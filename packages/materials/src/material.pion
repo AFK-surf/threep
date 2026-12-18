@@ -264,9 +264,6 @@ pub struct Material {
   mut ao_map : Option[textures::Texture]
   mut ao_map_intensity : Double
   mut emissive_map : Option[textures::Texture]
-  mut specular_map : Option[textures::Texture]
-  mut bump_map : Option[textures::Texture]
-  mut bump_scale : Double
   mut normal_map : Option[textures::Texture]
   mut normal_scale : math::Vector2
   mut roughness_map : Option[textures::Texture]
@@ -336,9 +333,6 @@ fn base(kind : MaterialKind) -> Material {
     ao_map: None,
     ao_map_intensity: 1.0,
     emissive_map: None,
-    specular_map: None,
-    bump_map: None,
-    bump_scale: 1.0,
     normal_map: None,
     normal_scale: math::Vector2::new(1.0, 1.0),
     roughness_map: None,

@@ -107,16 +107,15 @@ fn OBJLoader::build_group(self : OBJLoader, scene : obj::ObjScene) -> core::Obje
         g.set_attribute("color", core::BufferAttribute::from_floats(to_linear_vertex_colors(om.colors), 3))
       }
       let mat = match mtl_mat {
-        Some(m) =>
-        if has_vertex_colors && !m.vertex_colors {
-          let c = m.clone()
-          c.vertex_colors = true
-          c
-        } else {
-          m
-        }
+        // r187 OBJLoader.js: reuse the material returned by MaterialCreator as-is
+        // without cloning or overriding `vertexColors` / `flatShading`.
+        Some(m) => m
         None => {
-          let m = materials::MeshPhongMaterial::new(color=math::Color::white(), vertex_colors=has_vertex_colors)
+          let m = materials::MeshPhongMaterial::new(
+            color=math::Color::white(),
+            flat_shading=om.smoothing == 0,
+            vertex_colors=has_vertex_colors,
+          )
           m.name = mat_name
           m
         }
@@ -134,11 +133,8 @@ fn OBJLoader::build_group(self : OBJLoader, scene : obj::ObjScene) -> core::Obje
       }
       let lmat = match mtl_mat {
         Some(m) => {
-          let lm = materials::LineBasicMaterial::new(color=m.color, vertex_colors=has_line_colors)
+          let lm = materials::LineBasicMaterial::new(color=m.color)
           lm.copy_common(m)
-          if has_line_colors {
-            lm.vertex_colors = true
-          }
           lm
         }
         None => {
