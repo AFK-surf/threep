@@ -1,6 +1,6 @@
 #!/bin/sh
 # The ThreeP gate, locally and in CI: format, check, unit tests (they render on the
-# real GPU device), the ten oracle scenes rendered by ThreeP and compared with
+# real GPU device), the sixteen oracle scenes rendered by ThreeP and compared with
 # Three.js r187 (tools/oracle/compare.py and its self-test), repository hygiene and
 # a clean worktree. Every step must exit 0 and, for pionc --json, report ok.
 #

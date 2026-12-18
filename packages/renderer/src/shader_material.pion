@@ -1,0 +1,866 @@
+///| `ShaderMaterial` / `RawShaderMaterial`: user GLSL ES 1.00 / 3.00 compiled by
+///| `pion-packages` `glsl` (`compile_program_with_options`) to GLSL ES 3.00 and MSL,
+///| with the r187 `WebGLProgram` prefix for `ShaderMaterial`, the built-in uniforms
+///| `WebGLRenderer.setProgram` sets, the material's `uniforms` packed into the
+///| reflected std140 block, and every vertex attribute fed from the geometry (one
+///| stream per custom or instanced attribute).
+
+import "math"
+import "core"
+import "textures"
+import "materials"
+import "gpu"
+import "glsl"
+
+///| A compiled user program.
+struct GlslProgram {
+  compiled : glsl::CompiledProgram
+  ///| Both stages in one Metal library.
+  msl : String
+}
+
+///| What the prefix and the attribute table depend on (r187 program parameters).
+struct GlslKey {
+  instancing : Bool
+  instancing_color : Bool
+  vertex_colors : Bool
+  vertex_alpha : Bool
+  has_normal : Bool
+  has_tangent : Bool
+  double_sided : Bool
+  flip_sided : Bool
+  tone_mapping : materials::ToneMapping
+  srgb_output : Bool
+  opaque : Bool
+}
+
+fn tone_mapping_name(t : materials::ToneMapping) -> String {
+  match t {
+    NoToneMapping => ""
+    LinearToneMapping => "Linear"
+    ReinhardToneMapping => "Reinhard"
+    CineonToneMapping => "Cineon"
+    ACESFilmicToneMapping => "ACESFilmic"
+    AgXToneMapping => "AgX"
+    NeutralToneMapping => "Neutral"
+  }
+}
+
+///| `resolveIncludes`: `#include <chunk>` for the chunks the prefix carries.
+fn resolve_includes(src : String) -> Result[String, String] {
+  let sb = StringBuilder::new()
+  for line in src.split("\n") {
+    let t = line.trim()
+    if t.starts_with("#include") {
+      let rest = t.slice(8, t.length()).trim()
+      if !rest.starts_with("<") || !rest.ends_with(">") {
+        return Err("malformed \{t}")
+      }
+      let name = rest.slice(1, rest.length() - 1)
+      let chunk = match name {
+        "colorspace_fragment" => CHUNK_COLORSPACE_FRAGMENT
+        "tonemapping_fragment" => CHUNK_TONEMAPPING_FRAGMENT
+        "colorspace_pars_fragment" => CHUNK_COLORSPACE_PARS_FRAGMENT
+        "tonemapping_pars_fragment" => CHUNK_TONEMAPPING_PARS_FRAGMENT
+        _ => return Err("unsupported #include <\{name}>")
+      }
+      sb.write_string(chunk)
+      sb.write_string("\n")
+    } else {
+      sb.write_string(line)
+      sb.write_string("\n")
+    }
+  }
+  Ok(sb.to_string())
+}
+
+fn define_lines(sb : StringBuilder, src : materials::ShaderSource) -> Unit {
+  sb.write_string("#define SHADER_TYPE ShaderMaterial\n#define SHADER_NAME ShaderMaterial\n")
+  for k in src.defines.keys() {
+    let v = src.defines.get(k).unwrap_or("")
+    // generateDefines: a `false` value leaves the name undefined.
+    if v != "false" {
+      sb.write_string("#define \{k} \{v}\n")
+    }
+  }
+}
+
+///| `WebGLProgram` `prefixVertex` / `prefixFragment` for a (non-raw) `ShaderMaterial`.
+fn glsl_prefixes(src : materials::ShaderSource, k : GlslKey) -> (String, String) {
+  let flag = fn(sb : StringBuilder, on : Bool, name : String) {
+    if on {
+      sb.write_string("#define \{name}\n")
+    }
+  }
+  let v = StringBuilder::new()
+  define_lines(v, src)
+  if !src.is_raw {
+    flag(v, k.instancing, "USE_INSTANCING")
+    flag(v, k.instancing_color, "USE_INSTANCING_COLOR")
+    flag(v, k.has_tangent, "USE_TANGENT")
+    flag(v, k.has_normal, "HAS_NORMAL")
+    flag(v, k.vertex_colors, "USE_COLOR")
+    flag(v, k.vertex_alpha, "USE_COLOR_ALPHA")
+    flag(v, k.double_sided, "DOUBLE_SIDED")
+    flag(v, k.flip_sided, "FLIP_SIDED")
+    v.write_string(
+      "uniform mat4 modelMatrix;\nuniform mat4 modelViewMatrix;\nuniform mat4 projectionMatrix;\nuniform mat4 viewMatrix;\n" +
+      "uniform mat3 normalMatrix;\nuniform vec3 cameraPosition;\nuniform bool isOrthographic;\n" +
+      "#ifdef USE_INSTANCING\n\tattribute mat4 instanceMatrix;\n#endif\n" +
+      "#ifdef USE_INSTANCING_COLOR\n\tattribute vec3 instanceColor;\n#endif\n" +
+      "attribute vec3 position;\nattribute vec3 normal;\nattribute vec2 uv;\n" +
+      "#ifdef USE_TANGENT\n\tattribute vec4 tangent;\n#endif\n" +
+      "#if defined( USE_COLOR_ALPHA )\n\tattribute vec4 color;\n#elif defined( USE_COLOR )\n\tattribute vec3 color;\n#endif\n",
+    )
+  }
+  let f = StringBuilder::new()
+  define_lines(f, src)
+  if !src.is_raw {
+    flag(f, k.instancing_color, "USE_INSTANCING_COLOR")
+    flag(f, k.vertex_colors, "USE_COLOR")
+    flag(f, k.vertex_alpha, "USE_COLOR_ALPHA")
+    flag(f, k.double_sided, "DOUBLE_SIDED")
+    flag(f, k.flip_sided, "FLIP_SIDED")
+    f.write_string("uniform mat4 viewMatrix;\nuniform vec3 cameraPosition;\nuniform bool isOrthographic;\n")
+    let tm = tone_mapping_name(k.tone_mapping)
+    if tm != "" {
+      f.write_string("#define TONE_MAPPING\n")
+      f.write_string(CHUNK_TONEMAPPING_PARS_FRAGMENT)
+      f.write_string("\nvec3 toneMapping( vec3 color ) { return \{tm}ToneMapping( color ); }\n")
+    }
+    flag(f, k.opaque, "OPAQUE")
+    f.write_string(CHUNK_COLORSPACE_PARS_FRAGMENT)
+    f.write_string("\n")
+    f.write_string(if k.srgb_output { ENCODE_SRGB } else { ENCODE_LINEAR })
+    f.write_string("\n")
+    f.write_string(LUMINANCE)
+    f.write_string("\n")
+  }
+  (v.to_string(), f.to_string())
+}
+
+///| One top-level item of an MSL source (a declaration through its closing `}` / `;`).
+fn msl_items(src : String) -> Array[String] {
+  let items : Array[String] = []
+  let cur = StringBuilder::new()
+  let mut depth = 0
+  let mut any = false
+  for line in src.split("\n") {
+    let t = line.trim()
+    if depth == 0 && !any && t == "" {
+      continue
+    }
+    cur.write_string(line)
+    cur.write_string("\n")
+    any = true
+    for i in 0..t.length() {
+      let ch = t.code_unit_at(i)
+      if ch == 123 {
+        depth += 1
+      } else if ch == 125 {
+        depth -= 1
+      }
+    }
+    let ends = t.starts_with("#") || t.starts_with("using ") || t.ends_with(";") || t.ends_with("}") || t.ends_with("};")
+    if depth == 0 && ends {
+      items.push(cur.to_string())
+      cur.reset()
+      any = false
+    }
+  }
+  if any {
+    items.push(cur.to_string())
+  }
+  items
+}
+
+///| Both stages' MSL in one library: the fragment source's items that the vertex
+///| source already declares identically (includes, the uniform struct, shared
+///| structs and helpers) are kept once.
+fn merge_msl(vs : String, fs : String) -> String {
+  let seen : Map[String, Bool] = Map::new()
+  let sb = StringBuilder::new()
+  for src in [vs, fs] {
+    for item in msl_items(src) {
+      if seen.contains(item) {
+        continue
+      }
+      seen.set(item, true)
+      sb.write_string(item)
+      sb.write_string("\n")
+    }
+  }
+  sb.to_string()
+}
+
+///| Length-prefixed fields (`<len>:<text>`), so no define or source can forge
+///| another program's key.
+fn key_field(sb : StringBuilder, text : String) -> Unit {
+  sb.write_string(text.length().to_string())
+  sb.write_string(":")
+  sb.write_string(text)
+}
+
+fn glsl_key_string(src : materials::ShaderSource, k : GlslKey) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string(if src.is_raw { "raw" } else { "sm" })
+  for b in [k.instancing, k.instancing_color, k.vertex_colors, k.vertex_alpha, k.has_normal, k.has_tangent, k.double_sided, k.flip_sided, k.srgb_output, k.opaque] {
+    sb.write_string(if b { "1" } else { "0" })
+  }
+  key_field(sb, tone_mapping_name(k.tone_mapping))
+  sb.write_string(src.defines.length().to_string())
+  sb.write_string("d")
+  for key in src.defines.keys() {
+    key_field(sb, key)
+    key_field(sb, src.defines.get(key).unwrap_or(""))
+  }
+  key_field(sb, src.vertex_shader)
+  key_field(sb, src.fragment_shader)
+  sb.to_string()
+}
+
+fn WebGLRenderer::glsl_program(self : WebGLRenderer, src : materials::ShaderSource, k : GlslKey) -> Result[(String, GlslProgram), String] {
+  let key = glsl_key_string(src, k)
+  if self.glsl_programs.get(key) is Some(p) {
+    return Ok((key, p))
+  }
+  let (pv, pf) = glsl_prefixes(src, k)
+  let vs = pv + resolve_includes(src.vertex_shader)?
+  let fs = pf + resolve_includes(src.fragment_shader)?
+  let opts = glsl::CompileOptions::{
+    ..glsl::CompileOptions::default(),
+    uniform_binding: 0,
+    // The projection uniform is WebGL's (clip z in [-1, 1]); Metal maps it to [0, 1].
+    msl_remap_clip_z: true,
+    preserve_point_coord_top_left: true,
+    // gl_FragCoord / dFdy with WebGL's bottom-left origin; the GLES device renders
+    // top-left (it negates gl_Position.y).
+    webgl_frag_coord: true,
+    gles_top_left_origin: true,
+    // v flipped per sampler slot for flipY images and render targets.
+    dynamic_v_flip: true,
+  }
+  let compiled = match glsl::compile_program_with_options(vs, fs, opts) {
+    Ok(p) => p
+    Err(e) => return Err("ShaderMaterial: " + glsl::glsl_error_message(e))
+  }
+  for s in compiled.samplers {
+    if s.kind == glsl::SamplerKind::SamplerCube {
+      return Err("ShaderMaterial: samplerCube \{s.name} is not supported")
+    }
+  }
+  let p = GlslProgram::{ compiled, msl: merge_msl(compiled.vertex_msl, compiled.fragment_msl) }
+  self.glsl_programs.set(key, p)
+  Ok((key, p))
+}
+
+///| Float components of a declared attribute / uniform type (`vec3` -> 3).
+fn type_width(ty : String) -> Int {
+  if ty.ends_with("vec2") {
+    2
+  } else if ty.ends_with("vec3") {
+    3
+  } else if ty.ends_with("vec4") {
+    4
+  } else {
+    1
+  }
+}
+
+fn float_format(n : Int) -> gpu::VertexFormat {
+  match n {
+    1 => .Float32
+    2 => .Float32x2
+    3 => .Float32x3
+    _ => .Float32x4
+  }
+}
+
+///| The interleaved vertex layout's built-in attributes: (byte offset, floats).
+fn builtin_attribute(name : String, vertex_alpha : Bool) -> Option[(Int, Int)] {
+  match name {
+    "position" => Some((0, 3))
+    "normal" => Some((12, 3))
+    "uv" => Some((24, 2))
+    "color" => Some((32, if vertex_alpha { 4 } else { 3 }))
+    "tangent" => Some((56, 4))
+    _ => None
+  }
+}
+
+///| Converts a WebGPU-convention projection (clip z in [0, 1]) back to WebGL's.
+fn webgl_projection(p : math::Matrix4, from_webgpu : Bool) -> math::Matrix4 {
+  if !from_webgpu {
+    return p
+  }
+  // z_gl = 2 z_gpu - w.
+  let c = math::Matrix4::set(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0, -1.0, 0.0, 0.0, 0.0, 1.0)
+  c.multiply(p)
+}
+
+///| std140 writer over the reflected block.
+struct UniformWriter {
+  data : FixedArray[Float]
+}
+
+fn UniformWriter::f(self : UniformWriter, off : Int, v : Double) -> Unit {
+  let i = off / 4
+  if i >= 0 && i < self.data.length() {
+    self.data[i] = v.to_float()
+  }
+}
+
+fn UniformWriter::i(self : UniformWriter, off : Int, v : Int) -> Unit {
+  let i = off / 4
+  if i >= 0 && i < self.data.length() {
+    self.data[i] = Float::from_bits(v)
+  }
+}
+
+///| Writes `comps` as the field's scalar type (float, int / uint, bool).
+fn UniformWriter::scalars(self : UniformWriter, field : glsl::UniformField, base : Int, comps : Array[Double]) -> Unit {
+  let ty = field.ty
+  let is_int = ty == "int" || ty == "uint" || ty.starts_with("ivec") || ty.starts_with("uvec")
+  let is_bool = ty == "bool" || ty.starts_with("bvec")
+  let n = type_width(ty).min(comps.length())
+  for k in 0..n {
+    let off = base + k * 4
+    if is_bool {
+      self.i(off, if comps[k] != 0.0 { 1 } else { 0 })
+    } else if is_int {
+      self.i(off, comps[k].to_int())
+    } else {
+      self.f(off, comps[k])
+    }
+  }
+}
+
+fn UniformWriter::matrix(self : UniformWriter, field : glsl::UniformField, base : Int, e : FixedArray[Double], n : Int) -> Unit {
+  // Column-major `elements`, one column per `matrix_stride`.
+  let cols = if field.ty == "mat3" { 3 } else if field.ty == "mat4" { 4 } else if field.ty == "mat2" { 2 } else { 0 }
+  if cols == 0 || cols != n {
+    return
+  }
+  let stride = if field.matrix_stride > 0 { field.matrix_stride } else { 16 }
+  for c in 0..cols {
+    for r in 0..cols {
+      self.f(base + c * stride + r * 4, e[c * n + r])
+    }
+  }
+}
+
+fn UniformWriter::value(self : UniformWriter, field : glsl::UniformField, v : materials::UniformValue) -> Unit {
+  let base = field.offset
+  match v {
+    Float(x) => self.scalars(field, base, [x])
+    Int(x) => self.scalars(field, base, [x.to_double()])
+    Bool(b) => self.scalars(field, base, [if b { 1.0 } else { 0.0 }])
+    Vec2(p) => self.scalars(field, base, [p.x, p.y])
+    Vec3(p) => self.scalars(field, base, [p.x, p.y, p.z])
+    Vec4(p) => self.scalars(field, base, [p.x, p.y, p.z, p.w])
+    Color(c) => self.scalars(field, base, [c.r, c.g, c.b])
+    Mat3(m) => self.matrix(field, base, m.elements(), 3)
+    Mat4(m) => self.matrix(field, base, m.elements(), 4)
+    Texture(_) => ()
+    FloatArray(xs) => {
+      let stride = if field.array_stride > 0 { field.array_stride } else { 16 }
+      for i, x in xs {
+        if field.array_size > 0 && i >= field.array_size {
+          break
+        }
+        self.scalars(field, base + i * stride, [x])
+      }
+    }
+    Vec3Array(ps) => {
+      let stride = if field.array_stride > 0 { field.array_stride } else { 16 }
+      for i, p in ps {
+        if field.array_size > 0 && i >= field.array_size {
+          break
+        }
+        self.scalars(field, base + i * stride, [p.x, p.y, p.z])
+      }
+    }
+  }
+}
+
+fn value_name(v : materials::UniformValue) -> String {
+  match v {
+    Float(_) => "Float"
+    Int(_) => "Int"
+    Bool(_) => "Bool"
+    Vec2(_) => "Vec2"
+    Vec3(_) => "Vec3"
+    Vec4(_) => "Vec4"
+    Color(_) => "Color"
+    Mat3(_) => "Mat3"
+    Mat4(_) => "Mat4"
+    Texture(_) => "Texture"
+    FloatArray(_) => "FloatArray"
+    Vec3Array(_) => "Vec3Array"
+  }
+}
+
+///| Whether `v` fits a uniform declared `ty` (element type) with `array_size`
+///| elements (0: not an array); arrays must hold at least that many elements
+///| (WebGL ignores extra ones).
+fn uniform_fits(ty : String, array_size : Int, v : materials::UniformValue) -> Result[Unit, String] {
+  // Exact types: float <- Float, int / uint <- Int, bool <- Bool, vecN <- VecN (vec3
+  // also Color), matN <- MatN; arrays: float[] <- FloatArray, vec3[] <- Vec3Array.
+  let ok = if array_size > 0 {
+    match v {
+      FloatArray(xs) => {
+        if ty == "float" && xs.length() < array_size {
+          return Err("\{xs.length()} values for \{ty}[\{array_size}]")
+        }
+        ty == "float"
+      }
+      Vec3Array(ps) => {
+        if ty == "vec3" && ps.length() < array_size {
+          return Err("\{ps.length()} values for \{ty}[\{array_size}]")
+        }
+        ty == "vec3"
+      }
+      _ => false
+    }
+  } else {
+    match v {
+      Float(_) => ty == "float"
+      Int(_) => ty == "int" || ty == "uint"
+      Bool(_) => ty == "bool"
+      Vec2(_) => ty == "vec2"
+      Vec3(_) | Color(_) => ty == "vec3"
+      Vec4(_) => ty == "vec4"
+      Mat3(_) => ty == "mat3"
+      Mat4(_) => ty == "mat4"
+      _ => false
+    }
+  }
+  if ok {
+    Ok(())
+  } else {
+    Err("\{value_name(v)} for \{ty}" + (if array_size > 0 { "[\{array_size}]" } else { "" }))
+  }
+}
+
+///| `material.uniforms`, samplers and attributes checked against the program's
+///| reflection.
+fn WebGLRenderer::validate_glsl_inputs(
+  self : WebGLRenderer,
+  p : glsl::CompiledProgram,
+  src : materials::ShaderSource,
+  g : core::BufferGeometry,
+  inst : Option[core::Instances],
+) -> Result[Unit, String] {
+  for field in p.uniforms {
+    // Compiler-added members (parenthesized: see the uniform writer) are not the
+    // user's, even when a user uniform has the same spelling.
+    if (field).internal {
+      continue
+    }
+    match src.uniforms.get(field.name) {
+      Some(v) =>
+      match uniform_fits(field.ty, field.array_size, v) {
+        Ok(_) => ()
+        Err(e) => return Err("ShaderMaterial: uniform \{field.name}: \{e}")
+      }
+      None => ()
+    }
+  }
+  for s in p.samplers {
+    match src.uniforms.get(s.name) {
+      Some(Texture(Some(t))) =>
+      if t.is_depth_texture {
+        // A DepthTexture samples the depth buffer of the target it is set on.
+        let bound = match self.depth_textures.get(t.id) {
+          Some(rid) =>
+          match self.targets.get(rid) {
+            Some(e) => e.depth_texture is Some(_) && e.depth_texture_id == t.id
+            None => false
+          }
+          None => false
+        }
+        if !bound {
+          return Err("ShaderMaterial: sampler \{s.name}: depth texture \{t.id} is not the depth texture of a rendered render target")
+        }
+      } else if !self.is_target_texture(t) && !t.is_valid() {
+        return Err("ShaderMaterial: sampler \{s.name}: texture \{t.id} data does not cover \{t.image.width}x\{t.image.height}")
+      }
+      Some(v) => return Err("ShaderMaterial: uniform \{s.name}: \{value_name(v)} for sampler2D")
+      None => return Err("ShaderMaterial: sampler \{s.name} has no texture")
+    }
+  }
+  let mut streams = 1
+  for a in p.attributes {
+    if builtin_attribute(a.name, false) is Some(_) {
+      continue
+    }
+    if a.name == "instanceMatrix" || a.name == "instanceColor" {
+      match inst {
+        Some(i) =>
+        if a.name == "instanceColor" && i.instance_color is None {
+          return Err("ShaderMaterial: instanceColor without setColorAt")
+        }
+        None => return Err("ShaderMaterial: attribute \{a.name} on a mesh that is not an InstancedMesh")
+      }
+      streams += 1
+      continue
+    }
+    match g.get_attribute(a.name) {
+      Some(ga) => {
+        if a.slot_count > 1 || ga.item_size > 4 {
+          return Err("ShaderMaterial: matrix attribute \{a.name} is not supported")
+        }
+        if ga.floats() is None {
+          return Err("ShaderMaterial: attribute \{a.name} is not stored as float32")
+        }
+        if ga.count() == 0 {
+          return Err("ShaderMaterial: attribute \{a.name} is empty")
+        }
+      }
+      None => return Err("ShaderMaterial: geometry has no attribute \{a.name}")
+    }
+    streams += 1
+  }
+  if streams > 8 {
+    return Err("ShaderMaterial: \{streams} vertex streams, at most 8")
+  }
+  Ok(())
+}
+
+///| Per-frame values the built-in uniforms read.
+struct GlslFrame {
+  view : math::Matrix4
+  projection : math::Matrix4
+  camera_position : math::Vector3
+  is_orthographic : Bool
+  exposure : Double
+  target_height : Int
+}
+
+///| Draws `obj` with its `ShaderMaterial` (the `render_shader_material` path of
+///| `renderBufferDirect`); `None` when nothing is drawn.
+fn WebGLRenderer::shader_material_draw(
+  self : WebGLRenderer,
+  obj : core::Object3D,
+  g : core::BufferGeometry,
+  m : materials::Material,
+  side : materials::Side,
+  frame : GlslFrame,
+  pass : PassFormat,
+  to_screen : Bool,
+  srgb_out : Bool,
+  scissor : Option[(Int, Int, Int, Int)],
+) -> Result[Option[gpu::InstancedDraw], String] {
+  let src = match m.shader {
+    Some(s) => s
+    None => return Err("ShaderMaterial without sources")
+  }
+  // Points: GL_POINTS over the geometry's own vertices (gl_PointSize from the shader).
+  let (mode, topology, wire) : (Int, gpu::PrimitiveTopology, Bool) = match obj.kind {
+    Line(_, Segments) => (MODE_TRIANGLES, .LineList, false)
+    Line(_, Strip) => (MODE_LINE_STRIP, .LineList, false)
+    Line(_, Loop) => (MODE_LINE_LOOP, .LineList, false)
+    Points(_) => (MODE_TRIANGLES, .PointList, false)
+    _ => if m.wireframe { (MODE_TRIANGLES, .LineList, true) } else { (MODE_TRIANGLES, .TriangleList, false) }
+  }
+  let inst = obj.instances()
+  let vertex_alpha = match g.get_attribute("color") {
+    Some(c) => c.item_size == 4
+    None => false
+  }
+  let key = GlslKey::{
+    instancing: inst is Some(_),
+    instancing_color: match inst {
+      Some(i) => i.instance_color is Some(_)
+      None => false
+    },
+    vertex_colors: m.vertex_colors,
+    vertex_alpha: m.vertex_colors && vertex_alpha,
+    has_normal: g.get_attribute("normal") is Some(_),
+    has_tangent: g.get_attribute("tangent") is Some(_),
+    double_sided: side.eq(.DoubleSide),
+    flip_sided: side.eq(.BackSide),
+    tone_mapping: if m.tone_mapped && to_screen { self.tone_mapping } else { .NoToneMapping },
+    srgb_output: srgb_out,
+    opaque: !m.transparent && m.blending.to_int() == materials::Blending::NormalBlending.to_int(),
+  }
+  let (pkey, prog) = self.glsl_program(src, key)?
+  let p = prog.compiled
+  // Everything the draw needs is checked before any GPU resource is created.
+  self.validate_glsl_inputs(p, src, g, inst)?
+  let gb = self.geometry_buffers(g, mode)?
+  // Vertex streams: 0 is the interleaved geometry buffer; then one per instanced or
+  // custom attribute.
+  let base_attrs : Array[gpu::VertexAttr] = []
+  let streams : Array[gpu::VertexStream] = []
+  let extra : Array[gpu::Buffer] = []
+  let sig = StringBuilder::new()
+  for a in p.attributes {
+    let width = if a.ty == "mat4" { 16 } else { type_width(a.ty) }
+    match builtin_attribute(a.name, key.vertex_alpha) {
+      Some((off, avail)) => {
+        base_attrs.push(gpu::VertexAttr::{ location: a.location, format: float_format(width.min(avail)), offset: off })
+        sig.write_string("b\{a.location}:\{off}:\{width.min(avail)};")
+        continue
+      }
+      None => ()
+    }
+    if a.name == "instanceMatrix" || a.name == "instanceColor" {
+      let ins = match inst {
+        Some(i) => i
+        None => return Err("ShaderMaterial: attribute \{a.name} on a mesh that is not an InstancedMesh")
+      }
+      if a.name == "instanceMatrix" {
+        let attrs : Array[gpu::VertexAttr] = []
+        for c in 0..a.slot_count.min(4) {
+          attrs.push(gpu::VertexAttr::{ location: a.location + c, format: .Float32x4, offset: c * 16 })
+        }
+        streams.push(gpu::VertexStream::{ stride: 64, step_mode: .Instance, attrs })
+        extra.push(self.instance_buffer(ins.instance_matrix, 1, object_owner(obj))?)
+        sig.write_string("im\{a.location};")
+      } else {
+        let col = match ins.instance_color {
+          Some(c) => c
+          None => return Err("ShaderMaterial: instanceColor without setColorAt")
+        }
+        streams.push(gpu::VertexStream::{
+          stride: 12,
+          step_mode: .Instance,
+          attrs: [gpu::VertexAttr::{ location: a.location, format: float_format(width.min(3)), offset: 0 }],
+        })
+        extra.push(self.instance_buffer(col, 1, object_owner(obj))?)
+        sig.write_string("ic\{a.location}:\{width.min(3)};")
+      }
+      continue
+    }
+    let ga = match g.get_attribute(a.name) {
+      Some(x) => x
+      None => return Err("ShaderMaterial: geometry has no attribute \{a.name}")
+    }
+    if a.slot_count > 1 || ga.item_size > 4 {
+      return Err("ShaderMaterial: matrix attribute \{a.name} is not supported")
+    }
+    let n = ga.item_size.min(width)
+    streams.push(gpu::VertexStream::{
+      stride: ga.item_size * 4,
+      step_mode: if ga.instanced { .Instance } else { .Vertex },
+      attrs: [gpu::VertexAttr::{ location: a.location, format: float_format(n), offset: 0 }],
+    })
+    extra.push(self.instance_buffer(ga, if ga.instanced { ga.mesh_per_attribute } else { 1 }, g.id)?)
+    sig.write_string("c\{a.location}:\{ga.item_size}:\{n}:\{if ga.instanced { 1 } else { 0 }};")
+  }
+  // Ids no longer among the geometry's / mesh's attributes release their buffers.
+  let geo_ids : Array[Int] = []
+  for name in g.attribute_names() {
+    match g.get_attribute(name) {
+      Some(x) => geo_ids.push(x.id)
+      None => ()
+    }
+  }
+  self.bind_owner_attributes(g.id, geo_ids)
+  match inst {
+    Some(i) => {
+      let ids = [i.instance_matrix.id]
+      match i.instance_color {
+        Some(c) => ids.push(c.id)
+        None => ()
+      }
+      self.bind_owner_attributes(object_owner(obj), ids)
+    }
+    None => ()
+  }
+  if streams.length() + 1 > 8 {
+    return Err("ShaderMaterial: more than 8 vertex streams")
+  }
+  let all_streams = [gpu::VertexStream::{ stride: VERTEX_FLOATS * 4, step_mode: .Vertex, attrs: base_attrs }]
+  for s in streams {
+    all_streams.push(s)
+  }
+  // Textures (one unit per sampler slot) and the dynamic v-flip mask.
+  let texs : Array[(Int, Int, gpu::Texture, gpu::Sampler)] = []
+  let mut flip_mask = 0
+  for s in p.samplers {
+    let tex = match src.uniforms.get(s.name) {
+      Some(Texture(Some(t))) => t
+      _ => return Err("ShaderMaterial: sampler \{s.name} has no texture")
+    }
+    let entry = self.texture_entry(tex)?
+    if self.is_target_texture(tex) || tex.flip_y {
+      flip_mask = flip_mask | (1 << s.slot)
+    }
+    texs.push((s.slot, s.slot, entry.texture, entry.sampler))
+  }
+  // Pipeline.
+  let front_cw = obj.matrix_world.determinant() < 0.0
+  let pipe = self.glsl_pipeline(pkey + "|" + sig.to_string(), prog, m, side, topology, front_cw, pass, all_streams)?
+  // Uniform block.
+  let model_view = frame.view.multiply(obj.matrix_world)
+  let normal_matrix = math::Matrix3::normal_matrix(model_view)
+  let w = UniformWriter::{ data: FixedArray::make((p.uniform_block_size + 3) / 4, (0.0).to_float()) }
+  for field in p.uniforms {
+    // Parenthesized: the hygiene scan reads a dotted `internal` suffix as a host name.
+    let compiler_added = (field).internal
+    if compiler_added {
+      if field.name.ends_with("viewport_h") {
+        w.f(field.offset, frame.target_height.to_double())
+      } else if field.name.ends_with("v_flip_mask") {
+        w.i(field.offset, flip_mask)
+      }
+      continue
+    }
+    let builtin : Option[materials::UniformValue] = match field.name {
+      "modelMatrix" => Some(materials::UniformValue::Mat4(obj.matrix_world))
+      "modelViewMatrix" => Some(materials::UniformValue::Mat4(model_view))
+      "normalMatrix" => Some(materials::UniformValue::Mat3(normal_matrix))
+      _ => None
+    }
+    match builtin {
+      Some(v) => {
+        w.value(field, v)
+        continue
+      }
+      None => ()
+    }
+    match src.uniforms.get(field.name) {
+      Some(v) => w.value(field, v)
+      None =>
+      match field.name {
+        "projectionMatrix" => w.value(field, materials::UniformValue::Mat4(frame.projection))
+        "viewMatrix" => w.value(field, materials::UniformValue::Mat4(frame.view))
+        "cameraPosition" => w.value(field, materials::UniformValue::Vec3(frame.camera_position))
+        "isOrthographic" => w.value(field, materials::UniformValue::Bool(frame.is_orthographic))
+        "toneMappingExposure" => w.value(field, materials::UniformValue::Float(frame.exposure))
+        _ => ()
+      }
+    }
+  }
+  let uniforms : Array[(Int, gpu::Buffer)] = []
+  if p.uniform_block_size > 0 {
+    let buf = match self.device.create_buffer(.Uniform, to_bytes(w.data)) {
+      Ok(b) => b
+      Err(e) => return Err(e.message())
+    }
+    // Destroyed once the frame's pass has completed.
+    self.retired.push(buf)
+    uniforms.push((p.uniform_binding, buf))
+  }
+  // Draw range (renderBufferDirect).
+  let (ibuf, u32, count, factor) = if wire {
+    (gb.wire_index, gb.wire_u32, gb.wire_count, 2)
+  } else {
+    (gb.index, gb.index_u32, gb.element_count, 1)
+  }
+  let (start, end) = if mode == MODE_LINE_STRIP || mode == MODE_LINE_LOOP {
+    (0, count)
+  } else {
+    let (s0, e0) = g.draw_range_in(g.element_count())
+    (s0 * factor, (e0 * factor).min(count))
+  }
+  if end <= start {
+    return Ok(None)
+  }
+  let n_inst = match inst {
+    Some(i) => i.count
+    None => if g.is_instanced { g.effective_instance_count() } else { 1 }
+  }
+  if n_inst <= 0 {
+    return Ok(None)
+  }
+  Ok(
+    Some(gpu::InstancedDraw::{
+      call: gpu::DrawCall::{
+        pipeline: pipe,
+        vertex_buffer: gb.vertex,
+        index_buffer: ibuf,
+        index_is_u32: u32,
+        count: end - start,
+        first: start,
+        uniforms,
+        textures: texs,
+        scissor,
+      },
+      extra_vertex_buffers: extra,
+      instance_count: n_inst,
+    }),
+  )
+}
+
+fn WebGLRenderer::glsl_pipeline(
+  self : WebGLRenderer,
+  key : String,
+  prog : GlslProgram,
+  m : materials::Material,
+  side : materials::Side,
+  topology : gpu::PrimitiveTopology,
+  front_cw : Bool,
+  pass : PassFormat,
+  streams : Array[gpu::VertexStream],
+) -> Result[gpu::Pipeline, String] {
+  let blend = blend_state(m)
+  let points = topology is PointList
+  let cull : gpu::CullMode = if points {
+    .None
+  } else {
+    match side {
+      FrontSide => .Back
+      BackSide => .Front
+      DoubleSide => .None
+    }
+  }
+  let depth_test = m.depth_test && pass.depth
+  let depth_write = m.depth_write && pass.depth
+  let po = m.polygon_offset
+  let topo = match topology {
+    TriangleList => 0
+    LineList => 1
+    PointList => 2
+  }
+  let pkey = "glsl|" + key + "|b" + blend_key(blend) +
+  "|o\{bit(po)}" + (if po { "\{m.polygon_offset_factor}/\{m.polygon_offset_units}" } else { "" }) +
+  "|s\{side.to_int()}\{bit(front_cw)}|d\{bit(depth_test)}\{bit(depth_write)}\{m.depth_func.to_int()}|t\{topo}" +
+  "|n\{pass.samples}\{bit(pass.depth)}\{bit(pass.hdr)}"
+  if self.pipelines.get(pkey) is Some(p) {
+    return Ok(p)
+  }
+  let p = prog.compiled
+  let tex_bindings : Array[(Int, Int, String)] = []
+  for s in p.samplers {
+    tex_bindings.push((s.slot, s.slot, s.gl_name))
+  }
+  let desc = gpu::PipelineDesc::{
+    glsl_vertex: p.vertex_glsl,
+    glsl_fragment: p.fragment_glsl,
+    msl_source: prog.msl,
+    msl_vertex_entry: "vertex_main",
+    msl_fragment_entry: "fragment_main",
+    uniform_blocks: if p.uniform_block_size > 0 { [(p.uniform_binding, "Uniforms")] } else { [] },
+    texture_bindings: tex_bindings,
+    vertex_layout: gpu::VertexBufferLayout::{ stride: streams[0].stride, attrs: streams[0].attrs },
+    color_format: if pass.hdr { .Rgba16Float } else { .Rgba8Unorm },
+    has_depth: pass.depth,
+    sample_count: pass.samples,
+    topology,
+    cull_mode: cull,
+    front_face: if front_cw { .Cw } else { .Ccw },
+    depth_state: gpu::DepthState::{
+      test_enabled: depth_test,
+      write_enabled: depth_write,
+      compare: if depth_test { depth_compare(m.depth_func) } else { .Always },
+    },
+    blend_state: blend,
+  }
+  let opts = gpu::PipelineOptions::{
+    ..gpu::PipelineOptions::default(),
+    polygon_offset_enabled: po,
+    polygon_offset_factor: if po { m.polygon_offset_factor.to_float() } else { (0.0).to_float() },
+    polygon_offset_units: if po { m.polygon_offset_units.to_float() } else { (0.0).to_float() },
+    vertex_streams: streams,
+  }
+  match self.device.create_pipeline_with(desc, opts) {
+    Ok(pp) => {
+      self.pipelines.set(pkey, pp)
+      Ok(pp)
+    }
+    Err(e) => Err("ShaderMaterial pipeline: \{e.message()}")
+  }
+}

@@ -484,3 +484,36 @@ pub fn Ray::intersect_triangle(
   }
   Some(qdn / ddn)
 }
+
+///| `Sphere.expandByPoint`.
+pub fn Sphere::expand_by_point(self : Sphere, p : Vector3) -> Sphere {
+  if self.is_empty() {
+    return Sphere::{ center: p, radius: 0.0 }
+  }
+  let v = p.sub(self.center)
+  let length_sq = v.length_sq()
+  if length_sq > self.radius * self.radius {
+    let length = length_sq.sqrt()
+    let delta = (length - self.radius) * 0.5
+    Sphere::{ center: self.center.add(v.multiply_scalar(delta / length)), radius: self.radius + delta }
+  } else {
+    self
+  }
+}
+
+///| `Sphere.union`.
+pub fn Sphere::union(self : Sphere, s : Sphere) -> Sphere {
+  if s.is_empty() {
+    return self
+  }
+  if self.is_empty() {
+    return s
+  }
+  if self.center.x == s.center.x && self.center.y == s.center.y && self.center.z == s.center.z {
+    return Sphere::{ center: self.center, radius: self.radius.max(s.radius) }
+  }
+  let d = s.center.sub(self.center)
+  let len = d.length()
+  let v2 = if len == 0.0 { d } else { d.multiply_scalar(s.radius / len) }
+  self.expand_by_point(s.center.add(v2)).expand_by_point(s.center.sub(v2))
+}

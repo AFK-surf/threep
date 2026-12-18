@@ -56,6 +56,39 @@ pub struct ProgramKey {
   ///| attribute samples its map at that uv (`USE_POINTS_UV`), else at the sprite
   ///| corner (`gl_PointCoord`).
   points_uv : Bool
+  // ---- M2 ----
+  ///| `USE_ALPHAMAP`, `USE_AOMAP`, `USE_EMISSIVEMAP`, `USE_NORMALMAP`
+  ///| (tangent space), `USE_ROUGHNESSMAP`, `USE_METALNESSMAP`.
+  use_alpha_map : Bool
+  use_ao_map : Bool
+  use_emissive_map : Bool
+  use_normal_map : Bool
+  use_roughness_map : Bool
+  use_metalness_map : Bool
+  ///| Bit `k` set: extra map `k` (`MAP_ROLES` order) is sampled at `(u, 1 - v)`.
+  map_flips : Int
+  ///| `USE_TANGENT`: the geometry's `tangent` attribute builds the TBN frame.
+  use_tangent : Bool
+  ///| `HAS_NORMAL`: the geometry has normals (shadow normal bias).
+  has_normal : Bool
+  ///| `USE_CLEARCOAT` / `USE_SHEEN` (`MeshPhysicalMaterial`).
+  clearcoat : Bool
+  sheen : Bool
+  ///| `USE_ENVMAP` + `ENVMAP_TYPE_PMREM` with `ENVMAP_MAX_LOD` = `env_max_lod`;
+  ///| `env_size` is the face size of PMREM level 0.
+  env_map : Bool
+  env_max_lod : Int
+  env_size : Int
+  ///| `USE_SHADOWMAP`: 0 off, 1 `SHADOWMAP_TYPE_BASIC`, 2 `SHADOWMAP_TYPE_PCF`.
+  shadow_type : Int
+  ///| `NUM_DIR_LIGHT_SHADOWS`, `NUM_SPOT_LIGHT_SHADOWS` (the first lights of each kind).
+  num_dir_shadows : Int
+  num_spot_shadows : Int
+  ///| `USE_INSTANCING` / `USE_INSTANCING_COLOR`.
+  instancing : Bool
+  instancing_color : Bool
+  ///| A depth-only program for the shadow pass (no color output).
+  depth_only : Bool
 }
 
 ///| A key with every option off.
@@ -82,6 +115,26 @@ pub fn ProgramKey::new(kind : materials::MaterialKind) -> ProgramKey {
     depth_packing: .BasicDepthPacking,
     sprite: false,
     points_uv: false,
+    use_alpha_map: false,
+    use_ao_map: false,
+    use_emissive_map: false,
+    use_normal_map: false,
+    use_roughness_map: false,
+    use_metalness_map: false,
+    map_flips: 0,
+    use_tangent: false,
+    has_normal: false,
+    clearcoat: false,
+    sheen: false,
+    env_map: false,
+    env_max_lod: 0,
+    env_size: 0,
+    shadow_type: 0,
+    num_dir_shadows: 0,
+    num_spot_shadows: 0,
+    instancing: false,
+    instancing_color: false,
+    depth_only: false,
   }
 }
 
@@ -102,8 +155,48 @@ pub fn ProgramKey::cache_key(self : ProgramKey) -> String {
   "k\{self.kind.to_int()}m\{b(self.use_map)}\{b(self.map_flip_y)}c\{b(self.vertex_colors)}\{b(self.vertex_alpha)}" +
   "f\{b(self.flat_shading)}s\{b(self.double_sided)}\{b(self.flip_sided)}g\{self.fog.to_int()}" +
   "t\{self.tone_mapping.to_int()}o\{b(self.srgb_output)}a\{b(self.alpha_test)}\{b(self.opaque)}\{b(self.premultiplied_alpha)}" +
-  "l\{self.num_dir}.\{self.num_point}.\{self.num_spot}.\{self.num_hemi}d\{dp}p\{b(self.sprite)}\{b(self.points_uv)}"
+  "l\{self.num_dir}.\{self.num_point}.\{self.num_spot}.\{self.num_hemi}d\{dp}p\{b(self.sprite)}\{b(self.points_uv)}" +
+  "M\{b(self.use_alpha_map)}\{b(self.use_ao_map)}\{b(self.use_emissive_map)}\{b(self.use_normal_map)}\{b(self.use_roughness_map)}\{b(self.use_metalness_map)}.\{self.map_flips}" +
+  "T\{b(self.use_tangent)}\{b(self.has_normal)}P\{b(self.clearcoat)}\{b(self.sheen)}E\{b(self.env_map)}.\{self.env_max_lod}.\{self.env_size}" +
+  "S\{self.shadow_type}.\{self.num_dir_shadows}.\{self.num_spot_shadows}I\{b(self.instancing)}\{b(self.instancing_color)}D\{b(self.depth_only)}"
 }
+
+///| Extra texture maps, in `map_flips` bit order: (key flag name, WGSL name,
+///| float offset of its uv transform in the `Object` block).
+pub let MAP_ROLES : FixedArray[(String, Int)] = [
+  ("alpha_map", 80),
+  ("ao_map", 96),
+  ("emissive_map", 112),
+  ("normal_map", 128),
+  ("roughness_map", 144),
+  ("metalness_map", 160),
+]
+
+///| Whether extra map `k` (`MAP_ROLES` order) is used.
+pub fn ProgramKey::uses_role(self : ProgramKey, k : Int) -> Bool {
+  match k {
+    0 => self.use_alpha_map
+    1 => self.use_ao_map
+    2 => self.use_emissive_map
+    3 => self.use_normal_map
+    4 => self.use_roughness_map
+    5 => self.use_metalness_map
+    _ => false
+  }
+}
+
+///| Whether any extra map is used (they all read the `uv` attribute).
+pub fn ProgramKey::uses_extra_maps(self : ProgramKey) -> Bool {
+  self.use_alpha_map || self.use_ao_map || self.use_emissive_map || self.use_normal_map || self.use_roughness_map ||
+  self.use_metalness_map
+}
+
+///| Most shadow-casting lights a program reads (`Frame.shadows` slots).
+pub let MAX_SHADOWS : Int = 8
+
+///| `vec4f` slots of one shadow in `Frame.shadows`: matrix (4), (intensity, bias,
+///| normal bias, radius), (map width, map height, 0, 0).
+pub let SHADOW_VEC4 : Int = 6
 
 ///| Maximum `vec4f` slots for light uniforms (the `lights` array of the `Frame` block).
 pub let MAX_LIGHT_VEC4 : Int = 256
@@ -151,8 +244,11 @@ pub fn ProgramKey::light_vec4s(self : ProgramKey) -> Int {
 
 ///| Whether the program reads the `normal` attribute.
 pub fn ProgramKey::needs_normal(self : ProgramKey) -> Bool {
+  if self.depth_only {
+    return false
+  }
   match self.kind {
-    Normal | Lambert | Phong | Standard => !self.flat_shading
+    Normal | Lambert | Phong | Standard | Physical => !self.flat_shading || self.shadow_type > 0 && self.has_normal
     _ => false
   }
 }
@@ -160,12 +256,17 @@ pub fn ProgramKey::needs_normal(self : ProgramKey) -> Bool {
 ///| Whether the program reads the `uv` attribute (sprites without `points_uv`
 ///| take their map coordinates from the sprite corner, like `gl_PointCoord`).
 pub fn ProgramKey::needs_uv(self : ProgramKey) -> Bool {
-  self.use_map && (!self.sprite || self.points_uv)
+  self.use_map && (!self.sprite || self.points_uv) || self.uses_extra_maps()
+}
+
+///| Whether the program reads the `tangent` attribute.
+pub fn ProgramKey::needs_tangent(self : ProgramKey) -> Bool {
+  self.use_tangent && self.use_normal_map && !self.flat_shading && !self.depth_only
 }
 
 ///| Whether the program reads the `color` attribute.
 pub fn ProgramKey::needs_color(self : ProgramKey) -> Bool {
-  self.vertex_colors && !self.kind_is_unshaded_special()
+  self.vertex_colors && !self.kind_is_unshaded_special() && !self.depth_only
 }
 
 fn ProgramKey::kind_is_unshaded_special(self : ProgramKey) -> Bool {
@@ -180,14 +281,20 @@ fn ProgramKey::is_lit(self : ProgramKey) -> Bool {
 }
 
 fn ProgramKey::needs_view_position(self : ProgramKey) -> Bool {
+  if self.depth_only {
+    return false
+  }
   match self.kind {
-    Lambert | Phong | Standard => true
+    Lambert | Phong | Standard | Physical => true
     Normal => self.flat_shading
     _ => false
   }
 }
 
 fn ProgramKey::uses_fog(self : ProgramKey) -> Bool {
+  if self.depth_only {
+    return false
+  }
   match self.kind {
     Normal | Depth => false
     _ =>
@@ -213,6 +320,15 @@ pub let LOC_COLOR : Int = 3
 ///| Point sprite corner in `[-1, 1]^2` (points only).
 pub let LOC_CORNER : Int = 4
 
+///| `tangent` (xyz, w = handedness).
+pub let LOC_TANGENT : Int = 5
+
+///| `instanceMatrix`: four consecutive `vec4` columns.
+pub let LOC_INSTANCE_MATRIX : Int = 6
+
+///| `instanceColor`.
+pub let LOC_INSTANCE_COLOR : Int = 10
+
 ///| Bindings: frame uniforms, object uniforms, map texture + sampler, DFG LUT texture + sampler.
 pub let BIND_FRAME : Int = 0
 
@@ -232,13 +348,16 @@ pub let BIND_DFG : Int = 4
 pub let BIND_DFG_SAMPLER : Int = 5
 
 ///| Float offset of the `lights` array in the frame uniform block.
-pub let FRAME_LIGHTS_OFFSET : Int = 52
+pub let FRAME_LIGHTS_OFFSET : Int = 56
+
+///| Float offset of the `shadows` array in the frame uniform block.
+pub let FRAME_SHADOWS_OFFSET : Int = 56 + 256 * 4
 
 ///| Floats in the frame uniform block.
-pub let FRAME_FLOATS : Int = 52 + 256 * 4
+pub let FRAME_FLOATS : Int = 56 + 256 * 4 + 48 * 4
 
 ///| Floats in the object uniform block.
-pub let OBJECT_FLOATS : Int = 64
+pub let OBJECT_FLOATS : Int = 208
 
 let COMMON : String =
 #|const PI : f32 = 3.141592653589793;
@@ -253,7 +372,9 @@ let COMMON : String =
 #|  fog_params : vec4f,
 #|  ambient : vec4f,
 #|  viewport : vec4f,
+#|  target_size : vec4f,
 #|  lights : array<vec4f, 256>,
+#|  shadows : array<vec4f, 48>,
 #|};
 #|
 #|struct Object {
@@ -264,6 +385,18 @@ let COMMON : String =
 #|  emissive : vec4f,
 #|  specular : vec4f,
 #|  params : vec4f,
+#|  model : mat4x4f,
+#|  alpha_map_transform : mat4x4f,
+#|  ao_map_transform : mat4x4f,
+#|  emissive_map_transform : mat4x4f,
+#|  normal_map_transform : mat4x4f,
+#|  roughness_map_transform : mat4x4f,
+#|  metalness_map_transform : mat4x4f,
+#|  env_rotation : mat4x4f,
+#|  pbr : vec4f,
+#|  physical : vec4f,
+#|  sheen : vec4f,
+#|  specular2 : vec4f,
 #|};
 #|
 #|@group(0) @binding(0) var<uniform> frame : Frame;
@@ -489,8 +622,262 @@ let PACKING_FNS : String =
 #|}
 #|
 
+let PHYSICAL_LAYER_FNS : String =
+#|// lights_physical_pars_fragment: sheen (D_Charlie, V_Neubelt, BRDF_Sheen, IBLSheenBRDF)
+#|fn max3(v : vec3f) -> f32 {
+#|  return max(max(v.x, v.y), v.z);
+#|}
+#|fn D_Charlie(roughness : f32, dot_nh : f32) -> f32 {
+#|  let alpha = roughness * roughness;
+#|  let inv_alpha = 1.0 / alpha;
+#|  let cos2h = dot_nh * dot_nh;
+#|  let sin2h = max(1.0 - cos2h, 0.0078125);
+#|  return (2.0 + inv_alpha) * pow(sin2h, inv_alpha * 0.5) / (2.0 * PI);
+#|}
+#|fn V_Neubelt(dot_nv : f32, dot_nl : f32) -> f32 {
+#|  return saturate(1.0 / (4.0 * (dot_nl + dot_nv - dot_nl * dot_nv)));
+#|}
+#|fn BRDF_Sheen(light_dir : vec3f, view_dir : vec3f, normal : vec3f, sheen_color : vec3f, sheen_roughness : f32) -> vec3f {
+#|  let half_dir = safe_normalize(light_dir + view_dir);
+#|  let dot_nl = saturate(dot(normal, light_dir));
+#|  let dot_nv = saturate(dot(normal, view_dir));
+#|  let dot_nh = saturate(dot(normal, half_dir));
+#|  let D = D_Charlie(sheen_roughness, dot_nh);
+#|  let V = V_Neubelt(dot_nv, dot_nl);
+#|  return sheen_color * (D * V);
+#|}
+#|fn IBLSheenBRDF(normal : vec3f, view_dir : vec3f, roughness : f32) -> f32 {
+#|  let dot_nv = saturate(dot(normal, view_dir));
+#|  let r2 = roughness * roughness;
+#|  let r_inv = 1.0 / (roughness + 0.1);
+#|  let a = -1.9362 + 1.0678 * roughness + 0.4573 * r2 - 0.8469 * r_inv;
+#|  let b = -0.6014 + 0.5538 * roughness - 0.4670 * r2 - 0.1255 * r_inv;
+#|  let DG = exp(a * dot_nv + b);
+#|  return saturate(DG);
+#|}
+#|
+
+let NORMALMAP_FNS : String =
+#|// normalmap_pars_fragment: getTangentFrame (WebGL dFdy = -dpdy here)
+#|fn getTangentFrame(eye_pos : vec3f, surf_norm : vec3f, uv : vec2f) -> mat3x3f {
+#|  let q0 = dpdx(eye_pos);
+#|  let q1 = -dpdy(eye_pos);
+#|  let st0 = dpdx(uv);
+#|  let st1 = -dpdy(uv);
+#|  let N = surf_norm;
+#|  let q1perp = cross(q1, N);
+#|  let q0perp = cross(N, q0);
+#|  let T = q1perp * st0.x + q0perp * st1.x;
+#|  let B = q1perp * st0.y + q0perp * st1.y;
+#|  let det = max(dot(T, T), dot(B, B));
+#|  var scale = 0.0;
+#|  if (det != 0.0) {
+#|    scale = inverseSqrt(det);
+#|  }
+#|  return mat3x3f(T * scale, B * scale, N);
+#|}
+#|
+
+let SHADOW_FNS : String =
+#|// shadowmap_pars_fragment (PCF): interleavedGradientNoise, vogelDiskSample
+#|fn interleavedGradientNoise(position : vec2f) -> f32 {
+#|  return fract(52.9829189 * fract(dot(position, vec2f(0.06711056, 0.00583715))));
+#|}
+#|fn vogelDiskSample(sample_index : i32, samples_count : i32, phi : f32) -> vec2f {
+#|  let golden_angle = 2.399963229728653;
+#|  let r = sqrt((f32(sample_index) + 0.5) / f32(samples_count));
+#|  let theta = f32(sample_index) * golden_angle + phi;
+#|  return vec2f(cos(theta), sin(theta)) * r;
+#|}
+#|
+
+let ENV_TRANSFORM_FNS : String =
+#|// common: transformDirectionByInverseViewMatrix / transformNormalByInverseViewMatrix
+#|fn inverse_view_direction(dir : vec3f) -> vec3f {
+#|  return safe_normalize((vec4f(dir, 0.0) * frame.view).xyz);
+#|}
+#|
+
 fn f(x : Int) -> String {
   x.to_string()
+}
+
+fn fl(x : Int) -> String {
+  x.to_string() + ".0"
+}
+
+///| A texture the program samples: (role, WGSL texture type, WGSL sampler type).
+pub struct TextureUse {
+  role : String
+  depth : Bool
+  compare : Bool
+}
+
+///| The textures a key's program declares, in binding order (at most 14): `map`,
+///| `dfg`, the extra maps, `env_map`, then one shadow map per shadow-casting light
+///| (`shadow_0` ...).
+pub fn ProgramKey::texture_uses(self : ProgramKey) -> Array[TextureUse] {
+  let out : Array[TextureUse] = []
+  if self.depth_only {
+    // Shadow depth pass of an alpha-tested caster: its map and alphaMap.
+    if self.use_map {
+      out.push(TextureUse::{ role: "map", depth: false, compare: false })
+    }
+    if self.use_alpha_map {
+      out.push(TextureUse::{ role: "alpha_map", depth: false, compare: false })
+    }
+    return out
+  }
+  if self.use_map {
+    out.push(TextureUse::{ role: "map", depth: false, compare: false })
+  }
+  if self.kind.is_standard() {
+    out.push(TextureUse::{ role: "dfg", depth: false, compare: false })
+  }
+  for k in 0..MAP_ROLES.length() {
+    if self.uses_role(k) {
+      out.push(TextureUse::{ role: MAP_ROLES[k].0, depth: false, compare: false })
+    }
+  }
+  if self.env_map {
+    out.push(TextureUse::{ role: "env_map", depth: false, compare: false })
+  }
+  if self.shadow_type > 0 {
+    for k in 0..(self.num_dir_shadows + self.num_spot_shadows) {
+      out.push(TextureUse::{ role: "shadow_\{k}", depth: true, compare: self.shadow_type == 2 })
+    }
+  }
+  out
+}
+
+///| Whether the program reads shadows (`USE_SHADOWMAP` with shadow-casting lights).
+pub fn ProgramKey::reads_shadows(self : ProgramKey) -> Bool {
+  self.shadow_type > 0 && self.num_dir_shadows + self.num_spot_shadows > 0 && self.kind.is_lit() && !self.depth_only
+}
+
+///| `ENVMAP_TYPE_PMREM` atlas helpers: level `l` (face size `env_size >> l`) is a row
+///| of six faces (+X, -X, +Y, -Y, +Z, -Z), each with a one-texel border copied from
+///| the neighbouring faces, so a bilinear fetch inside a face is the seamless cube
+///| map fetch of OpenGL ES 3.0; trilinear filtering mixes two levels like
+///| `textureLod` on a `LinearMipmapLinear` cube map.
+fn env_fns(key : ProgramKey) -> String {
+  let size = key.env_size
+  let max_lod = key.env_max_lod
+  let mut h = 0
+  for l in 0..(max_lod + 1) {
+    h += (size >> l) + 2
+  }
+  let w = 6 * (size + 2)
+  let sb = StringBuilder::new()
+  sb.write_string("const ENV_SIZE : f32 = \{fl(size)};\nconst ENVMAP_MAX_LOD : f32 = \{fl(max_lod)};\n")
+  sb.write_string("const ENV_ATLAS : vec2f = vec2f(\{fl(w)}, \{fl(h)});\n")
+  sb.write_string(
+    #|// GL cube face selection and (s, t) (OpenGL ES 3.0 section 3.8.10, table 3.21).
+    #|fn env_level(dir : vec3f, level : f32) -> vec3f {
+    #|  let a = abs(dir);
+    #|  var face = 0.0;
+    #|  var sc = 0.0;
+    #|  var tc = 0.0;
+    #|  var ma = 0.0;
+    #|  if (a.x >= a.y && a.x >= a.z) {
+    #|    ma = a.x;
+    #|    if (dir.x >= 0.0) {
+    #|      face = 0.0;
+    #|      sc = -dir.z;
+    #|    } else {
+    #|      face = 1.0;
+    #|      sc = dir.z;
+    #|    }
+    #|    tc = -dir.y;
+    #|  } else if (a.y >= a.z) {
+    #|    ma = a.y;
+    #|    sc = dir.x;
+    #|    if (dir.y >= 0.0) {
+    #|      face = 2.0;
+    #|      tc = dir.z;
+    #|    } else {
+    #|      face = 3.0;
+    #|      tc = -dir.z;
+    #|    }
+    #|  } else {
+    #|    ma = a.z;
+    #|    tc = -dir.y;
+    #|    if (dir.z >= 0.0) {
+    #|      face = 4.0;
+    #|      sc = dir.x;
+    #|    } else {
+    #|      face = 5.0;
+    #|      sc = -dir.x;
+    #|    }
+    #|  }
+    #|  var st = vec2f(0.5);
+    #|  if (ma > 0.0) {
+    #|    st = vec2f(sc, tc) * (0.5 / ma) + 0.5;
+    #|  }
+    #|  let size = ENV_SIZE * exp2(-level);
+    #|  // Rows above this level: sum of (ENV_SIZE >> k) + 2 for k < level.
+    #|  let y0 = ENV_SIZE * (2.0 - 2.0 * exp2(-level)) + 2.0 * level;
+    #|  let x0 = face * (size + 2.0);
+    #|  let uv = (vec2f(x0, y0) + 1.0 + st * size) / ENV_ATLAS;
+    #|  return textureSampleLevel(t_env_map, s_env_map, uv, 0.0).rgb;
+    #|}
+    #|fn env_sample(dir : vec3f, lod_in : f32) -> vec3f {
+    #|  let lod = clamp(lod_in, 0.0, ENVMAP_MAX_LOD);
+    #|  let l0 = floor(lod);
+    #|  let frac = lod - l0;
+    #|  let c0 = env_level(dir, l0);
+    #|  if (frac == 0.0) {
+    #|    return c0;
+    #|  }
+    #|  let c1 = env_level(dir, min(l0 + 1.0, ENVMAP_MAX_LOD));
+    #|  return mix(c0, c1, frac);
+    #|}
+    #|// envmap_common_pars_fragment: roughnessToMip
+    #|fn roughnessToMip(roughness : f32) -> f32 {
+    #|  let r = clamp(roughness, 0.0, 1.0);
+    #|  return ENVMAP_MAX_LOD * r * (2.0 - r);
+    #|}
+    #|// envmap_physical_pars_fragment
+    #|fn env_rotation() -> mat3x3f {
+    #|  return mat3x3f(object.env_rotation[0].xyz, object.env_rotation[1].xyz, object.env_rotation[2].xyz);
+    #|}
+    #|fn getIBLIrradiance(normal : vec3f) -> vec3f {
+    #|  let world_normal = inverse_view_direction(normal);
+    #|  let env_color = env_sample(env_rotation() * world_normal, ENVMAP_MAX_LOD);
+    #|  return PI * env_color * object.pbr.w;
+    #|}
+    #|fn getIBLRadiance(view_dir : vec3f, normal : vec3f, roughness : f32) -> vec3f {
+    #|  var reflect_vec = reflect(-view_dir, normal);
+    #|  reflect_vec = safe_normalize(mix(reflect_vec, normal, pow4(roughness)));
+    #|  reflect_vec = inverse_view_direction(reflect_vec);
+    #|  let env_color = env_sample(env_rotation() * reflect_vec, roughnessToMip(roughness));
+    #|  return env_color * object.pbr.w;
+    #|}
+    #|
+    ,
+  )
+  sb.to_string()
+}
+
+///| Uv varying of extra map `k`: two maps share one `vec4f` location (`.xy` / `.zw`).
+fn role_uv(k : Int) -> String {
+  let v = ["i.v_uv_a", "i.v_uv_b", "i.v_uv_c"][k / 2]
+  if k % 2 == 0 {
+    v + ".xy"
+  } else {
+    v + ".zw"
+  }
+}
+
+///| `texture2D( <role>, v<Role>Uv )` with this key's flip.
+fn sample_role(key : ProgramKey, k : Int) -> String {
+  let role = MAP_ROLES[k].0
+  let uv = role_uv(k)
+  if (key.map_flips >> k) % 2 == 1 {
+    "textureSample(t_\{role}, s_\{role}, vec2f(\{uv}.x, 1.0 - \{uv}.y))"
+  } else {
+    "textureSample(t_\{role}, s_\{role}, \{uv})"
+  }
 }
 
 ///| Generates the WGSL module (entry points `vs_main` and `fs_main`) for `key`.
@@ -499,39 +886,49 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
   let sb = StringBuilder::new()
   let w = fn(s : String) { sb.write_string(s) }
   w(COMMON)
-  let lit = key.is_lit()
+  let lit = key.is_lit() && !key.depth_only
   let use_fog = key.uses_fog()
   let use_color = key.needs_color()
+  let use_inst_color = key.instancing && key.instancing_color && !key.depth_only && !key.kind_is_unshaded_special()
   let use_normal_attr = key.needs_normal()
   let view_pos = key.needs_view_position()
   let is_depth = match key.kind {
     Depth => true
     _ => false
   }
-  let is_standard = match key.kind {
-    Standard => true
-    _ => false
-  }
+  let is_standard = key.kind.is_standard() && !key.depth_only
   let is_phong = match key.kind {
-    Phong => true
+    Phong => !key.depth_only
     _ => false
   }
   let is_normal = match key.kind {
-    Normal => true
+    Normal => !key.depth_only
     _ => false
   }
   let is_lambert = match key.kind {
-    Lambert => true
+    Lambert => !key.depth_only
     _ => false
   }
+  let shadows = key.reads_shadows()
+  let num_shadows = if shadows { key.num_dir_shadows.min(key.num_dir) + key.num_spot_shadows.min(key.num_spot) } else { 0 }
+  let dir_shadows = if shadows { key.num_dir_shadows.min(key.num_dir) } else { 0 }
+  let spot_shadows = if shadows { key.num_spot_shadows.min(key.num_spot) } else { 0 }
   let varying_normal = (lit || is_normal) && !key.flat_shading
-  if key.use_map {
-    w("@group(0) @binding(2) var t_map : texture_2d<f32>;\n")
-    w("@group(0) @binding(3) var s_map : sampler;\n")
-  }
-  if is_standard {
-    w("@group(0) @binding(4) var t_dfg : texture_2d<f32>;\n")
-    w("@group(0) @binding(5) var s_dfg : sampler;\n")
+  let normal_map = key.use_normal_map && (lit || is_normal) && !key.depth_only
+  let use_tangent = key.needs_tangent() && (lit || is_normal)
+  let env = key.env_map && is_standard
+  let world_pos = shadows
+  // Texture bindings.
+  let uses = key.texture_uses()
+  for k, u in uses {
+    let tex_t = if u.depth { "texture_depth_2d" } else { "texture_2d<f32>" }
+    let smp_t = if u.compare { "sampler_comparison" } else { "sampler" }
+    // Metal slots are 8 * group + binding when free: texture k takes texture slot
+    // 2 + k (after the two uniform buffers); samplers sit in group 2, past the slot
+    // range, so each takes the lowest free sampler slot (k).
+    let tslot = 2 + k
+    w("@group(\{f(tslot / 8)}) @binding(\{f(tslot % 8)}) var t_\{u.role} : \{tex_t};\n")
+    w("@group(2) @binding(\{f(k)}) var s_\{u.role} : \{smp_t};\n")
   }
   w("\n")
   // Vertex input / output.
@@ -552,49 +949,60 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
   if key.sprite {
     w("  @location(4) corner : vec2f,\n")
   }
+  if use_tangent {
+    w("  @location(5) tangent : vec4f,\n")
+  }
+  if key.instancing {
+    for c in 0..4 {
+      w("  @location(\{f(LOC_INSTANCE_MATRIX + c)}) instance_matrix\{f(c)} : vec4f,\n")
+    }
+    if use_inst_color {
+      w("  @location(10) instance_color : vec3f,\n")
+    }
+  }
   w("};\n\n")
   w("struct VsOut {\n  @builtin(position) position : vec4f,\n")
   let mut loc = 0
-  let mut loc_view = -1
-  let mut loc_normal = -1
-  let mut loc_uv = -1
-  let mut loc_color = -1
-  let mut loc_fog = -1
-  let mut loc_zw = -1
-  if view_pos {
-    loc_view = loc
-    w("  @location(\{f(loc)}) v_view_position : vec3f,\n")
+  let out_var = fn(name : String, ty : String) {
+    w("  @location(\{f(loc)}) \{name} : \{ty},\n")
     loc += 1
+  }
+  if view_pos {
+    out_var("v_view_position", "vec3f")
   }
   if varying_normal {
-    loc_normal = loc
-    w("  @location(\{f(loc)}) v_normal : vec3f,\n")
-    loc += 1
+    out_var("v_normal", "vec3f")
   }
   if key.use_map {
-    loc_uv = loc
-    w("  @location(\{f(loc)}) v_map_uv : vec2f,\n")
-    loc += 1
+    out_var("v_map_uv", "vec2f")
   }
-  if use_color {
-    loc_color = loc
-    w("  @location(\{f(loc)}) v_color : vec4f,\n")
-    loc += 1
+  if use_color || use_inst_color {
+    out_var("v_color", "vec4f")
   }
   if use_fog {
-    loc_fog = loc
-    w("  @location(\{f(loc)}) v_fog_depth : f32,\n")
-    loc += 1
+    out_var("v_fog_depth", "f32")
   }
-  if is_depth {
-    loc_zw = loc
-    w("  @location(\{f(loc)}) v_high_precision_zw : vec2f,\n")
-    loc += 1
+  if is_depth && !key.depth_only {
+    out_var("v_high_precision_zw", "vec2f")
+  }
+  for p in 0..3 {
+    if key.uses_role(p * 2) || key.uses_role(p * 2 + 1) {
+      out_var(["v_uv_a", "v_uv_b", "v_uv_c"][p], "vec4f")
+    }
+  }
+  if use_tangent {
+    out_var("v_tangent", "vec3f")
+    out_var("v_bitangent", "vec3f")
+  }
+  for k in 0..num_shadows {
+    out_var("v_shadow_coord\{f(k)}", "vec4f")
   }
   w("};\n\n")
-  let _ = (loc_view, loc_normal, loc_uv, loc_color, loc_fog, loc_zw)
   // ---- vertex shader ----
   w("@vertex\nfn vs_main(i : VsIn) -> VsOut {\n  var o : VsOut;\n")
+  if key.instancing {
+    w("  let instance_matrix = mat4x4f(i.instance_matrix0, i.instance_matrix1, i.instance_matrix2, i.instance_matrix3);\n")
+  }
   if key.use_map {
     // uv_vertex: vMapUv = ( mapTransform * vec3( MAP_UV, 1 ) ).xy
     w("  let map_transform = mat3x3f(object.map_transform[0].xyz, object.map_transform[1].xyz, object.map_transform[2].xyz);\n")
@@ -606,29 +1014,77 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
       w("  o.v_map_uv = (map_transform * vec3f(i.uv, 1.0)).xy;\n")
     }
   }
-  if use_color {
+  for p in 0..3 {
+    let a = p * 2
+    let b2 = p * 2 + 1
+    if key.uses_role(a) || key.uses_role(b2) {
+      let uv_of = fn(k : Int) -> String {
+        if key.uses_role(k) {
+          let off = MAP_ROLES[k].0 + "_transform"
+          "(mat3x3f(object.\{off}[0].xyz, object.\{off}[1].xyz, object.\{off}[2].xyz) * vec3f(i.uv, 1.0)).xy"
+        } else {
+          "vec2f(0.0)"
+        }
+      }
+      w("  o.\{["v_uv_a", "v_uv_b", "v_uv_c"][p]} = vec4f(\{uv_of(a)}, \{uv_of(b2)});\n")
+    }
+  }
+  if use_color || use_inst_color {
     // color_vertex
     w("  var v_color = vec4f(1.0);\n")
-    if key.vertex_alpha {
-      w("  v_color = v_color * i.color;\n")
-    } else {
-      w("  v_color = vec4f(v_color.rgb * i.color, v_color.a);\n")
+    if use_color {
+      if key.vertex_alpha {
+        w("  v_color = v_color * i.color;\n")
+      } else {
+        w("  v_color = vec4f(v_color.rgb * i.color, v_color.a);\n")
+      }
+    }
+    if use_inst_color {
+      w("  v_color = vec4f(v_color.rgb * i.instance_color.xyz, v_color.a);\n")
     }
     w("  o.v_color = v_color;\n")
   }
-  if varying_normal {
+  if varying_normal || shadows && key.has_normal {
     // beginnormal_vertex / defaultnormal_vertex / normal_vertex
     w("  let object_normal = i.normal;\n")
     w("  let normal_matrix = mat3x3f(object.normal_matrix[0].xyz, object.normal_matrix[1].xyz, object.normal_matrix[2].xyz);\n")
-    w("  var transformed_normal = normal_matrix * object_normal;\n")
+    w("  var transformed_normal = object_normal;\n")
+    if use_tangent {
+      w("  var transformed_tangent = i.tangent.xyz;\n")
+    }
+    if key.instancing {
+      w("  let im = mat3x3f(instance_matrix[0].xyz, instance_matrix[1].xyz, instance_matrix[2].xyz);\n")
+      // A zero-scale instance would divide by zero; it covers no pixels anyway.
+      w("  transformed_normal = transformed_normal / max(vec3f(dot(im[0], im[0]), dot(im[1], im[1]), dot(im[2], im[2])), vec3f(1e-30));\n")
+      w("  transformed_normal = im * transformed_normal;\n")
+      if use_tangent {
+        w("  transformed_tangent = im * transformed_tangent;\n")
+      }
+    }
+    w("  transformed_normal = normal_matrix * transformed_normal;\n")
     if key.flip_sided {
       w("  transformed_normal = -transformed_normal;\n")
     }
-    w("  o.v_normal = safe_normalize(transformed_normal);\n")
+    if use_tangent {
+      w("  transformed_tangent = (object.model_view * vec4f(transformed_tangent, 0.0)).xyz;\n")
+      if key.flip_sided {
+        w("  transformed_tangent = -transformed_tangent;\n")
+      }
+    }
+    if varying_normal {
+      w("  o.v_normal = safe_normalize(transformed_normal);\n")
+      if use_tangent {
+        w("  o.v_tangent = safe_normalize(transformed_tangent);\n")
+        w("  o.v_bitangent = safe_normalize(cross(o.v_normal, o.v_tangent) * i.tangent.w);\n")
+      }
+    }
   }
   // begin_vertex / project_vertex
   w("  let transformed = i.position;\n")
   w("  var mv_position = vec4f(transformed, 1.0);\n")
+  if key.instancing {
+    w("  mv_position = instance_matrix * mv_position;\n")
+  }
   w("  mv_position = object.model_view * mv_position;\n")
   w("  o.position = frame.projection * mv_position;\n")
   if key.sprite {
@@ -643,14 +1099,55 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
   if view_pos {
     w("  o.v_view_position = -mv_position.xyz;\n")
   }
+  if world_pos {
+    // worldpos_vertex
+    w("  var world_position = vec4f(transformed, 1.0);\n")
+    if key.instancing {
+      w("  world_position = instance_matrix * world_position;\n")
+    }
+    w("  world_position = object.model * world_position;\n")
+    // shadowmap_vertex
+    if key.has_normal {
+      w("  let shadow_world_normal = safe_normalize((vec4f(transformed_normal, 0.0) * frame.view).xyz);\n")
+    } else {
+      w("  let shadow_world_normal = vec3f(0.0);\n")
+    }
+    for k in 0..num_shadows {
+      let base = k * SHADOW_VEC4
+      let m = "mat4x4f(frame.shadows[\{f(base)}], frame.shadows[\{f(base + 1)}], frame.shadows[\{f(base + 2)}], frame.shadows[\{f(base + 3)}])"
+      w("  o.v_shadow_coord\{f(k)} = \{m} * (world_position + vec4f(shadow_world_normal * frame.shadows[\{f(base + 4)}].z, 0.0));\n")
+    }
+  }
   if use_fog {
     // fog_vertex
     w("  o.v_fog_depth = -mv_position.z;\n")
   }
-  if is_depth {
+  if is_depth && !key.depth_only {
     w("  o.v_high_precision_zw = o.position.zw;\n")
   }
   w("  return o;\n}\n\n")
+  if key.depth_only {
+    // Shadow pass: depth only (MeshDepthMaterial's color is never read), except the
+    // alpha test r187 keeps there (WebGLShadowMap.getDepthMaterial copies map,
+    // alphaMap and alphaTest): map_fragment, alphamap_fragment, alphatest_fragment.
+    w("@fragment\nfn fs_main(i : VsOut) {\n")
+    if key.alpha_test {
+      w("  var alpha = object.diffuse.a;\n")
+      if key.use_map {
+        if key.map_flip_y {
+          w("  alpha = alpha * textureSample(t_map, s_map, vec2f(i.v_map_uv.x, 1.0 - i.v_map_uv.y)).a;\n")
+        } else {
+          w("  alpha = alpha * textureSample(t_map, s_map, i.v_map_uv).a;\n")
+        }
+      }
+      if key.use_alpha_map {
+        w("  alpha = alpha * \{sample_role(key, 0)}.g;\n")
+      }
+      w("  if (alpha < object.params.z) {\n    discard;\n  }\n")
+    }
+    w("}\n")
+    return sb.to_string()
+  }
   // ---- fragment helpers ----
   if lit {
     w(LIGHT_FNS)
@@ -660,6 +1157,19 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
   }
   if is_standard {
     w(PHYSICAL_FNS)
+    if key.sheen {
+      w(PHYSICAL_LAYER_FNS)
+    }
+  }
+  if normal_map && !use_tangent {
+    w(NORMALMAP_FNS)
+  }
+  if shadows && key.shadow_type == 2 {
+    w(SHADOW_FNS)
+  }
+  if env {
+    w(ENV_TRANSFORM_FNS)
+    w(env_fns(key))
   }
   match key.tone_mapping {
     NoToneMapping => ()
@@ -672,10 +1182,15 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
     w(PACKING_FNS)
   }
   // ---- fragment shader ----
-  if key.double_sided || key.flat_shading || is_standard {
+  let front_facing = key.double_sided || key.flat_shading || is_standard
+  if front_facing {
     w("@fragment\nfn fs_main(@builtin(front_facing) front_facing : bool, i : VsOut) -> @location(0) vec4f {\n")
   } else {
     w("@fragment\nfn fs_main(i : VsOut) -> @location(0) vec4f {\n")
+  }
+  if shadows && key.shadow_type == 2 {
+    // gl_FragCoord: VsOut's @builtin(position) (a second position input is invalid).
+    w("  let frag_coord = i.position;\n")
   }
   let opacity = "object.diffuse.a"
   match key.kind {
@@ -686,7 +1201,7 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
   if lit {
     w("  var direct_diffuse = vec3f(0.0);\n  var direct_specular = vec3f(0.0);\n")
     w("  var indirect_diffuse = vec3f(0.0);\n")
-    w("  let total_emissive_radiance = object.emissive.rgb;\n")
+    w("  var total_emissive_radiance = object.emissive.rgb;\n")
   }
   if key.use_map {
     // map_fragment
@@ -697,18 +1212,37 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
     }
     w("  diffuse_color = diffuse_color * sampled_diffuse_color;\n")
   }
-  if use_color {
+  if use_color || use_inst_color {
     // color_fragment
-    w("  diffuse_color = diffuse_color * i.v_color;\n")
+    if use_color && key.vertex_alpha {
+      w("  diffuse_color = diffuse_color * i.v_color;\n")
+    } else {
+      w("  diffuse_color = vec4f(diffuse_color.rgb * i.v_color.rgb, diffuse_color.a);\n")
+    }
+  }
+  if key.use_alpha_map && !key.kind_is_unshaded_special() {
+    // alphamap_fragment
+    w("  diffuse_color.a = diffuse_color.a * \{sample_role(key, 0)}.g;\n")
   }
   if key.alpha_test {
     // alphatest_fragment
     w("  if (diffuse_color.a < object.params.z) {\n    discard;\n  }\n")
   }
+  if is_standard {
+    // roughnessmap_fragment, metalnessmap_fragment
+    w("  var roughness_factor = object.params.x;\n")
+    if key.use_roughness_map {
+      w("  let texel_roughness = \{sample_role(key, 4)};\n  roughness_factor = roughness_factor * texel_roughness.g;\n")
+    }
+    w("  var metalness_factor = object.params.y;\n")
+    if key.use_metalness_map {
+      w("  let texel_metalness = \{sample_role(key, 5)};\n  metalness_factor = metalness_factor * texel_metalness.b;\n")
+    }
+  }
   if lit || is_normal {
     // normal_fragment_begin
     w("  var face_direction = -1.0;\n")
-    if key.double_sided || key.flat_shading || is_standard {
+    if front_facing {
       w("  if (front_facing) {\n    face_direction = 1.0;\n  }\n")
     }
     if key.flat_shading {
@@ -721,7 +1255,32 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
         w("  normal = normal * face_direction;\n")
       }
     }
+    if normal_map {
+      if use_tangent {
+        w("  var tbn = mat3x3f(safe_normalize(i.v_tangent), safe_normalize(i.v_bitangent), normal);\n")
+      } else {
+        w("  var tbn = getTangentFrame(-i.v_view_position, normal, \{role_uv(3)});\n")
+      }
+      if key.double_sided {
+        w("  tbn[0] = tbn[0] * face_direction;\n  tbn[1] = tbn[1] * face_direction;\n")
+      }
+    }
     w("  let non_perturbed_normal = normal;\n")
+    if normal_map {
+      // normal_fragment_maps (USE_NORMALMAP_TANGENTSPACE)
+      w("  var map_n = \{sample_role(key, 3)}.xyz * 2.0 - 1.0;\n")
+      w("  map_n = vec3f(map_n.xy * object.pbr.xy, map_n.z);\n")
+      w("  normal = safe_normalize(tbn * map_n);\n")
+    }
+    if is_standard && key.clearcoat {
+      // clearcoat_normal_fragment_begin
+      w("  let clearcoat_normal = non_perturbed_normal;\n")
+    }
+  }
+  if lit && key.use_emissive_map {
+    // emissivemap_fragment
+    w("  let emissive_color = \{sample_role(key, 2)};\n")
+    w("  total_emissive_radiance = total_emissive_radiance * emissive_color.rgb;\n")
   }
   if is_normal {
     w("  var frag = vec4f(safe_normalize(normal) * 0.5 + 0.5, diffuse_color.a);\n")
@@ -741,6 +1300,11 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
     }
     return sb.to_string()
   }
+  let mut ao_line = ""
+  if key.use_ao_map {
+    // aomap_fragment: ambientOcclusion = ( texture2D( aoMap, vAoMapUv ).r - 1.0 ) * aoMapIntensity + 1.0
+    ao_line = "(\{sample_role(key, 1)}.r - 1.0) * object.pbr.z + 1.0"
+  }
   if lit {
     // Material setup.
     if is_lambert {
@@ -754,24 +1318,55 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
       w("  let material_specular_shininess = object.specular.w;\n")
     }
     if is_standard {
-      // roughnessmap_fragment, metalnessmap_fragment, lights_physical_fragment
-      w("  let roughness_factor = object.params.x;\n  let metalness_factor = object.params.y;\n")
+      // lights_physical_fragment
       w("  let material_diffuse_color = diffuse_color.rgb;\n")
       w("  let material_diffuse_contribution = diffuse_color.rgb * (1.0 - metalness_factor);\n")
+      w("  let material_metalness = metalness_factor;\n")
       w("  let dxy = max(abs(dpdx(non_perturbed_normal)), abs(dpdy(non_perturbed_normal)));\n")
       w("  let geometry_roughness = max(max(dxy.x, dxy.y), dxy.z);\n")
       w("  var material_roughness = max(roughness_factor, 0.045);\n")
       w("  material_roughness = material_roughness + geometry_roughness;\n")
       w("  material_roughness = min(material_roughness, 1.0);\n")
-      w("  let material_specular_color = vec3f(0.04);\n")
-      w("  let material_specular_color_blended = mix(material_specular_color, diffuse_color.rgb, metalness_factor);\n")
-      w("  let material_specular_f90 = 1.0;\n")
+      if key.kind.to_int() == materials::MaterialKind::Physical.to_int() {
+        // IOR + USE_SPECULAR
+        w("  let material_ior = object.physical.w;\n")
+        w("  let specular_intensity_factor = object.sheen.w;\n")
+        w("  let specular_color_factor = object.specular2.rgb;\n")
+        w("  let material_specular_f90 = mix(specular_intensity_factor, 1.0, metalness_factor);\n")
+        w("  let ior_f0 = (material_ior - 1.0) / (material_ior + 1.0);\n")
+        w(
+          "  let material_specular_color = min(vec3f(ior_f0 * ior_f0) * specular_color_factor, vec3f(1.0)) * specular_intensity_factor;\n",
+        )
+        w("  let material_specular_color_blended = mix(material_specular_color, diffuse_color.rgb, metalness_factor);\n")
+      } else {
+        w("  let material_specular_color = vec3f(0.04);\n")
+        w("  let material_specular_color_blended = mix(material_specular_color, diffuse_color.rgb, metalness_factor);\n")
+        w("  let material_specular_f90 = 1.0;\n")
+      }
+      if key.clearcoat {
+        w("  var material_clearcoat = object.physical.x;\n")
+        w("  var material_clearcoat_roughness = object.physical.y;\n")
+        w("  let material_clearcoat_f0 = vec3f(0.04);\n  let material_clearcoat_f90 = 1.0;\n")
+        w("  material_clearcoat = saturate(material_clearcoat);\n")
+        w("  material_clearcoat_roughness = max(material_clearcoat_roughness, 0.045);\n")
+        w("  material_clearcoat_roughness = material_clearcoat_roughness + geometry_roughness;\n")
+        w("  material_clearcoat_roughness = min(material_clearcoat_roughness, 1.0);\n")
+        w("  var clearcoat_specular_direct = vec3f(0.0);\n  var clearcoat_specular_indirect = vec3f(0.0);\n")
+      }
+      if key.sheen {
+        w("  let material_sheen_color = object.sheen.rgb;\n")
+        w("  let material_sheen_roughness = clamp(object.physical.z, 0.0001, 1.0);\n")
+        w("  var sheen_specular_direct = vec3f(0.0);\n  var sheen_specular_indirect = vec3f(0.0);\n")
+      }
     }
     // lights_fragment_begin
     w("  let geometry_position = -i.v_view_position;\n")
     w("  let geometry_normal = normal;\n")
     w("  var geometry_view_dir = safe_normalize(i.v_view_position);\n")
     w("  if (frame.flags.x > 0.5) {\n    geometry_view_dir = vec3f(0.0, 0.0, 1.0);\n  }\n")
+    if is_standard && key.clearcoat {
+      w("  let geometry_clearcoat_normal = clearcoat_normal;\n")
+    }
     let direct = key.num_dir + key.num_point + key.num_spot
     if is_standard {
       w("  let dot_nv_ms = saturate(dot(geometry_normal, geometry_view_dir));\n")
@@ -780,6 +1375,10 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
         w("  let ess_ms = material_dfg.x + material_dfg.y;\n")
         w("  let multi_scattering_compensation = 1.0 + material_specular_color_blended * (1.0 / ess_ms - 1.0);\n")
       }
+    }
+    if shadows && key.shadow_type == 2 {
+      // gl_FragCoord.xy of WebGL (bottom-left origin) for interleavedGradientNoise.
+      w("  let frag_coord_gl = vec2f(frag_coord.x, frame.target_size.y - frag_coord.y);\n")
     }
     // Light slot offsets: directional, point, spot, hemisphere.
     let dir_base = 0
@@ -791,7 +1390,7 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
       w("    {\n")
       w("      let light_color = \{color};\n      let light_direction = \{dir};\n")
       w("      let dot_nl = saturate(dot(geometry_normal, light_direction));\n")
-      w("      let irradiance = dot_nl * light_color;\n")
+      w("      var irradiance = dot_nl * light_color;\n")
       match key.kind {
         Lambert => w("      direct_diffuse = direct_diffuse + irradiance * BRDF_Lambert(material_diffuse_color);\n")
         Phong => {
@@ -801,6 +1400,22 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
           )
         }
         _ => {
+          if key.clearcoat {
+            w("      let dot_nl_cc = saturate(dot(geometry_clearcoat_normal, light_direction));\n")
+            w("      let cc_irradiance = dot_nl_cc * light_color;\n")
+            w(
+              "      clearcoat_specular_direct = clearcoat_specular_direct + cc_irradiance * BRDF_GGX(light_direction, geometry_view_dir, geometry_clearcoat_normal, material_clearcoat_f0, material_clearcoat_f90, material_clearcoat_roughness);\n",
+            )
+          }
+          if key.sheen {
+            w(
+              "      sheen_specular_direct = sheen_specular_direct + irradiance * BRDF_Sheen(light_direction, geometry_view_dir, geometry_normal, material_sheen_color, material_sheen_roughness);\n",
+            )
+            w("      let sheen_albedo_v = IBLSheenBRDF(geometry_normal, geometry_view_dir, material_sheen_roughness);\n")
+            w("      let sheen_albedo_l = IBLSheenBRDF(geometry_normal, light_direction, material_sheen_roughness);\n")
+            w("      let sheen_energy_comp = 1.0 - max3(material_sheen_color) * max(sheen_albedo_v, sheen_albedo_l);\n")
+            w("      irradiance = irradiance * sheen_energy_comp;\n")
+          }
           w(
             "      let specular_brdf = BRDF_GGX(light_direction, geometry_view_dir, geometry_normal, material_specular_color_blended, material_specular_f90, material_roughness);\n",
           )
@@ -812,6 +1427,41 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
           w("      direct_diffuse = direct_diffuse + irradiance * diffuse_brdf * (1.0 - F);\n")
         }
       }
+      w("    }\n")
+    }
+    // getShadow for shadow slot `k` into `lc` (shadowmap_pars_fragment, BASIC / PCF).
+    let shadow_mul = fn(k : Int, visible : String) {
+      let base = k * SHADOW_VEC4
+      let p = "frame.shadows[\{f(base + 4)}]"
+      let sz = "frame.shadows[\{f(base + 5)}].xy"
+      w("    if (\{visible} && object.specular2.w > 0.5) {\n")
+      w("      var shadow = 1.0;\n")
+      w("      var shadow_coord = i.v_shadow_coord\{f(k)};\n")
+      w("      shadow_coord = vec4f(shadow_coord.xyz / shadow_coord.w, shadow_coord.w);\n")
+      w("      shadow_coord.z = shadow_coord.z + \{p}.y;\n")
+      w(
+        "      let in_frustum = shadow_coord.x >= 0.0 && shadow_coord.x <= 1.0 && shadow_coord.y >= 0.0 && shadow_coord.y <= 1.0;\n",
+      )
+      w("      let frustum_test = in_frustum && shadow_coord.z <= 1.0;\n")
+      w("      if (frustum_test) {\n")
+      if key.shadow_type == 2 {
+        w("        let texel_size = vec2f(1.0) / \{sz};\n")
+        w("        let radius = \{p}.w * texel_size;\n")
+        w("        let phi = interleavedGradientNoise(frag_coord_gl) * (2.0 * PI);\n")
+        w("        shadow = (\n")
+        for n in 0..5 {
+          let plus = if n < 4 { " +" } else { "" }
+          w(
+            "          textureSampleCompareLevel(t_shadow_\{f(k)}, s_shadow_\{f(k)}, shadow_coord.xy + vogelDiskSample(\{f(n)}, 5, phi) * radius, shadow_coord.z)\{plus}\n",
+          )
+        }
+        w("        ) * 0.2;\n")
+      } else {
+        w("        let depth = textureSampleLevel(t_shadow_\{f(k)}, s_shadow_\{f(k)}, shadow_coord.xy, 0);\n")
+        w("        shadow = step(shadow_coord.z, depth);\n")
+      }
+      w("      }\n")
+      w("      lc = lc * mix(1.0, shadow, \{p}.x);\n")
       w("    }\n")
     }
     // Point lights (getPointLightInfo).
@@ -828,7 +1478,7 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
       re_direct("lc", "l_dir")
       w("  }\n")
     }
-    // Spot lights (getSpotLightInfo).
+    // Spot lights (getSpotLightInfo), shadow casters first.
     for k in 0..key.num_spot {
       let o = spot_base + k * SPOT_VEC4
       w("  {\n")
@@ -846,14 +1496,23 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
       w("      lc = l_color * spot_attenuation;\n")
       w("      lc = lc * getDistanceAttenuation(light_distance, l_distance, l_decay);\n")
       w("    }\n")
+      if k < spot_shadows {
+        shadow_mul(dir_shadows + k, "spot_attenuation > 0.0 && any(lc != vec3f(0.0))")
+      }
       re_direct("lc", "l_dir")
       w("  }\n")
     }
-    // Directional lights (getDirectionalLightInfo).
+    // Directional lights (getDirectionalLightInfo), shadow casters first.
     for k in 0..key.num_dir {
       let o = dir_base + k * DIR_VEC4
       w("  {\n")
-      re_direct("frame.lights[\{f(o + 1)}].xyz", "frame.lights[\{f(o)}].xyz")
+      if k < dir_shadows {
+        w("    var lc = frame.lights[\{f(o + 1)}].xyz;\n")
+        shadow_mul(k, "true")
+        re_direct("lc", "frame.lights[\{f(o)}].xyz")
+      } else {
+        re_direct("frame.lights[\{f(o + 1)}].xyz", "frame.lights[\{f(o)}].xyz")
+      }
       w("  }\n")
     }
     // Indirect diffuse: ambient + hemisphere lights (lights_fragment_begin / _end).
@@ -865,6 +1524,19 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
       )
     }
     if is_standard {
+      if env {
+        // lights_fragment_maps
+        w("  var ibl_irradiance = vec3f(0.0);\n")
+        w("  ibl_irradiance = ibl_irradiance + getIBLIrradiance(geometry_normal);\n")
+        w("  var radiance = vec3f(0.0);\n")
+        w("  radiance = radiance + getIBLRadiance(geometry_view_dir, geometry_normal, material_roughness);\n")
+        if key.clearcoat {
+          w("  var clearcoat_radiance = vec3f(0.0);\n")
+          w(
+            "  clearcoat_radiance = clearcoat_radiance + getIBLRadiance(geometry_view_dir, geometry_clearcoat_normal, material_clearcoat_roughness);\n",
+          )
+        }
+      }
       // RE_IndirectDiffuse_Physical with computeMultiscattering.
       w("  let fr = material_specular_color;\n")
       w("  let fss_ess = fr * material_dfg.x + material_specular_f90 * material_dfg.y;\n")
@@ -874,13 +1546,89 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
       w("  let fms = fss_ess * favg / (1.0 - ems * favg);\n")
       w("  let single_scattering = fss_ess;\n")
       w("  let multi_scattering = fms * ems;\n")
-      w(
-        "  indirect_diffuse = indirect_diffuse + irradiance * BRDF_Lambert(material_diffuse_contribution) * (1.0 - single_scattering - multi_scattering);\n",
-      )
-      w("  let outgoing_light = (direct_diffuse + indirect_diffuse) + (direct_specular + vec3f(0.0)) + total_emissive_radiance;\n")
+      w("  var diffuse_indirect = irradiance * BRDF_Lambert(material_diffuse_contribution) * (1.0 - single_scattering - multi_scattering);\n")
+      if key.sheen {
+        w("  let sheen_albedo = IBLSheenBRDF(geometry_normal, geometry_view_dir, material_sheen_roughness);\n")
+        w("  sheen_specular_indirect = sheen_specular_indirect + irradiance * material_sheen_color * sheen_albedo * RECIPROCAL_PI;\n")
+        w("  let sheen_energy_comp_d = 1.0 - max3(material_sheen_color) * sheen_albedo;\n")
+        w("  diffuse_indirect = diffuse_indirect * sheen_energy_comp_d;\n")
+      }
+      w("  indirect_diffuse = indirect_diffuse + diffuse_indirect;\n")
+      w("  var indirect_specular = vec3f(0.0);\n")
+      if env {
+        // RE_IndirectSpecular_Physical
+        if key.clearcoat {
+          // EnvironmentBRDF( clearcoatNormal, viewDir, clearcoatF0, clearcoatF90, clearcoatRoughness )
+          w("  let dot_nv_cc = saturate(dot(geometry_clearcoat_normal, geometry_view_dir));\n")
+          w("  let fab_cc = textureSample(t_dfg, s_dfg, vec2f(material_clearcoat_roughness, dot_nv_cc)).rg;\n")
+          w(
+            "  clearcoat_specular_indirect = clearcoat_specular_indirect + clearcoat_radiance * (material_clearcoat_f0 * fab_cc.x + material_clearcoat_f90 * fab_cc.y);\n",
+          )
+        }
+        if key.sheen {
+          w(
+            "  sheen_specular_indirect = sheen_specular_indirect + ibl_irradiance * material_sheen_color * IBLSheenBRDF(geometry_normal, geometry_view_dir, material_sheen_roughness) * RECIPROCAL_PI;\n",
+          )
+        }
+        w("  let fss_ess_d = material_specular_color * material_dfg.x + material_specular_f90 * material_dfg.y;\n")
+        w("  let favg_d = material_specular_color + (1.0 - material_specular_color) * 0.047619;\n")
+        w("  let fms_d = fss_ess_d * favg_d / (1.0 - ems * favg_d);\n")
+        w("  let single_d = vec3f(0.0) + fss_ess_d;\n  let multi_d = vec3f(0.0) + fms_d * ems;\n")
+        w("  let fss_ess_m = material_diffuse_color * material_dfg.x + material_specular_f90 * material_dfg.y;\n")
+        w("  let favg_m = material_diffuse_color + (1.0 - material_diffuse_color) * 0.047619;\n")
+        w("  let fms_m = fss_ess_m * favg_m / (1.0 - ems * favg_m);\n")
+        w("  let single_m = vec3f(0.0) + fss_ess_m;\n  let multi_m = vec3f(0.0) + fms_m * ems;\n")
+        w("  let single_ibl = mix(single_d, single_m, material_metalness);\n")
+        w("  let multi_ibl = mix(multi_d, multi_m, material_metalness);\n")
+        w("  let total_scattering_dielectric = single_d + multi_d;\n")
+        w("  let diffuse_ibl = material_diffuse_contribution * (1.0 - total_scattering_dielectric);\n")
+        w("  let cosine_weighted_irradiance = ibl_irradiance * RECIPROCAL_PI;\n")
+        w("  var ibl_specular = radiance * single_ibl;\n")
+        w("  ibl_specular = ibl_specular + multi_ibl * cosine_weighted_irradiance;\n")
+        w("  var ibl_diffuse = diffuse_ibl * cosine_weighted_irradiance;\n")
+        if key.sheen {
+          w("  let sheen_albedo_s = IBLSheenBRDF(geometry_normal, geometry_view_dir, material_sheen_roughness);\n")
+          w("  let sheen_energy_comp_s = 1.0 - max3(material_sheen_color) * sheen_albedo_s;\n")
+          w("  ibl_specular = ibl_specular * sheen_energy_comp_s;\n  ibl_diffuse = ibl_diffuse * sheen_energy_comp_s;\n")
+        }
+        w("  indirect_specular = indirect_specular + ibl_specular;\n")
+        w("  indirect_diffuse = indirect_diffuse + ibl_diffuse;\n")
+      }
+      if key.use_ao_map {
+        // aomap_fragment
+        w("  let ambient_occlusion = \{ao_line};\n")
+        w("  indirect_diffuse = indirect_diffuse * ambient_occlusion;\n")
+        if key.clearcoat {
+          w("  clearcoat_specular_indirect = clearcoat_specular_indirect * ambient_occlusion;\n")
+        }
+        if key.sheen {
+          w("  sheen_specular_indirect = sheen_specular_indirect * ambient_occlusion;\n")
+        }
+        if env {
+          // computeSpecularOcclusion( dotNV, ambientOcclusion, roughness )
+          w("  let dot_nv_ao = saturate(dot(geometry_normal, geometry_view_dir));\n")
+          w(
+            "  indirect_specular = indirect_specular * saturate(pow(dot_nv_ao + ambient_occlusion, exp2(-16.0 * material_roughness - 1.0)) - 1.0 + ambient_occlusion);\n",
+          )
+        }
+      }
+      w("  var outgoing_light = (direct_diffuse + indirect_diffuse) + (direct_specular + indirect_specular) + total_emissive_radiance;\n")
+      if key.sheen {
+        w("  outgoing_light = outgoing_light + sheen_specular_direct + sheen_specular_indirect;\n")
+      }
+      if key.clearcoat {
+        w("  let dot_nv_cc_o = saturate(dot(geometry_clearcoat_normal, geometry_view_dir));\n")
+        w("  let fcc = F_Schlick(material_clearcoat_f0, material_clearcoat_f90, dot_nv_cc_o);\n")
+        w(
+          "  outgoing_light = outgoing_light * (1.0 - material_clearcoat * fcc) + (clearcoat_specular_direct + clearcoat_specular_indirect) * material_clearcoat;\n",
+        )
+      }
     } else {
       // LAMBERT / PHONG: irradiance += iblIrradiance (0); RE_IndirectDiffuse_*.
       w("  indirect_diffuse = indirect_diffuse + irradiance * BRDF_Lambert(material_diffuse_color);\n")
+      if key.use_ao_map {
+        w("  indirect_diffuse = indirect_diffuse * (\{ao_line});\n")
+      }
       if is_phong {
         w(
           "  let outgoing_light = direct_diffuse + indirect_diffuse + direct_specular + vec3f(0.0) + total_emissive_radiance;\n",
@@ -890,9 +1638,12 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
       }
     }
   } else {
-    // meshbasic: indirectDiffuse = vec3(1.0) * diffuseColor.rgb
+    // meshbasic: indirectDiffuse = vec3(1.0) (aomap_fragment) * diffuseColor.rgb
     w("  var indirect_diffuse = vec3f(0.0);\n")
     w("  indirect_diffuse = indirect_diffuse + vec3f(1.0);\n")
+    if key.use_ao_map {
+      w("  indirect_diffuse = indirect_diffuse * (\{ao_line});\n")
+    }
     w("  indirect_diffuse = indirect_diffuse * diffuse_color.rgb;\n")
     w("  let outgoing_light = indirect_diffuse;\n")
   }

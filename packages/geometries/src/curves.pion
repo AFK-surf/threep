@@ -1,0 +1,741 @@
+///| 2D paths and shapes (`extras/core/Curve.js`, `CurvePath.js`, `Path.js`, `Shape.js`,
+///| `extras/curves/*`, `extras/core/Interpolations.js`) and the 3D Catmull-Rom curve
+///| (`extras/curves/CatmullRomCurve3.js`) from Three.js r187.
+
+import "math"
+
+let EPSILON : Double = 2.220446049250313e-16
+
+///| `Curve.arcLengthDivisions`.
+let ARC_LENGTH_DIVISIONS : Int = 200
+
+// --- Interpolations.js ---
+
+fn catmull_rom(t : Double, p0 : Double, p1 : Double, p2 : Double, p3 : Double) -> Double {
+  let v0 = (p2 - p0) * 0.5
+  let v1 = (p3 - p1) * 0.5
+  let t2 = t * t
+  let t3 = t * t2
+  (2.0 * p1 - 2.0 * p2 + v0 + v1) * t3 + (-3.0 * p1 + 3.0 * p2 - 2.0 * v0 - v1) * t2 + v0 * t + p1
+}
+
+fn quadratic_bezier(t : Double, p0 : Double, p1 : Double, p2 : Double) -> Double {
+  let k = 1.0 - t
+  k * k * p0 + 2.0 * (1.0 - t) * t * p1 + t * t * p2
+}
+
+fn cubic_bezier(t : Double, p0 : Double, p1 : Double, p2 : Double, p3 : Double) -> Double {
+  let k = 1.0 - t
+  k * k * k * p0 + 3.0 * k * k * t * p1 + 3.0 * (1.0 - t) * t * t * p2 + t * t * t * p3
+}
+
+// --- Shared arc-length machinery (Curve.js) ---
+
+///| `Curve.getLengths(divisions)` for any `getPoint`.
+fn arc_lengths(divisions : Int, point : (Double) -> (Double, Double, Double)) -> Array[Double] {
+  let cache : Array[Double] = [0.0]
+  let mut last = point(0.0)
+  let mut sum = 0.0
+  for p in 1..=divisions {
+    let current = point(p.to_double() / divisions.to_double())
+    let dx = current.0 - last.0
+    let dy = current.1 - last.1
+    let dz = current.2 - last.2
+    sum += (dx * dx + dy * dy + dz * dz).sqrt()
+    cache.push(sum)
+    last = current
+  }
+  cache
+}
+
+///| `Curve.getUtoTmapping(u)`.
+fn u_to_t(arc : Array[Double], u : Double) -> Double {
+  let il = arc.length()
+  let target = u * arc[il - 1]
+  let mut low = 0
+  let mut high = il - 1
+  while low <= high {
+    let i = low + (high - low) / 2
+    let comparison = arc[i] - target
+    if comparison < 0.0 {
+      low = i + 1
+    } else if comparison > 0.0 {
+      high = i - 1
+    } else {
+      high = i
+      break
+    }
+  }
+  let i = high
+  if arc[i] == target {
+    return i.to_double() / (il - 1).to_double()
+  }
+  let before = arc[i]
+  let after = arc[i + 1]
+  let fraction = (target - before) / (after - before)
+  (i.to_double() + fraction) / (il - 1).to_double()
+}
+
+// --- 2D curves ---
+
+///| The 2D curve classes a `Path` is made of.
+pub enum Curve2 {
+  ///| `LineCurve(v1, v2)`.
+  LineCurve(math::Vector2, math::Vector2)
+  ///| `QuadraticBezierCurve(v0, v1, v2)`.
+  QuadraticBezierCurve(math::Vector2, math::Vector2, math::Vector2)
+  ///| `CubicBezierCurve(v0, v1, v2, v3)`.
+  CubicBezierCurve(math::Vector2, math::Vector2, math::Vector2, math::Vector2)
+  ///| `EllipseCurve(aX, aY, xRadius, yRadius, aStartAngle, aEndAngle, aClockwise, aRotation)`.
+  EllipseCurve(Double, Double, Double, Double, Double, Double, Bool, Double)
+  ///| `SplineCurve(points)`.
+  SplineCurve(Array[math::Vector2])
+}
+
+///| `curve.getPoint(t)`.
+pub fn Curve2::get_point(self : Curve2, t : Double) -> math::Vector2 {
+  match self {
+    LineCurve(v1, v2) => if t == 1.0 { v2 } else { v2.sub(v1).multiply_scalar(t).add(v1) }
+    QuadraticBezierCurve(v0, v1, v2) =>
+    math::Vector2::new(quadratic_bezier(t, v0.x, v1.x, v2.x), quadratic_bezier(t, v0.y, v1.y, v2.y))
+    CubicBezierCurve(v0, v1, v2, v3) =>
+    math::Vector2::new(cubic_bezier(t, v0.x, v1.x, v2.x, v3.x), cubic_bezier(t, v0.y, v1.y, v2.y, v3.y))
+    EllipseCurve(ax, ay, xr, yr, start, end, clockwise, rotation) => {
+      let two_pi = math::PI * 2.0
+      let mut delta = end - start
+      let same_points = delta.abs() < EPSILON
+      while delta < 0.0 {
+        delta += two_pi
+      }
+      while delta > two_pi {
+        delta -= two_pi
+      }
+      if delta < EPSILON {
+        delta = if same_points { 0.0 } else { two_pi }
+      }
+      if clockwise && !same_points {
+        delta = if delta == two_pi { -two_pi } else { delta - two_pi }
+      }
+      let angle = start + t * delta
+      let mut x = ax + xr * angle.cos()
+      let mut y = ay + yr * angle.sin()
+      if rotation != 0.0 {
+        let c = rotation.cos()
+        let s = rotation.sin()
+        let tx = x - ax
+        let ty = y - ay
+        x = tx * c - ty * s + ax
+        y = tx * s + ty * c + ay
+      }
+      math::Vector2::new(x, y)
+    }
+    SplineCurve(points) => {
+      let n = points.length()
+      let p = (n - 1).to_double() * t
+      let int_point = p.floor().to_int()
+      let weight = p - int_point.to_double()
+      let p0 = points[if int_point == 0 { int_point } else { int_point - 1 }]
+      let p1 = points[int_point]
+      let p2 = points[if int_point > n - 2 { n - 1 } else { int_point + 1 }]
+      let p3 = points[if int_point > n - 3 { n - 1 } else { int_point + 2 }]
+      math::Vector2::new(catmull_rom(weight, p0.x, p1.x, p2.x, p3.x), catmull_rom(weight, p0.y, p1.y, p2.y, p3.y))
+    }
+  }
+}
+
+fn Curve2::lengths(self : Curve2) -> Array[Double] {
+  arc_lengths(ARC_LENGTH_DIVISIONS, fn(t) {
+    let p = self.get_point(t)
+    (p.x, p.y, 0.0)
+  })
+}
+
+///| `curve.getLength()`.
+pub fn Curve2::get_length(self : Curve2) -> Double {
+  let l = self.lengths()
+  l[l.length() - 1]
+}
+
+///| `curve.getPointAt(u)` (arc-length parametrised; a line is already linear).
+pub fn Curve2::get_point_at(self : Curve2, u : Double) -> math::Vector2 {
+  match self {
+    LineCurve(_, _) => self.get_point(u)
+    _ => self.get_point(u_to_t(self.lengths(), u))
+  }
+}
+
+///| `curve.getPoints(divisions)`.
+pub fn Curve2::get_points(self : Curve2, divisions : Int) -> Array[math::Vector2] {
+  let out : Array[math::Vector2] = []
+  for d in 0..=divisions {
+    out.push(self.get_point(d.to_double() / divisions.to_double()))
+  }
+  out
+}
+
+// --- Path / Shape ---
+
+///| `Path` (a `CurvePath` of 2D curves with a pen position).
+pub struct Path {
+  pub curves : Array[Curve2]
+  pub mut current_point : math::Vector2
+  pub mut auto_close : Bool
+}
+
+///| `new Path(points)`.
+pub fn Path::new(points? : Array[math::Vector2]) -> Path {
+  let p = Path::{ curves: [], current_point: math::Vector2::zero(), auto_close: false }
+  if points is Some(pts) {
+    p.set_from_points(pts)
+  }
+  p
+}
+
+///| `path.setFromPoints(points)`.
+pub fn Path::set_from_points(self : Path, points : Array[math::Vector2]) -> Path {
+  if points.length() == 0 {
+    return self
+  }
+  self.move_to(points[0].x, points[0].y)
+  for i in 1..points.length() {
+    self.line_to(points[i].x, points[i].y)
+  }
+  self
+}
+
+///| `path.moveTo(x, y)`.
+pub fn Path::move_to(self : Path, x : Double, y : Double) -> Path {
+  self.current_point = math::Vector2::new(x, y)
+  self
+}
+
+///| `path.lineTo(x, y)`.
+pub fn Path::line_to(self : Path, x : Double, y : Double) -> Path {
+  self.curves.push(LineCurve(self.current_point, math::Vector2::new(x, y)))
+  self.current_point = math::Vector2::new(x, y)
+  self
+}
+
+///| `path.quadraticCurveTo(cpX, cpY, x, y)`.
+pub fn Path::quadratic_curve_to(self : Path, cpx : Double, cpy : Double, x : Double, y : Double) -> Path {
+  self.curves.push(QuadraticBezierCurve(self.current_point, math::Vector2::new(cpx, cpy), math::Vector2::new(x, y)))
+  self.current_point = math::Vector2::new(x, y)
+  self
+}
+
+///| `path.bezierCurveTo(cp1X, cp1Y, cp2X, cp2Y, x, y)`.
+pub fn Path::bezier_curve_to(
+  self : Path,
+  cp1x : Double,
+  cp1y : Double,
+  cp2x : Double,
+  cp2y : Double,
+  x : Double,
+  y : Double,
+) -> Path {
+  self.curves.push(
+    CubicBezierCurve(self.current_point, math::Vector2::new(cp1x, cp1y), math::Vector2::new(cp2x, cp2y), math::Vector2::new(x, y)),
+  )
+  self.current_point = math::Vector2::new(x, y)
+  self
+}
+
+///| `path.splineThru(points)`.
+pub fn Path::spline_thru(self : Path, pts : Array[math::Vector2]) -> Path {
+  if pts.length() == 0 {
+    return self
+  }
+  let npts : Array[math::Vector2] = [self.current_point]
+  for p in pts {
+    npts.push(p)
+  }
+  self.curves.push(SplineCurve(npts))
+  self.current_point = pts[pts.length() - 1]
+  self
+}
+
+///| `path.arc(x, y, radius, startAngle, endAngle, clockwise)` (relative to the pen).
+pub fn Path::arc(self : Path, x : Double, y : Double, radius : Double, start : Double, end : Double, clockwise~ : Bool = false) -> Path {
+  self.absarc(x + self.current_point.x, y + self.current_point.y, radius, start, end, clockwise~)
+}
+
+///| `path.absarc(x, y, radius, startAngle, endAngle, clockwise)`.
+pub fn Path::absarc(self : Path, x : Double, y : Double, radius : Double, start : Double, end : Double, clockwise~ : Bool = false) -> Path {
+  self.absellipse(x, y, radius, radius, start, end, clockwise~)
+}
+
+///| `path.ellipse(...)` (relative to the pen).
+pub fn Path::ellipse(
+  self : Path,
+  x : Double,
+  y : Double,
+  x_radius : Double,
+  y_radius : Double,
+  start : Double,
+  end : Double,
+  clockwise~ : Bool = false,
+  rotation~ : Double = 0.0,
+) -> Path {
+  self.absellipse(x + self.current_point.x, y + self.current_point.y, x_radius, y_radius, start, end, clockwise~, rotation~)
+}
+
+///| `path.absellipse(x, y, xRadius, yRadius, startAngle, endAngle, clockwise, rotation)`.
+pub fn Path::absellipse(
+  self : Path,
+  x : Double,
+  y : Double,
+  x_radius : Double,
+  y_radius : Double,
+  start : Double,
+  end : Double,
+  clockwise~ : Bool = false,
+  rotation~ : Double = 0.0,
+) -> Path {
+  let curve = EllipseCurve(x, y, x_radius, y_radius, start, end, clockwise, rotation)
+  if self.curves.length() > 0 {
+    let first = curve.get_point(0.0)
+    if !first.equals(self.current_point) {
+      let _ = self.line_to(first.x, first.y)
+    }
+  }
+  self.curves.push(curve)
+  self.current_point = curve.get_point(1.0)
+  self
+}
+
+///| `curvePath.closePath()`.
+pub fn Path::close_path(self : Path) -> Path {
+  if self.curves.length() == 0 {
+    return self
+  }
+  let start = self.curves[0].get_point(0.0)
+  let end = self.curves[self.curves.length() - 1].get_point(1.0)
+  if !start.equals(end) {
+    self.curves.push(LineCurve(end, start))
+  }
+  self
+}
+
+///| `curvePath.getCurveLengths()`.
+pub fn Path::get_curve_lengths(self : Path) -> Array[Double] {
+  let out : Array[Double] = []
+  let mut sums = 0.0
+  for c in self.curves {
+    sums += c.get_length()
+    out.push(sums)
+  }
+  out
+}
+
+///| `curvePath.getLength()`.
+pub fn Path::get_length(self : Path) -> Double {
+  let l = self.get_curve_lengths()
+  if l.length() == 0 {
+    0.0
+  } else {
+    l[l.length() - 1]
+  }
+}
+
+///| `curvePath.getPoint(t)` (`None` past the end, as r187 returns `null`).
+pub fn Path::get_point(self : Path, t : Double) -> Option[math::Vector2] {
+  let lengths = self.get_curve_lengths()
+  if lengths.length() == 0 {
+    return None
+  }
+  let d = t * lengths[lengths.length() - 1]
+  for i, cl in lengths {
+    if cl >= d {
+      let diff = cl - d
+      let curve = self.curves[i]
+      let segment = curve.get_length()
+      let u = if segment == 0.0 { 0.0 } else { 1.0 - diff / segment }
+      return Some(curve.get_point_at(u))
+    }
+  }
+  None
+}
+
+///| `curvePath.getSpacedPoints(divisions)`.
+pub fn Path::get_spaced_points(self : Path, divisions~ : Int = 40) -> Array[math::Vector2] {
+  let out : Array[math::Vector2] = []
+  for i in 0..=divisions {
+    if self.get_point(i.to_double() / divisions.to_double()) is Some(p) {
+      out.push(p)
+    }
+  }
+  if self.auto_close && out.length() > 0 {
+    out.push(out[0])
+  }
+  out
+}
+
+///| `curvePath.getPoints(divisions)`: per-curve resolution, consecutive duplicates dropped.
+pub fn Path::get_points(self : Path, divisions~ : Int = 12) -> Array[math::Vector2] {
+  let out : Array[math::Vector2] = []
+  let mut last : Option[math::Vector2] = None
+  for curve in self.curves {
+    let resolution = match curve {
+      EllipseCurve(_, _, _, _, _, _, _, _) => divisions * 2
+      LineCurve(_, _) => 1
+      SplineCurve(pts) => divisions * pts.length()
+      _ => divisions
+    }
+    for p in curve.get_points(resolution) {
+      if last is Some(l) && l.equals(p) {
+        continue
+      }
+      out.push(p)
+      last = Some(p)
+    }
+  }
+  if self.auto_close && out.length() > 1 && !out[out.length() - 1].equals(out[0]) {
+    out.push(out[0])
+  }
+  out
+}
+
+///| `Shape`: an outline `Path` with `holes`.
+pub struct Shape {
+  pub path : Path
+  pub holes : Array[Path]
+}
+
+///| `new Shape(points)`.
+pub fn Shape::new(points? : Array[math::Vector2]) -> Shape {
+  let path = match points {
+    Some(pts) => Path::new(points=pts)
+    None => Path::new()
+  }
+  Shape::{ path, holes: [] }
+}
+
+///| `shape.moveTo(x, y)`.
+pub fn Shape::move_to(self : Shape, x : Double, y : Double) -> Shape {
+  let _ = self.path.move_to(x, y)
+  self
+}
+
+///| `shape.lineTo(x, y)`.
+pub fn Shape::line_to(self : Shape, x : Double, y : Double) -> Shape {
+  let _ = self.path.line_to(x, y)
+  self
+}
+
+///| `shape.quadraticCurveTo(cpX, cpY, x, y)`.
+pub fn Shape::quadratic_curve_to(self : Shape, cpx : Double, cpy : Double, x : Double, y : Double) -> Shape {
+  let _ = self.path.quadratic_curve_to(cpx, cpy, x, y)
+  self
+}
+
+///| `shape.bezierCurveTo(cp1X, cp1Y, cp2X, cp2Y, x, y)`.
+pub fn Shape::bezier_curve_to(
+  self : Shape,
+  cp1x : Double,
+  cp1y : Double,
+  cp2x : Double,
+  cp2y : Double,
+  x : Double,
+  y : Double,
+) -> Shape {
+  let _ = self.path.bezier_curve_to(cp1x, cp1y, cp2x, cp2y, x, y)
+  self
+}
+
+///| `shape.absarc(x, y, radius, startAngle, endAngle, clockwise)`.
+pub fn Shape::absarc(self : Shape, x : Double, y : Double, radius : Double, start : Double, end : Double, clockwise~ : Bool = false) -> Shape {
+  let _ = self.path.absarc(x, y, radius, start, end, clockwise~)
+  self
+}
+
+///| `shape.getPoints(divisions)`.
+pub fn Shape::get_points(self : Shape, divisions~ : Int = 12) -> Array[math::Vector2] {
+  self.path.get_points(divisions~)
+}
+
+///| `shape.extractPoints(divisions)`: (outline, holes).
+pub fn Shape::extract_points(self : Shape, divisions : Int) -> (Array[math::Vector2], Array[Array[math::Vector2]]) {
+  let holes : Array[Array[math::Vector2]] = []
+  for h in self.holes {
+    holes.push(h.get_points(divisions~))
+  }
+  (self.path.get_points(divisions~), holes)
+}
+
+// --- ShapeUtils.js ---
+
+///| `ShapeUtils.area(contour)`.
+pub fn shape_area(contour : Array[math::Vector2]) -> Double {
+  let n = contour.length()
+  let mut a = 0.0
+  let mut p = n - 1
+  for q in 0..n {
+    a += contour[p].x * contour[q].y - contour[q].x * contour[p].y
+    p = q
+  }
+  a * 0.5
+}
+
+///| `ShapeUtils.isClockWise(points)`.
+pub fn is_clock_wise(pts : Array[math::Vector2]) -> Bool {
+  shape_area(pts) < 0.0
+}
+
+fn remove_dup_end_pts(points : Array[math::Vector2]) -> Unit {
+  let l = points.length()
+  if l > 2 && points[l - 1].equals(points[0]) {
+    let _ = points.pop()
+  }
+}
+
+///| `ShapeUtils.triangulateShape(contour, holes)`: faces as index triples into
+///| contour ++ holes (the trailing duplicate of a closed ring is dropped first).
+pub fn triangulate_shape(contour : Array[math::Vector2], holes : Array[Array[math::Vector2]]) -> Array[(Int, Int, Int)] {
+  let vertices : Array[Double] = []
+  let hole_indices : Array[Int] = []
+  remove_dup_end_pts(contour)
+  for p in contour {
+    vertices.push(p.x)
+    vertices.push(p.y)
+  }
+  let mut hole_index = contour.length()
+  for h in holes {
+    remove_dup_end_pts(h)
+  }
+  for h in holes {
+    hole_indices.push(hole_index)
+    hole_index += h.length()
+    for p in h {
+      vertices.push(p.x)
+      vertices.push(p.y)
+    }
+  }
+  let tris = earcut(vertices, hole_indices)
+  let faces : Array[(Int, Int, Int)] = []
+  let mut i = 0
+  while i + 2 < tris.length() {
+    faces.push((tris[i], tris[i + 1], tris[i + 2]))
+    i += 3
+  }
+  faces
+}
+
+// --- CatmullRomCurve3 ---
+
+///| `CatmullRomCurve3` curve types.
+pub enum CurveType {
+  Centripetal
+  Chordal
+  CatmullRom
+}
+
+///| `new CatmullRomCurve3(points, closed, curveType, tension)`.
+pub struct CatmullRomCurve3 {
+  pub points : Array[math::Vector3]
+  pub mut closed : Bool
+  pub mut curve_type : CurveType
+  pub mut tension : Double
+}
+
+///| `new CatmullRomCurve3(points, closed = false, curveType = 'centripetal', tension = 0.5)`.
+pub fn CatmullRomCurve3::new(
+  points : Array[math::Vector3],
+  closed~ : Bool = false,
+  curve_type~ : CurveType = Centripetal,
+  tension~ : Double = 0.5,
+) -> CatmullRomCurve3 {
+  CatmullRomCurve3::{ points, closed, curve_type, tension }
+}
+
+///| `CubicPoly.initNonuniformCatmullRom` + `calc`.
+fn nonuniform(x0 : Double, x1 : Double, x2 : Double, x3 : Double, dt0 : Double, dt1 : Double, dt2 : Double, t : Double) -> Double {
+  let mut t1 = (x1 - x0) / dt0 - (x2 - x0) / (dt0 + dt1) + (x2 - x1) / dt1
+  let mut t2 = (x2 - x1) / dt1 - (x3 - x1) / (dt1 + dt2) + (x3 - x2) / dt2
+  t1 *= dt1
+  t2 *= dt1
+  poly(x1, x2, t1, t2, t)
+}
+
+fn poly(x0 : Double, x1 : Double, t0 : Double, t1 : Double, t : Double) -> Double {
+  let c0 = x0
+  let c1 = t0
+  let c2 = -3.0 * x0 + 3.0 * x1 - 2.0 * t0 - t1
+  let c3 = 2.0 * x0 - 2.0 * x1 + t0 + t1
+  let tt = t * t
+  let ttt = tt * t
+  c0 + c1 * t + c2 * tt + c3 * ttt
+}
+
+///| `curve.getPoint(t)`.
+pub fn CatmullRomCurve3::get_point(self : CatmullRomCurve3, t : Double) -> math::Vector3 {
+  let points = self.points
+  let l = points.length()
+  if l == 0 {
+    return math::Vector3::zero()
+  }
+  if l == 1 {
+    return points[0]
+  }
+  let p = (l - (if self.closed { 0 } else { 1 })).to_double() * t
+  let mut int_point = p.floor().to_int()
+  let mut weight = p - int_point.to_double()
+  if self.closed {
+    int_point += if int_point > 0 { 0 } else { (int_point.abs() / l + 1) * l }
+  } else if weight == 0.0 && int_point == l - 1 {
+    int_point = l - 2
+    weight = 1.0
+  }
+  let p0 = if self.closed || int_point > 0 {
+    points[(int_point - 1) % l]
+  } else {
+    points[0].sub(points[1]).add(points[0])
+  }
+  let p1 = points[int_point % l]
+  let p2 = points[(int_point + 1) % l]
+  let p3 = if self.closed || int_point + 2 < l {
+    points[(int_point + 2) % l]
+  } else {
+    points[l - 1].sub(points[l - 2]).add(points[l - 1])
+  }
+  match self.curve_type {
+    CatmullRom => {
+      let k = self.tension
+      math::Vector3::new(
+        poly(p1.x, p2.x, k * (p2.x - p0.x), k * (p3.x - p1.x), weight),
+        poly(p1.y, p2.y, k * (p2.y - p0.y), k * (p3.y - p1.y), weight),
+        poly(p1.z, p2.z, k * (p2.z - p0.z), k * (p3.z - p1.z), weight),
+      )
+    }
+    _ => {
+      let pw = if self.curve_type is Chordal { 0.5 } else { 0.25 }
+      let mut dt0 = p0.distance_to_squared(p1).pow(pw)
+      let mut dt1 = p1.distance_to_squared(p2).pow(pw)
+      let mut dt2 = p2.distance_to_squared(p3).pow(pw)
+      if dt1 < 1.0e-4 {
+        dt1 = 1.0
+      }
+      if dt0 < 1.0e-4 {
+        dt0 = dt1
+      }
+      if dt2 < 1.0e-4 {
+        dt2 = dt1
+      }
+      math::Vector3::new(
+        nonuniform(p0.x, p1.x, p2.x, p3.x, dt0, dt1, dt2, weight),
+        nonuniform(p0.y, p1.y, p2.y, p3.y, dt0, dt1, dt2, weight),
+        nonuniform(p0.z, p1.z, p2.z, p3.z, dt0, dt1, dt2, weight),
+      )
+    }
+  }
+}
+
+///| `curve.getLengths()` (200 divisions).
+pub fn CatmullRomCurve3::get_lengths(self : CatmullRomCurve3) -> Array[Double] {
+  arc_lengths(ARC_LENGTH_DIVISIONS, fn(t) {
+    let p = self.get_point(t)
+    (p.x, p.y, p.z)
+  })
+}
+
+///| `curve.getLength()`.
+pub fn CatmullRomCurve3::get_length(self : CatmullRomCurve3) -> Double {
+  let l = self.get_lengths()
+  l[l.length() - 1]
+}
+
+///| `curve.getPointAt(u)`.
+pub fn CatmullRomCurve3::get_point_at(self : CatmullRomCurve3, u : Double) -> math::Vector3 {
+  self.get_point(u_to_t(self.get_lengths(), u))
+}
+
+///| `curve.getPoints(divisions)`.
+pub fn CatmullRomCurve3::get_points(self : CatmullRomCurve3, divisions~ : Int = 5) -> Array[math::Vector3] {
+  let out : Array[math::Vector3] = []
+  for d in 0..=divisions {
+    out.push(self.get_point(d.to_double() / divisions.to_double()))
+  }
+  out
+}
+
+///| `curve.getSpacedPoints(divisions)`.
+pub fn CatmullRomCurve3::get_spaced_points(self : CatmullRomCurve3, divisions~ : Int = 5) -> Array[math::Vector3] {
+  let arc = self.get_lengths()
+  let out : Array[math::Vector3] = []
+  for d in 0..=divisions {
+    out.push(self.get_point(u_to_t(arc, d.to_double() / divisions.to_double())))
+  }
+  out
+}
+
+///| `curve.getTangent(t)`: central difference with `delta = 0.0001`.
+pub fn CatmullRomCurve3::get_tangent(self : CatmullRomCurve3, t : Double) -> math::Vector3 {
+  let delta = 0.0001
+  let t1 = (t - delta).max(0.0)
+  let t2 = (t + delta).min(1.0)
+  self.get_point(t2).sub(self.get_point(t1)).normalize()
+}
+
+///| `curve.getTangentAt(u)`.
+pub fn CatmullRomCurve3::get_tangent_at(self : CatmullRomCurve3, u : Double) -> math::Vector3 {
+  self.get_tangent(u_to_t(self.get_lengths(), u))
+}
+
+///| `curve.computeFrenetFrames(segments, closed)`.
+pub struct FrenetFrames {
+  pub tangents : Array[math::Vector3]
+  pub normals : Array[math::Vector3]
+  pub binormals : Array[math::Vector3]
+}
+
+///| `curve.computeFrenetFrames(segments, closed)`.
+pub fn CatmullRomCurve3::compute_frenet_frames(self : CatmullRomCurve3, segments : Int, closed~ : Bool = false) -> FrenetFrames {
+  let arc = self.get_lengths()
+  let tangents : Array[math::Vector3] = []
+  for i in 0..=segments {
+    tangents.push(self.get_tangent(u_to_t(arc, i.to_double() / segments.to_double())))
+  }
+  let normals : Array[math::Vector3] = []
+  let binormals : Array[math::Vector3] = []
+  let mut min = 1.7976931348623157e308
+  let tx = tangents[0].x.abs()
+  let ty = tangents[0].y.abs()
+  let tz = tangents[0].z.abs()
+  let mut normal = math::Vector3::zero()
+  if tx <= min {
+    min = tx
+    normal = math::Vector3::new(1.0, 0.0, 0.0)
+  }
+  if ty <= min {
+    min = ty
+    normal = math::Vector3::new(0.0, 1.0, 0.0)
+  }
+  if tz <= min {
+    normal = math::Vector3::new(0.0, 0.0, 1.0)
+  }
+  let mut vec = tangents[0].cross(normal).normalize()
+  normals.push(tangents[0].cross(vec))
+  binormals.push(tangents[0].cross(normals[0]))
+  for i in 1..=segments {
+    let mut n = normals[i - 1]
+    vec = tangents[i - 1].cross(tangents[i])
+    if vec.length() > EPSILON {
+      vec = vec.normalize()
+      let theta = math::clamp(tangents[i - 1].dot(tangents[i]), -1.0, 1.0).acos()
+      n = n.apply_matrix4(math::Matrix4::make_rotation_axis(vec, theta))
+    }
+    normals.push(n)
+    binormals.push(tangents[i].cross(n))
+  }
+  if closed {
+    let mut theta = math::clamp(normals[0].dot(normals[segments]), -1.0, 1.0).acos()
+    theta /= segments.to_double()
+    if tangents[0].dot(normals[0].cross(normals[segments])) > 0.0 {
+      theta = -theta
+    }
+    for i in 1..=segments {
+      normals[i] = normals[i].apply_matrix4(math::Matrix4::make_rotation_axis(tangents[i], theta * i.to_double()))
+      binormals[i] = tangents[i].cross(normals[i])
+    }
+  }
+  FrenetFrames::{ tangents, normals, binormals }
+}

@@ -1,0 +1,822 @@
+///| `PMREMGenerator` (Three.js r187 `extras/PMREMGenerator.js`) on the `gpu` device.
+///|
+///| r187 renders the equirectangular source into a half-float cube map (with mips),
+///| then prefilters it into the mip levels of a half-float cube render target: GGX VNDF
+///| importance sampling (256 samples) for the sharp levels, a texel integration of a
+///| 16 x 16 source level for the three roughest. The `gpu` device has no cube
+///| textures, so every cube map here is an atlas: level `l` (face size `S >> l`) is a
+///| row of six faces (+X, -X, +Y, -Y, +Z, -Z, OpenGL ES 3.0 face order and (s, t)
+///| orientation), each with a one-texel border holding the neighbouring faces' texels
+///| (corners: the average of the three adjacent texels), so a bilinear fetch inside a
+///| face is the seamless cube fetch and `textureLod` is two of them mixed by the level
+///| fraction. The faces themselves are drawn texel by texel from the GL direction of
+///| each texel centre, as `CubeCamera` (fov -90) draws them.
+
+import "math"
+import "textures"
+import "shaders"
+import "gpu"
+import "rgbe"
+
+///| r187 `MIN_SIZE`, `LOD_MIN`, `GGX_SAMPLES`, `INTEGRATION_SIZE`, `INTEGRATION_LEVELS`.
+let PMREM_MIN_SIZE : Int = 256
+
+let LOD_MIN : Int = 3
+
+let GGX_SAMPLES : Int = 256
+
+let INTEGRATION_SIZE : Int = 16
+
+let INTEGRATION_LEVELS : Int = 3
+
+///| A PMREM atlas as the material programs read it.
+struct EnvEntry {
+  entry : TextureEntry
+  ///| Face size of level 0.
+  size : Int
+  max_lod : Int
+}
+
+fn log2_int(v : Int) -> Int {
+  let mut n = 0
+  let mut x = v
+  while x > 1 {
+    x = x >> 1
+    n += 1
+  }
+  n
+}
+
+///| `MathUtils.floorPowerOfTwo`.
+fn floor_pow2(v : Double) -> Int {
+  if v < 1.0 {
+    return 1
+  }
+  let mut p = 1
+  while (p * 2).to_double() <= v {
+    p *= 2
+  }
+  p
+}
+
+///| Atlas size for faces of `size` at levels `0..=max_level`.
+fn atlas_size(size : Int, max_level : Int) -> (Int, Int) {
+  let mut h = 0
+  for l in 0..(max_level + 1) {
+    h += (size >> l) + 2
+  }
+  (6 * (size + 2), h)
+}
+
+///| Top-left texel of the interior of face `face` at `level`.
+fn tile_origin(size : Int, level : Int, face : Int) -> (Int, Int) {
+  let mut y = 0
+  for l in 0..level {
+    y += (size >> l) + 2
+  }
+  let s = size >> level
+  (face * (s + 2) + 1, y + 1)
+}
+
+let PMREM_COMMON : String =
+#|const PI : f32 = 3.141592653589793;
+#|struct P {
+#|  a : vec4f,
+#|  b : vec4f,
+#|};
+#|@group(0) @binding(0) var<uniform> p : P;
+#|struct VsOut {
+#|  @builtin(position) position : vec4f,
+#|};
+#|@vertex
+#|fn vs_main(@location(0) position : vec2f) -> VsOut {
+#|  var o : VsOut;
+#|  o.position = vec4f(position, 0.0, 1.0);
+#|  return o;
+#|}
+#|// Direction of the texel at (s, t) of a cube face (OpenGL ES 3.0 table 3.21 inverted).
+#|fn face_direction(face : f32, st : vec2f) -> vec3f {
+#|  let sc = st.x * 2.0 - 1.0;
+#|  let tc = st.y * 2.0 - 1.0;
+#|  if (face == 0.0) {
+#|    return vec3f(1.0, -tc, -sc);
+#|  }
+#|  if (face == 1.0) {
+#|    return vec3f(-1.0, -tc, sc);
+#|  }
+#|  if (face == 2.0) {
+#|    return vec3f(sc, 1.0, tc);
+#|  }
+#|  if (face == 3.0) {
+#|    return vec3f(sc, -1.0, -tc);
+#|  }
+#|  if (face == 4.0) {
+#|    return vec3f(sc, -tc, 1.0);
+#|  }
+#|  return vec3f(-sc, -tc, -1.0);
+#|}
+#|// Face and (s, t) of a direction (OpenGL ES 3.0 table 3.21).
+#|fn cube_face(dir : vec3f) -> vec3f {
+#|  let a = abs(dir);
+#|  var face = 0.0;
+#|  var sc = 0.0;
+#|  var tc = 0.0;
+#|  var ma = 0.0;
+#|  if (a.x >= a.y && a.x >= a.z) {
+#|    ma = a.x;
+#|    if (dir.x >= 0.0) {
+#|      face = 0.0;
+#|      sc = -dir.z;
+#|    } else {
+#|      face = 1.0;
+#|      sc = dir.z;
+#|    }
+#|    tc = -dir.y;
+#|  } else if (a.y >= a.z) {
+#|    ma = a.y;
+#|    sc = dir.x;
+#|    if (dir.y >= 0.0) {
+#|      face = 2.0;
+#|      tc = dir.z;
+#|    } else {
+#|      face = 3.0;
+#|      tc = -dir.z;
+#|    }
+#|  } else {
+#|    ma = a.z;
+#|    tc = -dir.y;
+#|    if (dir.z >= 0.0) {
+#|      face = 4.0;
+#|      sc = dir.x;
+#|    } else {
+#|      face = 5.0;
+#|      sc = -dir.x;
+#|    }
+#|  }
+#|  var st = vec2f(0.5);
+#|  if (ma > 0.0) {
+#|    st = vec2f(sc, tc) * (0.5 / ma) + 0.5;
+#|  }
+#|  return vec3f(face, st);
+#|}
+#|
+
+///| `textureLod( envMap, dir, lod )` on the source atlas (`t_src`): faces of
+///| `SRC_SIZE`, levels `0..=SRC_MAX`.
+fn src_sampler_fns(size : Int, max_level : Int) -> String {
+  let (w, h) = atlas_size(size, max_level)
+  "const SRC_SIZE : f32 = \{size}.0;\nconst SRC_MAX : f32 = \{max_level}.0;\nconst SRC_ATLAS : vec2f = vec2f(\{w}.0, \{h}.0);\n" +
+  #|fn src_level(dir : vec3f, level : f32) -> vec3f {
+  #|  let fst = cube_face(dir);
+  #|  let size = SRC_SIZE * exp2(-level);
+  #|  let y0 = SRC_SIZE * (2.0 - 2.0 * exp2(-level)) + 2.0 * level;
+  #|  let x0 = fst.x * (size + 2.0);
+  #|  let uv = (vec2f(x0, y0) + 1.0 + fst.yz * size) / SRC_ATLAS;
+  #|  return textureSampleLevel(t_src, s_src, uv, 0.0).rgb;
+  #|}
+  #|fn src_lod(dir : vec3f, lod_in : f32) -> vec3f {
+  #|  let lod = clamp(lod_in, 0.0, SRC_MAX);
+  #|  let l0 = floor(lod);
+  #|  let frac = lod - l0;
+  #|  let c0 = src_level(dir, l0);
+  #|  if (frac == 0.0) {
+  #|    return c0;
+  #|  }
+  #|  let c1 = src_level(dir, min(l0 + 1.0, SRC_MAX));
+  #|  return mix(c0, c1, frac);
+  #|}
+  #|
+}
+
+///| `PMREMEquirectangularToCubemap`, one face (`p.a.x`) of `p.a.y` texels: four
+///| subpixel samples of the equirectangular map (`p.a.z` > 0.5: sampled at
+///| `(u, 1 - v)`, a flipY image or a render target).
+let EQUIRECT_SHADER : String = PMREM_COMMON +
+#|@group(0) @binding(2) var t_src : texture_2d<f32>;
+#|@group(2) @binding(0) var s_src : sampler;
+#|const RECIPROCAL_PI : f32 = 0.3183098861837907;
+#|const RECIPROCAL_PI2 : f32 = 0.15915494309189535;
+#|fn equirectUv(dir : vec3f) -> vec2f {
+#|  let u = atan2(dir.z, dir.x) * RECIPROCAL_PI2 + 0.5;
+#|  let v = asin(clamp(dir.y, -1.0, 1.0)) * RECIPROCAL_PI + 0.5;
+#|  return vec2f(u, v);
+#|}
+#|fn equirect(dir : vec3f) -> vec3f {
+#|  var uv = equirectUv(dir);
+#|  if (p.a.z > 0.5) {
+#|    uv = vec2f(uv.x, 1.0 - uv.y);
+#|  }
+#|  return textureSampleLevel(t_src, s_src, uv, 0.0).rgb;
+#|}
+#|@fragment
+#|fn fs_main(@builtin(position) frag : vec4f) -> @location(0) vec4f {
+#|  let direction = normalize(face_direction(p.a.x, frag.xy / p.a.y));
+#|  let dx = dpdx(direction) * 0.25;
+#|  let dy = dpdy(direction) * 0.25;
+#|  var color = equirect(normalize(direction - dx - dy));
+#|  color = color + equirect(normalize(direction + dx - dy));
+#|  color = color + equirect(normalize(direction - dx + dy));
+#|  color = color + equirect(normalize(direction + dx + dy));
+#|  return vec4f(color * 0.25, 1.0);
+#|}
+#|
+
+///| `PMREMGGXConvolution` (roughness `p.a.z`, lodBias `p.a.w`) for face `p.a.x` of
+///| `p.a.y` texels drawn at atlas offset `p.b.xy`.
+fn ggx_shader(src_size : Int, src_max : Int) -> String {
+  PMREM_COMMON +
+  #|@group(0) @binding(2) var t_src : texture_2d<f32>;
+  #|@group(2) @binding(0) var s_src : sampler;
+  #|
+  + src_sampler_fns(src_size, src_max) +
+  #|fn radicalInverse_VdC(bits_in : u32) -> f32 {
+  #|  var bits = bits_in;
+  #|  bits = (bits << 16u) | (bits >> 16u);
+  #|  bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+  #|  bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+  #|  bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+  #|  bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+  #|  return f32(bits) * 2.3283064365386963e-10;
+  #|}
+  #|fn hammersley(i : u32, n : u32) -> vec2f {
+  #|  return vec2f(f32(i) / f32(n), radicalInverse_VdC(i));
+  #|}
+  #|@fragment
+  #|fn fs_main(@builtin(position) frag : vec4f) -> @location(0) vec4f {
+  #|  let N = normalize(face_direction(p.a.x, (frag.xy - p.b.xy) / p.a.y));
+  #|  let roughness = p.a.z;
+  #|  let lod_bias = p.a.w;
+  #|  if (roughness < 0.001) {
+  #|    return vec4f(src_lod(N, 0.0), 1.0);
+  #|  }
+  #|  let alpha = roughness * roughness;
+  #|  let alpha2 = alpha * alpha;
+  #|  var up = vec3f(1.0, 0.0, 0.0);
+  #|  if (abs(N.z) < 0.999) {
+  #|    up = vec3f(0.0, 0.0, 1.0);
+  #|  }
+  #|  let tangent = normalize(cross(up, N));
+  #|  let bitangent = cross(N, tangent);
+  #|  var prefiltered = vec3f(0.0);
+  #|  var total_weight = 0.0;
+  #|  for (var i = 0u; i < 256u; i = i + 1u) {
+  #|    let Xi = hammersley(i, 256u);
+  #|    let invQ = 1.0 / (1.0 - Xi.x + alpha2 * Xi.x);
+  #|    let NdotL = (1.0 - Xi.x - alpha2 * Xi.x) * invQ;
+  #|    if (NdotL > 0.0) {
+  #|      let phi = 2.0 * PI * Xi.y;
+  #|      let sinTheta = 2.0 * alpha * sqrt(Xi.x * (1.0 - Xi.x)) * invQ;
+  #|      let L = N * NdotL + (tangent * cos(phi) + bitangent * sin(phi)) * sinTheta;
+  #|      let d = alpha2 * invQ;
+  #|      let lod = max(log2(d) + lod_bias, 0.0);
+  #|      prefiltered = prefiltered + src_lod(L, lod) * NdotL;
+  #|      total_weight = total_weight + NdotL;
+  #|    }
+  #|  }
+  #|  return vec4f(prefiltered / total_weight, 1.0);
+  #|}
+  #|
+}
+
+///| `PMREMGGXIntegration` (roughness `p.a.z`, sourceLod `p.a.w`, sourceSize `p.b.z`).
+fn integration_shader(src_size : Int, src_max : Int) -> String {
+  PMREM_COMMON +
+  #|@group(0) @binding(2) var t_src : texture_2d<f32>;
+  #|@group(2) @binding(0) var s_src : sampler;
+  #|
+  + src_sampler_fns(src_size, src_max) +
+  #|@fragment
+  #|fn fs_main(@builtin(position) frag : vec4f) -> @location(0) vec4f {
+  #|  let N = normalize(face_direction(p.a.x, (frag.xy - p.b.xy) / p.a.y));
+  #|  let roughness = p.a.z;
+  #|  let source_lod = p.a.w;
+  #|  let source_size = i32(p.b.z);
+  #|  let alpha = roughness * roughness;
+  #|  let alpha2 = alpha * alpha;
+  #|  let texel_size = 2.0 / f32(source_size);
+  #|  var prefiltered = vec3f(0.0);
+  #|  var total_weight = 0.0;
+  #|  for (var face = 0; face < 3; face = face + 1) {
+  #|    for (var y = 0; y < source_size; y = y + 1) {
+  #|      for (var x = 0; x < source_size; x = x + 1) {
+  #|        let uv = (vec2f(f32(x), f32(y)) + 0.5) * texel_size - 1.0;
+  #|        var texel_direction = vec3f(uv, 1.0);
+  #|        if (face == 0) {
+  #|          texel_direction = vec3f(1.0, uv);
+  #|        } else if (face == 1) {
+  #|          texel_direction = vec3f(uv.x, 1.0, uv.y);
+  #|        }
+  #|        let inv_distance = inverseSqrt(1.0 + dot(uv, uv));
+  #|        var NdotL = dot(N, texel_direction);
+  #|        if (NdotL < 0.0) {
+  #|          texel_direction = texel_direction * -1.0;
+  #|        }
+  #|        NdotL = abs(NdotL) * inv_distance;
+  #|        let d = 1.0 + alpha2 + (alpha2 - 1.0) * NdotL;
+  #|        let weight = NdotL * inv_distance * inv_distance * inv_distance / (d * d);
+  #|        prefiltered = prefiltered + src_lod(texel_direction, source_lod) * weight;
+  #|        total_weight = total_weight + weight;
+  #|      }
+  #|    }
+  #|  }
+  #|  return vec4f(prefiltered / total_weight, 1.0);
+  #|}
+  #|
+}
+
+///| Builds a bordered atlas from cube faces: the six face textures `t_f0..t_f5`
+///| (levels `0..=p.a.y`) or, with `p.a.z` > 0.5, the interiors of an atlas `t_f0`.
+fn atlas_shader(size : Int, max_level : Int, from_atlas : Bool) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string(PMREM_COMMON)
+  let n = if from_atlas { 1 } else { 6 }
+  for f in 0..n {
+    let tslot = 2 + f
+    sb.write_string("@group(\{tslot / 8}) @binding(\{tslot % 8}) var t_f\{f} : texture_2d<f32>;\n")
+  }
+  sb.write_string("const SIZE : i32 = \{size};\nconst MAX_LEVEL : i32 = \{max_level};\n")
+  // Texel (i, j) of face `face` at `level`, clamped to the face.
+  sb.write_string("fn fetch(face : i32, level : i32, ij_in : vec2i) -> vec4f {\n")
+  sb.write_string("  let s = SIZE >> u32(level);\n  let ij = clamp(ij_in, vec2i(0), vec2i(s - 1));\n")
+  if from_atlas {
+    sb.write_string("  var y0 = 0;\n  for (var l = 0; l < level; l = l + 1) {\n    y0 = y0 + (SIZE >> u32(l)) + 2;\n  }\n")
+    sb.write_string("  let o = vec2i(face * (s + 2) + 1, y0 + 1);\n  return textureLoad(t_f0, o + ij, 0);\n}\n")
+  } else {
+    for f in 0..6 {
+      sb.write_string("  if (face == \{f}) {\n    return textureLoad(t_f\{f}, ij, level);\n  }\n")
+    }
+    sb.write_string("  return vec4f(0.0);\n}\n")
+  }
+  sb.write_string(
+    #|// The texel next to (i, j) of `face` across an edge: the face and texel the GL
+    #|// direction of that texel centre selects.
+    #|fn fetch_dir(face : i32, level : i32, ij : vec2i) -> vec4f {
+    #|  let s = f32(SIZE >> u32(level));
+    #|  let dir = face_direction(f32(face), (vec2f(ij) + 0.5) / s);
+    #|  let fst = cube_face(dir);
+    #|  let t = vec2i(floor(fst.yz * s));
+    #|  return fetch(i32(fst.x), level, t);
+    #|}
+    #|@fragment
+    #|fn fs_main(@builtin(position) frag : vec4f) -> @location(0) vec4f {
+    #|  let px = vec2i(floor(frag.xy));
+    #|  var y0 = 0;
+    #|  var level = -1;
+    #|  for (var l = 0; l <= MAX_LEVEL; l = l + 1) {
+    #|    let h = (SIZE >> u32(l)) + 2;
+    #|    if (level < 0 && px.y < y0 + h) {
+    #|      level = l;
+    #|    } else if (level < 0) {
+    #|      y0 = y0 + h;
+    #|    }
+    #|  }
+    #|  if (level < 0) {
+    #|    return vec4f(0.0);
+    #|  }
+    #|  let s = SIZE >> u32(level);
+    #|  let face = px.x / (s + 2);
+    #|  if (face > 5) {
+    #|    return vec4f(0.0);
+    #|  }
+    #|  let ij = vec2i(px.x - face * (s + 2) - 1, px.y - y0 - 1);
+    #|  let out_i = ij.x < 0 || ij.x >= s;
+    #|  let out_j = ij.y < 0 || ij.y >= s;
+    #|  if (!out_i && !out_j) {
+    #|    return fetch(face, level, ij);
+    #|  }
+    #|  if (out_i && out_j) {
+    #|    // Corner: the average of the three texels that meet there.
+    #|    let ci = clamp(ij, vec2i(0), vec2i(s - 1));
+    #|    let a = fetch(face, level, ci);
+    #|    let b = fetch_dir(face, level, vec2i(ij.x, ci.y));
+    #|    let c = fetch_dir(face, level, vec2i(ci.x, ij.y));
+    #|    return (a + b + c) / 3.0;
+    #|  }
+    #|  return fetch_dir(face, level, ij);
+    #|}
+    #|
+    ,
+  )
+  sb.to_string()
+}
+
+///| A compiled PMREM pass program.
+struct PmremProgram {
+  pipeline : gpu::Pipeline
+  ///| (texture slot, sampler slot) of each texture, in declaration order.
+  textures : Array[(Int, Int)]
+  uniform_slot : Int
+}
+
+fn WebGLRenderer::pmrem_program(
+  self : WebGLRenderer,
+  name : String,
+  src : String,
+  tex_names : Array[String],
+  with_sampler : Bool,
+) -> Result[PmremProgram, String] {
+  let tm = match shaders::translate(src) {
+    Ok(m) => m
+    Err(e) => return Err("pmrem \{name}: \{e}")
+  }
+  let slot_of = fn(n : String) -> Int { tm.slots.get(n).unwrap_or(0) }
+  let textures : Array[(Int, Int)] = []
+  let bindings : Array[(Int, Int, String)] = []
+  for t in tex_names {
+    let ts = slot_of(t)
+    let ss = if with_sampler { slot_of("s_src") } else { k_sampler_slot(bindings.length()) }
+    textures.push((ts, ss))
+    bindings.push((ts, ss, t))
+  }
+  let desc = gpu::PipelineDesc::{
+    glsl_vertex: tm.glsl_vertex,
+    glsl_fragment: tm.glsl_fragment,
+    msl_source: tm.msl_source,
+    msl_vertex_entry: "vs_main",
+    msl_fragment_entry: "fs_main",
+    uniform_blocks: [(slot_of("p"), "_U_p")],
+    texture_bindings: bindings,
+    vertex_layout: gpu::VertexBufferLayout::{ stride: 8, attrs: [gpu::VertexAttr::{ location: 0, format: .Float32x2, offset: 0 }] },
+    color_format: .Rgba16Float,
+    has_depth: false,
+    sample_count: 1,
+    topology: .TriangleList,
+    cull_mode: .None,
+    front_face: .Ccw,
+    depth_state: gpu::DepthState::{ test_enabled: false, write_enabled: false, compare: .Always },
+    blend_state: gpu::BlendState::{
+      enabled: false,
+      src_rgb: .One,
+      dst_rgb: .Zero,
+      op_rgb: .Add,
+      src_alpha: .One,
+      dst_alpha: .Zero,
+      op_alpha: .Add,
+    },
+  }
+  match self.device.create_pipeline(desc) {
+    Ok(pipe) => Ok(PmremProgram::{ pipeline: pipe, textures, uniform_slot: slot_of("p") })
+    Err(e) => Err("pmrem \{name} pipeline: \{e.message()}")
+  }
+}
+
+///| Texel-fetch programs bind no sampler in the shader; GLES still pairs each texture
+///| unit with a sampler object, which `textureLoad` ignores.
+fn k_sampler_slot(k : Int) -> Int {
+  k
+}
+
+///| Runs one full-target triangle pass with `params` into `target` (viewport `vp`).
+fn WebGLRenderer::pmrem_pass(
+  self : WebGLRenderer,
+  prog : PmremProgram,
+  target : gpu::RenderTarget,
+  vp : (Int, Int, Int, Int),
+  params : FixedArray[Float],
+  textures : Array[(gpu::Texture, gpu::Sampler)],
+  ubuf : gpu::Buffer,
+  tri : gpu::Buffer,
+  clear : Bool,
+) -> Result[Unit, String] {
+  match self.device.update_buffer(ubuf, 0, to_bytes(params)) {
+    Ok(_) => ()
+    Err(e) => return Err(e.message())
+  }
+  let texs : Array[(Int, Int, gpu::Texture, gpu::Sampler)] = []
+  for k, t in textures {
+    let (ts, ss) = prog.textures[k]
+    texs.push((ts, ss, t.0, t.1))
+  }
+  let (x, y, w, h) = vp
+  let call = gpu::DrawCall::{
+    pipeline: prog.pipeline,
+    vertex_buffer: tri,
+    index_buffer: None,
+    index_is_u32: false,
+    count: 3,
+    first: 0,
+    uniforms: [(prog.uniform_slot, ubuf)],
+    textures: texs,
+    scissor: None,
+  }
+  let desc = gpu::RenderPassDesc::{
+    clear_color: if clear { Some(((0.0).to_float(), (0.0).to_float(), (0.0).to_float(), (0.0).to_float())) } else { None },
+    clear_depth: None,
+    viewport_x: x,
+    viewport_y: y,
+    viewport_w: w,
+    viewport_h: h,
+  }
+  match self.device.render_pass(target, desc, [call]) {
+    Ok(_) => Ok(())
+    Err(e) => Err("pmrem pass: " + e.message())
+  }
+}
+
+///| `Math.log2`: exact on powers of two.
+fn js_log2(v : Double) -> Double {
+  let mut p = 1.0
+  let mut n = 0
+  while p < v && n < 1100 {
+    p = p * 2.0
+    n += 1
+  }
+  if p == v {
+    return n.to_double()
+  }
+  let mut q = 1.0
+  let mut m = 0
+  while q > v && m < 1100 {
+    q = q * 0.5
+    m += 1
+  }
+  if q == v {
+    return -m.to_double()
+  }
+  v.ln() / (2.0).ln()
+}
+
+fn params(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> FixedArray[Float] {
+  [
+    a.0.to_float(),
+    a.1.to_float(),
+    a.2.to_float(),
+    a.3.to_float(),
+    b.0.to_float(),
+    b.1.to_float(),
+    b.2.to_float(),
+    b.3.to_float(),
+  ]
+}
+
+///| `PMREMGenerator`: prefiltered, mipmapped radiance environment maps for
+///| `scene.environment` / `material.env_map`.
+pub struct PMREMGenerator {
+  renderer : WebGLRenderer
+}
+
+///| `new PMREMGenerator(renderer)`.
+pub fn PMREMGenerator::new(renderer : WebGLRenderer) -> PMREMGenerator {
+  PMREMGenerator::{ renderer, }
+}
+
+///| `pmremGenerator.fromEquirectangular(texture)`: the cube face size is a quarter of
+///| the image width, rounded down to a power of two and at least 256. The result's
+///| `texture` (`CubeUVReflectionMapping`) is what `scene.environment` /
+///| `env_map` take.
+pub fn PMREMGenerator::from_equirectangular(self : PMREMGenerator, equirect : textures::Texture) -> Result[textures::RenderTarget, String] {
+  self.renderer.pmrem_from_equirect(equirect)
+}
+
+///| `pmremGenerator.dispose()` (the generated PMREMs stay valid; release them with
+///| `WebGLRenderer::dispose_render_target`).
+pub fn PMREMGenerator::dispose(self : PMREMGenerator) -> Unit {
+  let _ = self
+}
+
+fn WebGLRenderer::pmrem_from_equirect(self : WebGLRenderer, equirect : textures::Texture) -> Result[textures::RenderTarget, String] {
+  let size = PMREM_MIN_SIZE.max(floor_pow2(equirect.image.width.to_double() / 4.0))
+  let src_max = log2_int(size)
+  let max_lod = log2_int(size) - LOD_MIN
+  let float32 = match equirect.image.format {
+    R32Float | Rg32Float | Rgba32Float => true
+    _ => false
+  }
+  // The device filters float32 textures only with NearestFilter, while r187 reads the
+  // source with linear filtering: a FloatType source goes through a half-float copy.
+  let src = if float32 { self.half_float_copy(equirect)? } else { self.texture_entry(equirect)? }
+  let flip = self.is_target_texture(equirect) || equirect.flip_y
+  // Resources of this run, released at the end.
+  let drop_src = fn() {
+    if float32 {
+      self.device.destroy_texture(src.texture)
+    }
+  }
+  let tri = match self.device.create_buffer(.Vertex, to_bytes([-1.0, -1.0, 3.0, -1.0, -1.0, 3.0])) {
+    Ok(b) => b
+    Err(e) => {
+      drop_src()
+      return Err(e.message())
+    }
+  }
+  let ubuf = match self.device.create_buffer(.Uniform, to_bytes(FixedArray::make(8, (0.0).to_float()))) {
+    Ok(b) => b
+    Err(e) => {
+      self.device.destroy_buffer(tri)
+      drop_src()
+      return Err(e.message())
+    }
+  }
+  let rts : Array[gpu::RenderTarget] = []
+  let texs : Array[gpu::Texture] = []
+  let pipes : Array[gpu::Pipeline] = []
+  let cleanup = fn() {
+    for t in texs {
+      self.device.destroy_texture(t)
+    }
+    for r in rts {
+      self.device.destroy_render_target(r)
+    }
+    for p in pipes {
+      self.device.destroy_pipeline(p)
+    }
+    self.device.destroy_buffer(ubuf)
+    self.device.destroy_buffer(tri)
+  }
+  if float32 {
+    texs.push(src.texture)
+  }
+  let r = self.pmrem_run(equirect.id, src, flip, size, src_max, max_lod, tri, ubuf, rts, texs, pipes)
+  cleanup()
+  r
+}
+
+fn WebGLRenderer::new_target(
+  self : WebGLRenderer,
+  w : Int,
+  h : Int,
+  mipmaps : Bool,
+  rts : Array[gpu::RenderTarget],
+  texs : Array[gpu::Texture],
+) -> Result[(gpu::RenderTarget, gpu::Texture), String] {
+  let desc = gpu::RenderTargetDesc::{ width: w, height: h, color_format: Some(.Rgba16Float), depth_format: None, sample_count: 1, mipmaps }
+  let t = match self.device.create_render_target_ex(desc) {
+    Ok(t) => t
+    Err(e) => return Err("pmrem target: " + e.message())
+  }
+  rts.push(t)
+  match self.device.render_target_texture(t) {
+    Ok(x) => {
+      texs.push(x)
+      Ok((t, x))
+    }
+    Err(e) => Err("pmrem target: " + e.message())
+  }
+}
+
+fn WebGLRenderer::pmrem_run(
+  self : WebGLRenderer,
+  source_id : Int,
+  src : TextureEntry,
+  flip : Bool,
+  size : Int,
+  src_max : Int,
+  max_lod : Int,
+  tri : gpu::Buffer,
+  ubuf : gpu::Buffer,
+  rts : Array[gpu::RenderTarget],
+  texs : Array[gpu::Texture],
+  pipes : Array[gpu::Pipeline],
+) -> Result[textures::RenderTarget, String] {
+  let linear = self.sampler_desc(gpu::SamplerDesc::{ wrap_s: .ClampToEdge, wrap_t: .ClampToEdge, mag_filter: .Linear, min_filter: .Linear, compare: .None })?
+  // texelFetch still needs a complete texture: a mipmap filter for the mipmapped
+  // faces, a plain one for single-level atlases.
+  let nearest_mips = self.sampler_desc(gpu::SamplerDesc::{
+    wrap_s: .ClampToEdge,
+    wrap_t: .ClampToEdge,
+    mag_filter: .Nearest,
+    min_filter: .NearestMipmapNearest,
+    compare: .None,
+  })?
+  let nearest = self.sampler_desc(gpu::SamplerDesc::{ wrap_s: .ClampToEdge, wrap_t: .ClampToEdge, mag_filter: .Nearest, min_filter: .Nearest, compare: .None })?
+  // 1. _textureToCubemap: the equirectangular map into the six faces of the source cube.
+  let eq = self.pmrem_program("equirect", EQUIRECT_SHADER, ["t_src"], true)?
+  pipes.push(eq.pipeline)
+  let faces : Array[(gpu::RenderTarget, gpu::Texture)] = []
+  for f in 0..6 {
+    let (rt, tex) = self.new_target(size, size, true, rts, texs)?
+    let p = params((f.to_double(), size.to_double(), if flip { 1.0 } else { 0.0 }, 0.0), (0.0, 0.0, 0.0, 0.0))
+    self.pmrem_pass(eq, rt, (0, 0, size, size), p, [(src.texture, src.sampler)], ubuf, tri, true)?
+    match self.device.generate_mipmaps(tex) {
+      Ok(_) => ()
+      Err(e) => return Err("pmrem mipmaps: " + e.message())
+    }
+    faces.push((rt, tex))
+  }
+  // 2. The source cube (all its levels) as a bordered atlas.
+  let (sw, sh) = atlas_size(size, src_max)
+  let build = self.pmrem_program("atlas", atlas_shader(size, src_max, false), ["t_f0", "t_f1", "t_f2", "t_f3", "t_f4", "t_f5"], false)?
+  pipes.push(build.pipeline)
+  let (src_rt, src_tex) = self.new_target(sw, sh, false, rts, texs)?
+  let face_texs : Array[(gpu::Texture, gpu::Sampler)] = []
+  for f in faces {
+    face_texs.push((f.1, nearest_mips))
+  }
+  self.pmrem_pass(build, src_rt, (0, 0, sw, sh), params((0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)), face_texs, ubuf, tri, true)?
+  // 3. _applyPMREM: every level of every face of the PMREM, drawn into the interior
+  //    of its tile.
+  let (pw, ph) = atlas_size(size, max_lod)
+  let (inner_rt, inner_tex) = self.new_target(pw, ph, false, rts, texs)?
+  let ggx = self.pmrem_program("ggx", ggx_shader(size, src_max), ["t_src"], true)?
+  pipes.push(ggx.pipeline)
+  let integ = self.pmrem_program("integration", integration_shader(size, src_max), ["t_src"], true)?
+  pipes.push(integ.pipeline)
+  let mut first = true
+  for lod in 0..(max_lod + 1) {
+    // PMREMGenerator.lodToRoughness
+    let roughness = if max_lod > 0 { 1.0 - (1.0 - lod.to_double() / max_lod.to_double()).sqrt() } else { 0.0 }
+    let s = size >> lod
+    for f in 0..6 {
+      let (x0, y0) = tile_origin(size, lod, f)
+      let vp = (x0, y0, s, s)
+      let b = (x0.to_double(), y0.to_double(), INTEGRATION_SIZE.to_double(), 0.0)
+      if lod > max_lod - INTEGRATION_LEVELS {
+        let source_lod = js_log2(size.to_double() / INTEGRATION_SIZE.to_double())
+        let p = params((f.to_double(), s.to_double(), roughness, source_lod), b)
+        self.pmrem_pass(integ, inner_rt, vp, p, [(src_tex, linear)], ubuf, tri, first)?
+      } else {
+        let lod_bias = if roughness > 0.0 {
+          js_log2(size.to_double()) + 0.5 * js_log2(6.0 / (GGX_SAMPLES.to_double() * roughness.pow(4.0))) + 0.5
+        } else {
+          0.0
+        }
+        let p = params((f.to_double(), s.to_double(), roughness, lod_bias), b)
+        self.pmrem_pass(ggx, inner_rt, vp, p, [(src_tex, linear)], ubuf, tri, first)?
+      }
+      first = false
+    }
+  }
+  // 4. Borders: the final atlas copies every interior texel and fills each border from
+  //    the neighbouring faces.
+  let border = self.pmrem_program("border", atlas_shader(size, max_lod, true), ["t_f0"], false)?
+  pipes.push(border.pipeline)
+  let out = textures::RenderTarget::new(pw, ph, depth_buffer=false, data_type=.HalfFloatType)
+  out.texture.mapping = .CubeUVReflectionMapping
+  out.texture.name = "PMREM"
+  out.texture.mag_filter = .Linear
+  out.texture.min_filter = .Linear
+  let e = self.target_for(out)?
+  match self.pmrem_pass(border, e.target, (0, 0, pw, ph), params((0.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.0, 0.0)), [(inner_tex, nearest)], ubuf, tri, true) {
+    Ok(_) => ()
+    Err(err) => {
+      // The result target was registered by `target_for`: release it with the run.
+      self.dispose_render_target(out)
+      return Err(err)
+    }
+  }
+  let _ = source_id
+  Ok(out)
+}
+
+///| The PMREM atlas of an environment texture: a `PMREMGenerator` result, or an
+///| equirectangular texture converted once (cached by texture id and version).
+fn WebGLRenderer::env_entry(self : WebGLRenderer, t : textures::Texture) -> Result[Option[EnvEntry], String] {
+  match t.mapping {
+    CubeUVReflectionMapping =>
+    match self.targets.get(t.id) {
+      Some(e) => {
+        let size = e.width / 6 - 2
+        let max_lod = log2_int(size) - LOD_MIN
+        let s = self.sampler_desc(gpu::SamplerDesc::{ wrap_s: .ClampToEdge, wrap_t: .ClampToEdge, mag_filter: .Linear, min_filter: .Linear, compare: .None })?
+        Ok(Some(EnvEntry::{ entry: TextureEntry::{ version: t.version, texture: e.texture, sampler: s }, size, max_lod }))
+      }
+      None => Err("environment \{t.id}: a PMREM texture of another renderer")
+    }
+    EquirectangularReflectionMapping => {
+      let rt = match self.env_cache.get(t.id) {
+        Some((v, rt)) if v == t.version => rt
+        _ => {
+          // Build the new atlas first: a failure keeps the previous one cached.
+          let rt = self.pmrem_from_equirect(t)?
+          match self.env_cache.get(t.id) {
+            Some((_, old)) => self.dispose_render_target(old)
+            None => ()
+          }
+          self.env_cache.set(t.id, (t.version, rt))
+          rt
+        }
+      }
+      self.env_entry(rt.texture)
+    }
+    UVMapping => Ok(None)
+  }
+}
+
+///| A linearly filtered `Rgba16Float` copy of a float32 texture (the caller destroys
+///| it), converted like `DataUtils.toHalfFloat`.
+fn WebGLRenderer::half_float_copy(self : WebGLRenderer, t : textures::Texture) -> Result[TextureEntry, String] {
+  if !t.is_valid() {
+    return Err("texture \{t.id}: data does not cover \{t.image.width}x\{t.image.height}")
+  }
+  let texels = t.image.width * t.image.height
+  let n = texels * t.image.format.bytes_per_texel()
+  let raw = if t.image.data.length() == n { t.image.data } else { t.image.data.slice(0, n) }
+  let (_, rgba) = textures::expand_to_device(t.image.format, raw, texels)
+  let half = Bytes::new(texels * 8)
+  for i in 0..(texels * 4) {
+    let h = rgbe::float_to_half(rgba.read_f32_le(i * 4))
+    half[i * 2] = (h & 255).to_byte()
+    half[i * 2 + 1] = (h >> 8).to_byte()
+  }
+  let s = self.sampler_desc(gpu::SamplerDesc::{
+    wrap_s: address(t.wrap_s),
+    wrap_t: address(t.wrap_t),
+    mag_filter: .Linear,
+    min_filter: .Linear,
+    compare: .None,
+  })?
+  match self.device.create_texture_2d(t.image.width, t.image.height, .Rgba16Float, false, half) {
+    Ok(tex) => Ok(TextureEntry::{ version: t.version, texture: tex, sampler: s })
+    Err(e) => Err(e.message())
+  }
+}

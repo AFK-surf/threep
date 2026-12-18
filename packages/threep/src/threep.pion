@@ -68,6 +68,11 @@ pub use core::Raycaster
 pub use core::Intersection
 pub use core::Clock
 pub use core::DEFAULT_UP
+pub use core::LightShadow
+pub use core::InstancedBufferAttribute
+pub use core::InstancedBufferGeometry
+pub use core::InstancedMesh
+pub use core::Instances
 
 pub use geometries::BoxGeometry
 pub use geometries::PlaneGeometry
@@ -79,6 +84,16 @@ pub use geometries::TorusKnotGeometry
 pub use geometries::CircleGeometry
 pub use geometries::RingGeometry
 pub use geometries::IcosahedronGeometry
+pub use geometries::ExtrudeGeometry
+pub use geometries::ExtrudeOptions
+pub use geometries::TubeGeometry
+pub use geometries::RoundedBoxGeometry
+pub use geometries::Shape
+pub use geometries::Path
+pub use geometries::Curve2
+pub use geometries::CatmullRomCurve3
+pub use geometries::CurveType
+pub use geometries::FrenetFrames
 
 pub use textures::Texture
 pub use textures::TextureImage
@@ -88,6 +103,12 @@ pub use textures::RenderTarget
 pub use textures::TextureLoader
 pub use textures::Wrapping
 pub use textures::Filter
+pub use textures::PixelFormat
+pub use textures::DataType
+pub use textures::Mapping
+pub use textures::DepthTexture
+pub use textures::HDRLoader
+pub use textures::RGBELoader
 
 pub use materials::Material
 pub use materials::MaterialKind
@@ -104,6 +125,13 @@ pub use materials::Blending
 pub use materials::ToneMapping
 pub use materials::DepthPacking
 pub use materials::DepthFunc
+pub use materials::MeshPhysicalMaterial
+pub use materials::ShaderMaterial
+pub use materials::RawShaderMaterial
+pub use materials::ShaderSource
+pub use materials::UniformValue
+pub use materials::BlendingFactor
+pub use materials::BlendingEquation
 
 pub use lights::AmbientLight
 pub use lights::HemisphereLight
@@ -112,6 +140,9 @@ pub use lights::PointLight
 pub use lights::SpotLight
 
 pub use renderer::WebGLRenderer
+pub use renderer::ShadowMapType
+pub use renderer::PMREMGenerator
+pub use renderer::ResourceCounts
 
 ///| Three.js revision whose behavior ThreeP follows.
 pub let REVISION : String = "187"

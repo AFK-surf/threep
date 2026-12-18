@@ -1,0 +1,697 @@
+///| Earcut polygon triangulation: a line-for-line port of the `earcut` copy that
+///| Three.js r187 bundles (`src/extras/lib/earcut.js`, mapbox/earcut v3). Nodes
+///| live in one array and link by index (`-1` is `null`), so the doubly linked
+///| rings, z-order lists and splits behave exactly as the JavaScript objects do.
+
+struct EarNode {
+  i : Int
+  x : Double
+  y : Double
+  mut prev : Int
+  mut next : Int
+  mut z : Int
+  mut prev_z : Int
+  mut next_z : Int
+  mut steiner : Bool
+}
+
+struct Earcut {
+  nodes : Array[EarNode]
+  triangles : Array[Int]
+}
+
+fn Earcut::create(self : Earcut, i : Int, x : Double, y : Double) -> Int {
+  self.nodes.push(EarNode::{ i, x, y, prev: -1, next: -1, z: 0, prev_z: -1, next_z: -1, steiner: false })
+  self.nodes.length() - 1
+}
+
+fn Earcut::n(self : Earcut, p : Int) -> EarNode {
+  self.nodes[p]
+}
+
+fn Earcut::insert(self : Earcut, i : Int, x : Double, y : Double, last : Int) -> Int {
+  let p = self.create(i, x, y)
+  if last < 0 {
+    self.nodes[p].prev = p
+    self.nodes[p].next = p
+  } else {
+    let ln = self.nodes[last].next
+    self.nodes[p].next = ln
+    self.nodes[p].prev = last
+    self.nodes[ln].prev = p
+    self.nodes[last].next = p
+  }
+  p
+}
+
+fn Earcut::remove(self : Earcut, p : Int) -> Unit {
+  let e = self.nodes[p]
+  self.nodes[e.next].prev = e.prev
+  self.nodes[e.prev].next = e.next
+  if e.prev_z >= 0 {
+    self.nodes[e.prev_z].next_z = e.next_z
+  }
+  if e.next_z >= 0 {
+    self.nodes[e.next_z].prev_z = e.prev_z
+  }
+}
+
+fn Earcut::area(self : Earcut, p : Int, q : Int, r : Int) -> Double {
+  let a = self.nodes[p]
+  let b = self.nodes[q]
+  let c = self.nodes[r]
+  (b.y - a.y) * (c.x - b.x) - (b.x - a.x) * (c.y - b.y)
+}
+
+fn Earcut::equals(self : Earcut, p1 : Int, p2 : Int) -> Bool {
+  let a = self.nodes[p1]
+  let b = self.nodes[p2]
+  a.x == b.x && a.y == b.y
+}
+
+fn signed_area(data : Array[Double], start : Int, end : Int, dim : Int) -> Double {
+  let mut sum = 0.0
+  let mut j = end - dim
+  let mut i = start
+  while i < end {
+    sum += (data[j] - data[i]) * (data[i + 1] + data[j + 1])
+    j = i
+    i += dim
+  }
+  sum
+}
+
+fn Earcut::linked_list(self : Earcut, data : Array[Double], start : Int, end : Int, dim : Int, clockwise : Bool) -> Int {
+  let mut last = -1
+  if clockwise == (signed_area(data, start, end, dim) > 0.0) {
+    let mut i = start
+    while i < end {
+      last = self.insert(i / dim, data[i], data[i + 1], last)
+      i += dim
+    }
+  } else {
+    let mut i = end - dim
+    while i >= start {
+      last = self.insert(i / dim, data[i], data[i + 1], last)
+      i -= dim
+    }
+  }
+  if last >= 0 && self.equals(last, self.nodes[last].next) {
+    self.remove(last)
+    last = self.nodes[last].next
+  }
+  last
+}
+
+fn Earcut::filter_points(self : Earcut, start : Int, end0 : Int) -> Int {
+  if start < 0 {
+    return start
+  }
+  let mut end = if end0 < 0 { start } else { end0 }
+  let mut p = start
+  let mut again = false
+  while true {
+    again = false
+    let e = self.nodes[p]
+    if !e.steiner && (self.equals(p, e.next) || self.area(e.prev, p, e.next) == 0.0) {
+      self.remove(p)
+      p = e.prev
+      end = p
+      if p == self.nodes[p].next {
+        break
+      }
+      again = true
+    } else {
+      p = e.next
+    }
+    if !(again || p != end) {
+      break
+    }
+  }
+  end
+}
+
+fn Earcut::earcut_linked(self : Earcut, ear0 : Int, dim : Int, min_x : Double, min_y : Double, inv_size : Double, pass : Int) -> Unit {
+  if ear0 < 0 {
+    return
+  }
+  let mut ear = ear0
+  if pass == 0 && inv_size != 0.0 {
+    self.index_curve(ear, min_x, min_y, inv_size)
+  }
+  let mut stop = ear
+  while self.nodes[ear].prev != self.nodes[ear].next {
+    let prev = self.nodes[ear].prev
+    let next = self.nodes[ear].next
+    let is_ear = if inv_size != 0.0 { self.is_ear_hashed(ear, min_x, min_y, inv_size) } else { self.is_ear(ear) }
+    if is_ear {
+      self.triangles.push(self.nodes[prev].i)
+      self.triangles.push(self.nodes[ear].i)
+      self.triangles.push(self.nodes[next].i)
+      self.remove(ear)
+      ear = self.nodes[next].next
+      stop = self.nodes[next].next
+      continue
+    }
+    ear = next
+    if ear == stop {
+      if pass == 0 {
+        self.earcut_linked(self.filter_points(ear, -1), dim, min_x, min_y, inv_size, 1)
+      } else if pass == 1 {
+        let e = self.cure_local_intersections(self.filter_points(ear, -1))
+        self.earcut_linked(e, dim, min_x, min_y, inv_size, 2)
+      } else if pass == 2 {
+        self.split_earcut(ear, dim, min_x, min_y, inv_size)
+      }
+      break
+    }
+  }
+}
+
+fn dmin3(a : Double, b : Double, c : Double) -> Double {
+  a.min(b).min(c)
+}
+
+fn dmax3(a : Double, b : Double, c : Double) -> Double {
+  a.max(b).max(c)
+}
+
+fn Earcut::is_ear(self : Earcut, ear : Int) -> Bool {
+  let a = self.nodes[ear].prev
+  let c = self.nodes[ear].next
+  if self.area(a, ear, c) >= 0.0 {
+    return false
+  }
+  let na = self.nodes[a]
+  let nb = self.nodes[ear]
+  let nc = self.nodes[c]
+  let x0 = dmin3(na.x, nb.x, nc.x)
+  let y0 = dmin3(na.y, nb.y, nc.y)
+  let x1 = dmax3(na.x, nb.x, nc.x)
+  let y1 = dmax3(na.y, nb.y, nc.y)
+  let mut p = nc.next
+  while p != a {
+    let np = self.nodes[p]
+    if np.x >= x0 && np.x <= x1 && np.y >= y0 && np.y <= y1 &&
+    point_in_triangle_except_first(na.x, na.y, nb.x, nb.y, nc.x, nc.y, np.x, np.y) &&
+    self.area(np.prev, p, np.next) >= 0.0 {
+      return false
+    }
+    p = np.next
+  }
+  true
+}
+
+fn Earcut::is_ear_hashed(self : Earcut, ear : Int, min_x : Double, min_y : Double, inv_size : Double) -> Bool {
+  let a = self.nodes[ear].prev
+  let c = self.nodes[ear].next
+  if self.area(a, ear, c) >= 0.0 {
+    return false
+  }
+  let na = self.nodes[a]
+  let nb = self.nodes[ear]
+  let nc = self.nodes[c]
+  let x0 = dmin3(na.x, nb.x, nc.x)
+  let y0 = dmin3(na.y, nb.y, nc.y)
+  let x1 = dmax3(na.x, nb.x, nc.x)
+  let y1 = dmax3(na.y, nb.y, nc.y)
+  let min_z = z_order(x0, y0, min_x, min_y, inv_size)
+  let max_z = z_order(x1, y1, min_x, min_y, inv_size)
+  let blocks = fn(q : Int) -> Bool {
+    let nq = self.nodes[q]
+    nq.x >= x0 && nq.x <= x1 && nq.y >= y0 && nq.y <= y1 && q != a && q != c &&
+    point_in_triangle_except_first(na.x, na.y, nb.x, nb.y, nc.x, nc.y, nq.x, nq.y) &&
+    self.area(nq.prev, q, nq.next) >= 0.0
+  }
+  let mut p = nb.prev_z
+  let mut n = nb.next_z
+  while p >= 0 && self.nodes[p].z >= min_z && n >= 0 && self.nodes[n].z <= max_z {
+    if blocks(p) {
+      return false
+    }
+    p = self.nodes[p].prev_z
+    if blocks(n) {
+      return false
+    }
+    n = self.nodes[n].next_z
+  }
+  while p >= 0 && self.nodes[p].z >= min_z {
+    if blocks(p) {
+      return false
+    }
+    p = self.nodes[p].prev_z
+  }
+  while n >= 0 && self.nodes[n].z <= max_z {
+    if blocks(n) {
+      return false
+    }
+    n = self.nodes[n].next_z
+  }
+  true
+}
+
+fn Earcut::cure_local_intersections(self : Earcut, start0 : Int) -> Int {
+  let mut start = start0
+  let mut p = start
+  while true {
+    let a = self.nodes[p].prev
+    let b = self.nodes[self.nodes[p].next].next
+    if !self.equals(a, b) && self.intersects(a, p, self.nodes[p].next, b) && self.locally_inside(a, b) &&
+    self.locally_inside(b, a) {
+      self.triangles.push(self.nodes[a].i)
+      self.triangles.push(self.nodes[p].i)
+      self.triangles.push(self.nodes[b].i)
+      self.remove(p)
+      self.remove(self.nodes[p].next)
+      p = b
+      start = b
+    }
+    p = self.nodes[p].next
+    if p == start {
+      break
+    }
+  }
+  self.filter_points(p, -1)
+}
+
+fn Earcut::split_earcut(self : Earcut, start : Int, dim : Int, min_x : Double, min_y : Double, inv_size : Double) -> Unit {
+  let mut a = start
+  while true {
+    let mut b = self.nodes[self.nodes[a].next].next
+    while b != self.nodes[a].prev {
+      if self.nodes[a].i != self.nodes[b].i && self.is_valid_diagonal(a, b) {
+        let mut c = self.split_polygon(a, b)
+        a = self.filter_points(a, self.nodes[a].next)
+        c = self.filter_points(c, self.nodes[c].next)
+        self.earcut_linked(a, dim, min_x, min_y, inv_size, 0)
+        self.earcut_linked(c, dim, min_x, min_y, inv_size, 0)
+        return
+      }
+      b = self.nodes[b].next
+    }
+    a = self.nodes[a].next
+    if a == start {
+      break
+    }
+  }
+}
+
+fn Earcut::eliminate_holes(self : Earcut, data : Array[Double], hole_indices : Array[Int], outer : Int, dim : Int) -> Int {
+  let queue : Array[Int] = []
+  let len = hole_indices.length()
+  for i in 0..len {
+    let start = hole_indices[i] * dim
+    let end = if i < len - 1 { hole_indices[i + 1] * dim } else { data.length() }
+    let list = self.linked_list(data, start, end, dim, false)
+    if list == self.nodes[list].next {
+      self.nodes[list].steiner = true
+    }
+    queue.push(self.get_leftmost(list))
+  }
+  // Array.prototype.sort is stable: insertion sort keeps equal keys in order.
+  for i in 1..queue.length() {
+    let v = queue[i]
+    let mut j = i - 1
+    while j >= 0 && self.compare_xy_slope(queue[j], v) > 0.0 {
+      queue[j + 1] = queue[j]
+      j -= 1
+    }
+    queue[j + 1] = v
+  }
+  let mut o = outer
+  for h in queue {
+    o = self.eliminate_hole(h, o)
+  }
+  o
+}
+
+fn Earcut::compare_xy_slope(self : Earcut, a : Int, b : Int) -> Double {
+  let na = self.nodes[a]
+  let nb = self.nodes[b]
+  let mut result = na.x - nb.x
+  if result == 0.0 {
+    result = na.y - nb.y
+    if result == 0.0 {
+      let an = self.nodes[na.next]
+      let bn = self.nodes[nb.next]
+      let a_slope = (an.y - na.y) / (an.x - na.x)
+      let b_slope = (bn.y - nb.y) / (bn.x - nb.x)
+      result = a_slope - b_slope
+    }
+  }
+  result
+}
+
+fn Earcut::eliminate_hole(self : Earcut, hole : Int, outer : Int) -> Int {
+  let bridge = self.find_hole_bridge(hole, outer)
+  if bridge < 0 {
+    return outer
+  }
+  let bridge_reverse = self.split_polygon(bridge, hole)
+  let _ = self.filter_points(bridge_reverse, self.nodes[bridge_reverse].next)
+  self.filter_points(bridge, self.nodes[bridge].next)
+}
+
+fn Earcut::find_hole_bridge(self : Earcut, hole : Int, outer : Int) -> Int {
+  let mut p = outer
+  let hx = self.nodes[hole].x
+  let hy = self.nodes[hole].y
+  let mut qx = -1.0 / 0.0
+  let mut m = -1
+  if self.equals(hole, p) {
+    return p
+  }
+  while true {
+    let np = self.nodes[p]
+    let nn = self.nodes[np.next]
+    if self.equals(hole, np.next) {
+      return np.next
+    } else if hy <= np.y && hy >= nn.y && nn.y != np.y {
+      let x = np.x + (hy - np.y) * (nn.x - np.x) / (nn.y - np.y)
+      if x <= hx && x > qx {
+        qx = x
+        m = if np.x < nn.x { p } else { np.next }
+        if x == hx {
+          return m
+        }
+      }
+    }
+    p = np.next
+    if p == outer {
+      break
+    }
+  }
+  if m < 0 {
+    return -1
+  }
+  let stop = m
+  let mx = self.nodes[m].x
+  let my = self.nodes[m].y
+  let mut tan_min = 1.0 / 0.0
+  p = m
+  while true {
+    let np = self.nodes[p]
+    if hx >= np.x && np.x >= mx && hx != np.x &&
+    point_in_triangle(if hy < my { hx } else { qx }, hy, mx, my, if hy < my { qx } else { hx }, hy, np.x, np.y) {
+      let tan = (hy - np.y).abs() / (hx - np.x)
+      if self.locally_inside(p, hole) &&
+      (tan < tan_min ||
+        (tan == tan_min && (np.x > self.nodes[m].x || (np.x == self.nodes[m].x && self.sector_contains_sector(m, p))))) {
+        m = p
+        tan_min = tan
+      }
+    }
+    p = np.next
+    if p == stop {
+      break
+    }
+  }
+  m
+}
+
+fn Earcut::sector_contains_sector(self : Earcut, m : Int, p : Int) -> Bool {
+  self.area(self.nodes[m].prev, m, self.nodes[p].prev) < 0.0 && self.area(self.nodes[p].next, m, self.nodes[m].next) < 0.0
+}
+
+fn Earcut::index_curve(self : Earcut, start : Int, min_x : Double, min_y : Double, inv_size : Double) -> Unit {
+  let mut p = start
+  while true {
+    if self.nodes[p].z == 0 {
+      self.nodes[p].z = z_order(self.nodes[p].x, self.nodes[p].y, min_x, min_y, inv_size)
+    }
+    self.nodes[p].prev_z = self.nodes[p].prev
+    self.nodes[p].next_z = self.nodes[p].next
+    p = self.nodes[p].next
+    if p == start {
+      break
+    }
+  }
+  let pz = self.nodes[p].prev_z
+  self.nodes[pz].next_z = -1
+  self.nodes[p].prev_z = -1
+  let _ = self.sort_linked(p)
+}
+
+fn Earcut::sort_linked(self : Earcut, list0 : Int) -> Int {
+  let mut list = list0
+  let mut in_size = 1
+  let mut num_merges = 0
+  while true {
+    let mut p = list
+    list = -1
+    let mut tail = -1
+    num_merges = 0
+    while p >= 0 {
+      num_merges += 1
+      let mut q = p
+      let mut p_size = 0
+      for _i in 0..in_size {
+        p_size += 1
+        q = self.nodes[q].next_z
+        if q < 0 {
+          break
+        }
+      }
+      let mut q_size = in_size
+      while p_size > 0 || (q_size > 0 && q >= 0) {
+        let mut e = -1
+        if p_size != 0 && (q_size == 0 || q < 0 || self.nodes[p].z <= self.nodes[q].z) {
+          e = p
+          p = self.nodes[p].next_z
+          p_size -= 1
+        } else {
+          e = q
+          q = self.nodes[q].next_z
+          q_size -= 1
+        }
+        if tail >= 0 {
+          self.nodes[tail].next_z = e
+        } else {
+          list = e
+        }
+        self.nodes[e].prev_z = tail
+        tail = e
+      }
+      p = q
+    }
+    self.nodes[tail].next_z = -1
+    in_size *= 2
+    if num_merges <= 1 {
+      break
+    }
+  }
+  list
+}
+
+///| `(x - minX) * invSize | 0`: JavaScript's ToInt32 of a value in [0, 32767].
+fn to_int32(v : Double) -> Int {
+  v.to_int()
+}
+
+fn z_order(x0 : Double, y0 : Double, min_x : Double, min_y : Double, inv_size : Double) -> Int {
+  let mut x = to_int32((x0 - min_x) * inv_size)
+  let mut y = to_int32((y0 - min_y) * inv_size)
+  x = (x | (x << 8)) & 0x00FF00FF
+  x = (x | (x << 4)) & 0x0F0F0F0F
+  x = (x | (x << 2)) & 0x33333333
+  x = (x | (x << 1)) & 0x55555555
+  y = (y | (y << 8)) & 0x00FF00FF
+  y = (y | (y << 4)) & 0x0F0F0F0F
+  y = (y | (y << 2)) & 0x33333333
+  y = (y | (y << 1)) & 0x55555555
+  x | (y << 1)
+}
+
+fn Earcut::get_leftmost(self : Earcut, start : Int) -> Int {
+  let mut p = start
+  let mut leftmost = start
+  while true {
+    let np = self.nodes[p]
+    let nl = self.nodes[leftmost]
+    if np.x < nl.x || (np.x == nl.x && np.y < nl.y) {
+      leftmost = p
+    }
+    p = np.next
+    if p == start {
+      break
+    }
+  }
+  leftmost
+}
+
+fn point_in_triangle(ax : Double, ay : Double, bx : Double, by : Double, cx : Double, cy : Double, px : Double, py : Double) -> Bool {
+  (cx - px) * (ay - py) >= (ax - px) * (cy - py) &&
+  (ax - px) * (by - py) >= (bx - px) * (ay - py) &&
+  (bx - px) * (cy - py) >= (cx - px) * (by - py)
+}
+
+fn point_in_triangle_except_first(
+  ax : Double,
+  ay : Double,
+  bx : Double,
+  by : Double,
+  cx : Double,
+  cy : Double,
+  px : Double,
+  py : Double,
+) -> Bool {
+  !(ax == px && ay == py) && point_in_triangle(ax, ay, bx, by, cx, cy, px, py)
+}
+
+fn Earcut::is_valid_diagonal(self : Earcut, a : Int, b : Int) -> Bool {
+  let na = self.nodes[a]
+  let nb = self.nodes[b]
+  self.nodes[na.next].i != nb.i && self.nodes[na.prev].i != nb.i && !self.intersects_polygon(a, b) &&
+  (
+    (self.locally_inside(a, b) && self.locally_inside(b, a) && self.middle_inside(a, b) &&
+      (self.area(na.prev, a, nb.prev) != 0.0 || self.area(a, nb.prev, b) != 0.0)) ||
+    (self.equals(a, b) && self.area(na.prev, a, na.next) > 0.0 && self.area(nb.prev, b, nb.next) > 0.0)
+  )
+}
+
+fn sign(v : Double) -> Int {
+  if v > 0.0 {
+    1
+  } else if v < 0.0 {
+    -1
+  } else {
+    0
+  }
+}
+
+fn Earcut::intersects(self : Earcut, p1 : Int, q1 : Int, p2 : Int, q2 : Int) -> Bool {
+  let o1 = sign(self.area(p1, q1, p2))
+  let o2 = sign(self.area(p1, q1, q2))
+  let o3 = sign(self.area(p2, q2, p1))
+  let o4 = sign(self.area(p2, q2, q1))
+  if o1 != o2 && o3 != o4 {
+    return true
+  }
+  if o1 == 0 && self.on_segment(p1, p2, q1) {
+    return true
+  }
+  if o2 == 0 && self.on_segment(p1, q2, q1) {
+    return true
+  }
+  if o3 == 0 && self.on_segment(p2, p1, q2) {
+    return true
+  }
+  if o4 == 0 && self.on_segment(p2, q1, q2) {
+    return true
+  }
+  false
+}
+
+fn Earcut::on_segment(self : Earcut, p0 : Int, q0 : Int, r0 : Int) -> Bool {
+  let p = self.nodes[p0]
+  let q = self.nodes[q0]
+  let r = self.nodes[r0]
+  q.x <= p.x.max(r.x) && q.x >= p.x.min(r.x) && q.y <= p.y.max(r.y) && q.y >= p.y.min(r.y)
+}
+
+fn Earcut::intersects_polygon(self : Earcut, a : Int, b : Int) -> Bool {
+  let ai = self.nodes[a].i
+  let bi = self.nodes[b].i
+  let mut p = a
+  while true {
+    let np = self.nodes[p]
+    let ni = self.nodes[np.next].i
+    if np.i != ai && ni != ai && np.i != bi && ni != bi && self.intersects(p, np.next, a, b) {
+      return true
+    }
+    p = np.next
+    if p == a {
+      break
+    }
+  }
+  false
+}
+
+fn Earcut::locally_inside(self : Earcut, a : Int, b : Int) -> Bool {
+  let na = self.nodes[a]
+  if self.area(na.prev, a, na.next) < 0.0 {
+    self.area(a, b, na.next) >= 0.0 && self.area(a, na.prev, b) >= 0.0
+  } else {
+    self.area(a, b, na.prev) < 0.0 || self.area(a, na.next, b) < 0.0
+  }
+}
+
+fn Earcut::middle_inside(self : Earcut, a : Int, b : Int) -> Bool {
+  let mut p = a
+  let mut inside = false
+  let px = (self.nodes[a].x + self.nodes[b].x) / 2.0
+  let py = (self.nodes[a].y + self.nodes[b].y) / 2.0
+  while true {
+    let np = self.nodes[p]
+    let nn = self.nodes[np.next]
+    if (np.y > py) != (nn.y > py) && nn.y != np.y && px < (nn.x - np.x) * (py - np.y) / (nn.y - np.y) + np.x {
+      inside = !inside
+    }
+    p = np.next
+    if p == a {
+      break
+    }
+  }
+  inside
+}
+
+fn Earcut::split_polygon(self : Earcut, a : Int, b : Int) -> Int {
+  let a2 = self.create(self.nodes[a].i, self.nodes[a].x, self.nodes[a].y)
+  let b2 = self.create(self.nodes[b].i, self.nodes[b].x, self.nodes[b].y)
+  let an = self.nodes[a].next
+  let bp = self.nodes[b].prev
+  self.nodes[a].next = b
+  self.nodes[b].prev = a
+  self.nodes[a2].next = an
+  self.nodes[an].prev = a2
+  self.nodes[b2].next = a2
+  self.nodes[a2].prev = b2
+  self.nodes[bp].next = b2
+  self.nodes[b2].prev = bp
+  b2
+}
+
+///| `Earcut.triangulate(data, holeIndices, dim)`: flat vertex indices, three per triangle.
+pub fn earcut(data : Array[Double], hole_indices : Array[Int], dim~ : Int = 2) -> Array[Int] {
+  let st = Earcut::{ nodes: [], triangles: [] }
+  let has_holes = hole_indices.length() > 0
+  let outer_len = if has_holes { hole_indices[0] * dim } else { data.length() }
+  let mut outer = st.linked_list(data, 0, outer_len, dim, true)
+  if outer < 0 || st.nodes[outer].next == st.nodes[outer].prev {
+    return st.triangles
+  }
+  let mut min_x = 0.0
+  let mut min_y = 0.0
+  let mut inv_size = 0.0
+  if has_holes {
+    outer = st.eliminate_holes(data, hole_indices, outer, dim)
+  }
+  if data.length() > 80 * dim {
+    min_x = data[0]
+    min_y = data[1]
+    let mut max_x = min_x
+    let mut max_y = min_y
+    let mut i = dim
+    while i < outer_len {
+      let x = data[i]
+      let y = data[i + 1]
+      if x < min_x {
+        min_x = x
+      }
+      if y < min_y {
+        min_y = y
+      }
+      if x > max_x {
+        max_x = x
+      }
+      if y > max_y {
+        max_y = y
+      }
+      i += dim
+    }
+    inv_size = (max_x - min_x).max(max_y - min_y)
+    inv_size = if inv_size != 0.0 { 32767.0 / inv_size } else { 0.0 }
+  }
+  st.earcut_linked(outer, dim, min_x, min_y, inv_size, 0)
+  st.triangles
+}

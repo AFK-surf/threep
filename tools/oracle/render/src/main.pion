@@ -30,8 +30,19 @@ pub fn main(world : World) -> Int {
           Ok(r) => {
             r.tone_mapping = s.tone_mapping
             r.tone_mapping_exposure = 1.0
-            r.set_clear_color(s.clear, alpha=1.0)
-            match r.render(s.scene, s.camera) {
+            r.set_clear_color(s.clear, alpha=s.clear_alpha)
+            match s.shadow_map {
+              Some(t) => {
+                r.shadow_map_enabled = true
+                r.shadow_map_type = t
+              }
+              None => ()
+            }
+            let rendered = match s.render {
+              Some(f) => f(r)
+              None => r.render(s.scene, s.camera)
+            }
+            match rendered {
               Ok(_) =>
               match r.save_png(world, "\{out}/\{name}.png") {
                 Ok(_) => io_println(world, "\{name}: ok (\{r.backend_name()})")

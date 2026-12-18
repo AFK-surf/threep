@@ -1,0 +1,634 @@
+///| `ExtrudeGeometry`, `TubeGeometry` (Three.js r187 `src/geometries/`) and
+///| `RoundedBoxGeometry` (`examples/jsm/geometries/RoundedBoxGeometry.js`).
+
+import "math"
+import "core"
+
+///| `ExtrudeGeometry` options (r187 defaults).
+pub struct ExtrudeOptions {
+  pub curve_segments : Int
+  pub steps : Int
+  pub depth : Double
+  pub bevel_enabled : Bool
+  pub bevel_thickness : Double
+  pub bevel_size : Double
+  pub bevel_offset : Double
+  pub bevel_segments : Int
+  pub extrude_path : Option[CatmullRomCurve3]
+}
+
+///| `options` of `new ExtrudeGeometry(shapes, options)`; `bevel_size` defaults to
+///| `bevel_thickness - 0.1` as in r187.
+pub fn ExtrudeOptions::new(
+  curve_segments~ : Int = 12,
+  steps~ : Int = 1,
+  depth~ : Double = 1.0,
+  bevel_enabled~ : Bool = true,
+  bevel_thickness~ : Double = 0.2,
+  bevel_size? : Double,
+  bevel_offset~ : Double = 0.0,
+  bevel_segments~ : Int = 3,
+  extrude_path? : CatmullRomCurve3,
+) -> ExtrudeOptions {
+  ExtrudeOptions::{
+    curve_segments,
+    steps,
+    depth,
+    bevel_enabled,
+    bevel_thickness,
+    bevel_size: bevel_size.unwrap_or(bevel_thickness - 0.1),
+    bevel_offset,
+    bevel_segments,
+    extrude_path,
+  }
+}
+
+///| Namespace for `ExtrudeGeometry::new`.
+pub struct ExtrudeGeometry {}
+
+///| `new ExtrudeGeometry(shapes, options)` with the `WorldUVGenerator`: non-indexed,
+///| group 0 the lids, group 1 the side walls, normals from `computeVertexNormals`.
+pub fn ExtrudeGeometry::new(shapes : Array[Shape], options~ : ExtrudeOptions = ExtrudeOptions::new()) -> core::BufferGeometry {
+  let g = core::BufferGeometry::new()
+  let vertices_array : Array[Double] = []
+  let uv_array : Array[Double] = []
+  for shape in shapes {
+    add_shape(g, shape, options, vertices_array, uv_array)
+  }
+  g.set_attribute("position", core::BufferAttribute::float32(vertices_array, 3))
+  g.set_attribute("uv", core::BufferAttribute::float32(uv_array, 2))
+  g.compute_vertex_normals()
+  g
+}
+
+fn reversed(a : Array[math::Vector2]) -> Array[math::Vector2] {
+  let out : Array[math::Vector2] = []
+  let mut i = a.length() - 1
+  while i >= 0 {
+    out.push(a[i])
+    i -= 1
+  }
+  out
+}
+
+fn merge_overlapping_points(points : Array[math::Vector2]) -> Array[math::Vector2] {
+  if points.length() == 0 {
+    return points
+  }
+  let threshold = 1.0e-10
+  let threshold_sq = threshold * threshold
+  let pts : Array[math::Vector2] = []
+  for p in points {
+    pts.push(p)
+  }
+  let mut prev = pts[0]
+  let mut i = 1
+  while i <= pts.length() {
+    let current_index = i % pts.length()
+    let current = pts[current_index]
+    let dx = current.x - prev.x
+    let dy = current.y - prev.y
+    let dist_sq = dx * dx + dy * dy
+    let scaling = current.x.abs().max(current.y.abs()).max(prev.x.abs()).max(prev.y.abs())
+    if dist_sq <= threshold_sq * scaling * scaling {
+      let _ = pts.remove(current_index)
+      continue
+    }
+    prev = current
+    i += 1
+  }
+  pts
+}
+
+fn bevel_vec(in_pt : math::Vector2, in_prev : math::Vector2, in_next : math::Vector2) -> math::Vector2 {
+  let v_prev_x = in_pt.x - in_prev.x
+  let v_prev_y = in_pt.y - in_prev.y
+  let v_next_x = in_next.x - in_pt.x
+  let v_next_y = in_next.y - in_pt.y
+  let v_prev_lensq = v_prev_x * v_prev_x + v_prev_y * v_prev_y
+  let collinear0 = v_prev_x * v_next_y - v_prev_y * v_next_x
+  let mut v_trans_x = 0.0
+  let mut v_trans_y = 0.0
+  let mut shrink_by = 0.0
+  if collinear0.abs() > EPSILON {
+    let v_prev_len = v_prev_lensq.sqrt()
+    let v_next_len = (v_next_x * v_next_x + v_next_y * v_next_y).sqrt()
+    let pt_prev_shift_x = in_prev.x - v_prev_y / v_prev_len
+    let pt_prev_shift_y = in_prev.y + v_prev_x / v_prev_len
+    let pt_next_shift_x = in_next.x - v_next_y / v_next_len
+    let pt_next_shift_y = in_next.y + v_next_x / v_next_len
+    let sf = ((pt_next_shift_x - pt_prev_shift_x) * v_next_y - (pt_next_shift_y - pt_prev_shift_y) * v_next_x) /
+    (v_prev_x * v_next_y - v_prev_y * v_next_x)
+    v_trans_x = pt_prev_shift_x + v_prev_x * sf - in_pt.x
+    v_trans_y = pt_prev_shift_y + v_prev_y * sf - in_pt.y
+    let v_trans_lensq = v_trans_x * v_trans_x + v_trans_y * v_trans_y
+    if v_trans_lensq <= 2.0 {
+      return math::Vector2::new(v_trans_x, v_trans_y)
+    }
+    shrink_by = (v_trans_lensq / 2.0).sqrt()
+  } else {
+    let mut direction_eq = false
+    if v_prev_x > EPSILON {
+      if v_next_x > EPSILON {
+        direction_eq = true
+      }
+    } else if v_prev_x < -EPSILON {
+      if v_next_x < -EPSILON {
+        direction_eq = true
+      }
+    } else if js_sign(v_prev_y) == js_sign(v_next_y) {
+      direction_eq = true
+    }
+    if direction_eq {
+      v_trans_x = -v_prev_y
+      v_trans_y = v_prev_x
+      shrink_by = v_prev_lensq.sqrt()
+    } else {
+      v_trans_x = v_prev_x
+      v_trans_y = v_prev_y
+      shrink_by = (v_prev_lensq / 2.0).sqrt()
+    }
+  }
+  math::Vector2::new(v_trans_x / shrink_by, v_trans_y / shrink_by)
+}
+
+///| `Math.sign` compared with `===` (`-0 === 0`; `NaN` never equal).
+fn js_sign(v : Double) -> Int {
+  if v > 0.0 {
+    1
+  } else if v < 0.0 {
+    -1
+  } else if v == 0.0 {
+    0
+  } else {
+    2
+  }
+}
+
+fn movements(ring : Array[math::Vector2]) -> Array[math::Vector2] {
+  let il = ring.length()
+  let out : Array[math::Vector2] = []
+  for i in 0..il {
+    let j = if i == 0 { il - 1 } else { i - 1 }
+    let k = if i + 1 == il { 0 } else { i + 1 }
+    out.push(bevel_vec(ring[i], ring[j], ring[k]))
+  }
+  out
+}
+
+fn add_shape(
+  g : core::BufferGeometry,
+  shape : Shape,
+  options : ExtrudeOptions,
+  vertices_array : Array[Double],
+  uv_array : Array[Double],
+) -> Unit {
+  let placeholder : Array[Double] = []
+  let curve_segments = options.curve_segments
+  let steps = options.steps
+  let depth = options.depth
+  let mut bevel_enabled = options.bevel_enabled
+  let mut bevel_thickness = options.bevel_thickness
+  let mut bevel_size = options.bevel_size
+  let mut bevel_offset = options.bevel_offset
+  let mut bevel_segments = options.bevel_segments
+  let mut extrude_pts : Array[math::Vector3] = []
+  let mut frames : Option[FrenetFrames] = None
+  if options.extrude_path is Some(path) {
+    extrude_pts = path.get_spaced_points(divisions=steps)
+    bevel_enabled = false
+    frames = Some(path.compute_frenet_frames(steps, closed=path.closed))
+  }
+  if !bevel_enabled {
+    bevel_segments = 0
+    bevel_thickness = 0.0
+    bevel_size = 0.0
+    bevel_offset = 0.0
+  }
+  let (outline, holes0) = shape.extract_points(curve_segments)
+  let mut vertices = outline
+  let holes : Array[Array[math::Vector2]] = []
+  for h in holes0 {
+    holes.push(h)
+  }
+  if !is_clock_wise(vertices) {
+    vertices = reversed(vertices)
+    for h in 0..holes.length() {
+      if is_clock_wise(holes[h]) {
+        holes[h] = reversed(holes[h])
+      }
+    }
+  }
+  vertices = merge_overlapping_points(vertices)
+  for h in 0..holes.length() {
+    holes[h] = merge_overlapping_points(holes[h])
+  }
+  let num_holes = holes.length()
+  let contour = vertices
+  let all : Array[math::Vector2] = []
+  for p in contour {
+    all.push(p)
+  }
+  for h in holes {
+    for p in h {
+      all.push(p)
+    }
+  }
+  let vlen = all.length()
+  let v = fn(x : Double, y : Double, z : Double) {
+    placeholder.push(x)
+    placeholder.push(y)
+    placeholder.push(z)
+  }
+  let contour_movements = movements(contour)
+  let holes_movements : Array[Array[math::Vector2]] = []
+  let vertices_movements : Array[math::Vector2] = []
+  for m in contour_movements {
+    vertices_movements.push(m)
+  }
+  for h in holes {
+    let one = movements(h)
+    holes_movements.push(one)
+    for m in one {
+      vertices_movements.push(m)
+    }
+  }
+  let mut faces : Array[(Int, Int, Int)] = []
+  if bevel_segments == 0 {
+    let c : Array[math::Vector2] = []
+    for p in contour {
+      c.push(p)
+    }
+    let hs : Array[Array[math::Vector2]] = []
+    for h in holes {
+      let hh : Array[math::Vector2] = []
+      for p in h {
+        hh.push(p)
+      }
+      hs.push(hh)
+    }
+    faces = triangulate_shape(c, hs)
+  } else {
+    let contracted : Array[math::Vector2] = []
+    let expanded : Array[Array[math::Vector2]] = []
+    for b in 0..bevel_segments {
+      let t = b.to_double() / bevel_segments.to_double()
+      let z = bevel_thickness * (t * math::PI / 2.0).cos()
+      let bs = bevel_size * (t * math::PI / 2.0).sin() + bevel_offset
+      for i in 0..contour.length() {
+        let vert = contour[i].add(contour_movements[i].multiply_scalar(bs))
+        v(vert.x, vert.y, -z)
+        if t == 0.0 {
+          contracted.push(vert)
+        }
+      }
+      for h in 0..num_holes {
+        let ahole = holes[h]
+        let one = holes_movements[h]
+        let hv : Array[math::Vector2] = []
+        for i in 0..ahole.length() {
+          let vert = ahole[i].add(one[i].multiply_scalar(bs))
+          v(vert.x, vert.y, -z)
+          if t == 0.0 {
+            hv.push(vert)
+          }
+        }
+        if t == 0.0 {
+          expanded.push(hv)
+        }
+      }
+    }
+    faces = triangulate_shape(contracted, expanded)
+  }
+  let flen = faces.length()
+  let bs = bevel_size + bevel_offset
+  let place = fn(vert : math::Vector2, s : Int, z : Double) {
+    match frames {
+      None => v(vert.x, vert.y, z)
+      Some(f) => {
+        let p = extrude_pts[s].add(f.normals[s].multiply_scalar(vert.x)).add(f.binormals[s].multiply_scalar(vert.y))
+        v(p.x, p.y, p.z)
+      }
+    }
+  }
+  for i in 0..vlen {
+    let vert = if bevel_enabled { all[i].add(vertices_movements[i].multiply_scalar(bs)) } else { all[i] }
+    place(vert, 0, 0.0)
+  }
+  for s in 1..=steps {
+    for i in 0..vlen {
+      let vert = if bevel_enabled { all[i].add(vertices_movements[i].multiply_scalar(bs)) } else { all[i] }
+      place(vert, s, depth / steps.to_double() * s.to_double())
+    }
+  }
+  let mut b = bevel_segments - 1
+  while b >= 0 {
+    let t = b.to_double() / bevel_segments.to_double()
+    let z = bevel_thickness * (t * math::PI / 2.0).cos()
+    let bsb = bevel_size * (t * math::PI / 2.0).sin() + bevel_offset
+    for i in 0..contour.length() {
+      let vert = contour[i].add(contour_movements[i].multiply_scalar(bsb))
+      v(vert.x, vert.y, depth + z)
+    }
+    for h in 0..holes.length() {
+      let ahole = holes[h]
+      let one = holes_movements[h]
+      for i in 0..ahole.length() {
+        let vert = ahole[i].add(one[i].multiply_scalar(bsb))
+        v(vert.x, vert.y, depth + z)
+      }
+    }
+    b -= 1
+  }
+  let add_vertex = fn(index : Int) {
+    vertices_array.push(placeholder[index * 3])
+    vertices_array.push(placeholder[index * 3 + 1])
+    vertices_array.push(placeholder[index * 3 + 2])
+  }
+  // The UV generator reads the plain (double) vertex array.
+  let vx = fn(i : Int, k : Int) -> Double { vertices_array[i * 3 + k] }
+  let f3 = fn(a : Int, b : Int, c : Int) {
+    add_vertex(a)
+    add_vertex(b)
+    add_vertex(c)
+    let next = vertices_array.length() / 3
+    for idx in [next - 3, next - 2, next - 1] {
+      uv_array.push(vx(idx, 0))
+      uv_array.push(vx(idx, 1))
+    }
+  }
+  let f4 = fn(a : Int, b : Int, c : Int, d : Int) {
+    add_vertex(a)
+    add_vertex(b)
+    add_vertex(d)
+    add_vertex(b)
+    add_vertex(c)
+    add_vertex(d)
+    let next = vertices_array.length() / 3
+    let ia = next - 6
+    let ib = next - 3
+    let ic = next - 2
+    let id = next - 1
+    let axis = if (vx(ia, 1) - vx(ib, 1)).abs() < (vx(ia, 0) - vx(ib, 0)).abs() { 0 } else { 1 }
+    let uv = fn(i : Int) -> (Double, Double) { (vx(i, axis), 1.0 - vx(i, 2)) }
+    for q in [uv(ia), uv(ib), uv(id), uv(ib), uv(ic), uv(id)] {
+      uv_array.push(q.0)
+      uv_array.push(q.1)
+    }
+  }
+  // Lids.
+  let lid_start = vertices_array.length() / 3
+  if bevel_enabled {
+    for face in faces {
+      f3(face.2, face.1, face.0)
+    }
+    let offset = vlen * (steps + bevel_segments * 2)
+    for face in faces {
+      f3(face.0 + offset, face.1 + offset, face.2 + offset)
+    }
+  } else {
+    for face in faces {
+      f3(face.2, face.1, face.0)
+    }
+    for face in faces {
+      f3(face.0 + vlen * steps, face.1 + vlen * steps, face.2 + vlen * steps)
+    }
+  }
+  let _ = flen
+  g.add_group(lid_start, vertices_array.length() / 3 - lid_start, material_index=0)
+  // Side walls.
+  let side_start = vertices_array.length() / 3
+  let sidewalls = fn(ring : Array[math::Vector2], layer_offset : Int) {
+    let mut i = ring.length() - 1
+    while i >= 0 {
+      let j = i
+      let k = if i - 1 < 0 { ring.length() - 1 } else { i - 1 }
+      for s in 0..(steps + bevel_segments * 2) {
+        let slen1 = vlen * s
+        let slen2 = vlen * (s + 1)
+        f4(layer_offset + j + slen1, layer_offset + k + slen1, layer_offset + k + slen2, layer_offset + j + slen2)
+      }
+      i -= 1
+    }
+  }
+  let mut layer_offset = 0
+  sidewalls(contour, layer_offset)
+  layer_offset += contour.length()
+  for h in holes {
+    sidewalls(h, layer_offset)
+    layer_offset += h.length()
+  }
+  g.add_group(side_start, vertices_array.length() / 3 - side_start, material_index=1)
+}
+
+///| Namespace for `TubeGeometry::new`.
+pub struct TubeGeometry {}
+
+///| `new TubeGeometry(path, tubularSegments, radius, radialSegments, closed)`.
+pub fn TubeGeometry::new(
+  path : CatmullRomCurve3,
+  tubular_segments~ : Int = 64,
+  radius~ : Double = 1.0,
+  radial_segments~ : Int = 8,
+  closed~ : Bool = false,
+) -> core::BufferGeometry {
+  let frames = path.compute_frenet_frames(tubular_segments, closed~)
+  let arc = path.get_lengths()
+  let vertices : Array[Double] = []
+  let normals : Array[Double] = []
+  let uvs : Array[Double] = []
+  let indices : Array[Int] = []
+  let segment = fn(i : Int) {
+    let p = path.get_point(u_to_t(arc, i.to_double() / tubular_segments.to_double()))
+    let n = frames.normals[i]
+    let b = frames.binormals[i]
+    for j in 0..=radial_segments {
+      let v = j.to_double() / radial_segments.to_double() * math::PI * 2.0
+      let sin = v.sin()
+      let cos = -v.cos()
+      let normal = math::Vector3::new(cos * n.x + sin * b.x, cos * n.y + sin * b.y, cos * n.z + sin * b.z).normalize()
+      normals.push(normal.x)
+      normals.push(normal.y)
+      normals.push(normal.z)
+      vertices.push(p.x + radius * normal.x)
+      vertices.push(p.y + radius * normal.y)
+      vertices.push(p.z + radius * normal.z)
+    }
+  }
+  for i in 0..tubular_segments {
+    segment(i)
+  }
+  segment(if closed { 0 } else { tubular_segments })
+  for i in 0..=tubular_segments {
+    for j in 0..=radial_segments {
+      uvs.push(i.to_double() / tubular_segments.to_double())
+      uvs.push(j.to_double() / radial_segments.to_double())
+    }
+  }
+  for j in 1..=tubular_segments {
+    for i in 1..=radial_segments {
+      let a = (radial_segments + 1) * (j - 1) + (i - 1)
+      let b = (radial_segments + 1) * j + (i - 1)
+      let c = (radial_segments + 1) * j + i
+      let d = (radial_segments + 1) * (j - 1) + i
+      indices.push(a)
+      indices.push(b)
+      indices.push(d)
+      indices.push(b)
+      indices.push(c)
+      indices.push(d)
+    }
+  }
+  finish(indices, vertices, normals, uvs)
+}
+
+///| Namespace for `RoundedBoxGeometry::new`.
+pub struct RoundedBoxGeometry {}
+
+fn axis_of(v : math::Vector3, axis : Int) -> Double {
+  if axis == 0 {
+    v.x
+  } else if axis == 1 {
+    v.y
+  } else {
+    v.z
+  }
+}
+
+fn dsign(v : Double) -> Double {
+  if v > 0.0 {
+    1.0
+  } else if v < 0.0 {
+    -1.0
+  } else {
+    v
+  }
+}
+
+///| `Vector3.angleTo`.
+fn angle_to(a : math::Vector3, b : math::Vector3) -> Double {
+  let denominator = (a.length_sq() * b.length_sq()).sqrt()
+  if denominator == 0.0 {
+    return math::PI / 2.0
+  }
+  math::clamp(a.dot(b) / denominator, -1.0, 1.0).acos()
+}
+
+fn rounded_uv(face_dir : math::Vector3, normal : math::Vector3, uv_axis : Int, projection_axis : Int, radius : Double, side_length : Double) -> Double {
+  let tot_arc_length = 2.0 * math::PI * radius / 4.0
+  let center_length = (side_length - 2.0 * radius).max(0.0)
+  let half_arc = math::PI / 4.0
+  let projected = if projection_axis == 0 {
+    normal.with_x(0.0)
+  } else if projection_axis == 1 {
+    normal.with_y(0.0)
+  } else {
+    normal.with_z(0.0)
+  }
+  let tn = projected.normalize()
+  // A zero-size side with radius 0 (r187 divides 0 by 0 here): the middle of the face.
+  if tot_arc_length + center_length == 0.0 {
+    return 0.5
+  }
+  let arc_uv_ratio = 0.5 * tot_arc_length / (tot_arc_length + center_length)
+  let arc_angle_ratio = 1.0 - angle_to(tn, face_dir) / half_arc
+  if dsign(axis_of(tn, uv_axis)) == 1.0 {
+    arc_angle_ratio * arc_uv_ratio
+  } else {
+    let len_uv = center_length / (tot_arc_length + center_length)
+    len_uv + arc_uv_ratio + arc_uv_ratio * (1.0 - arc_angle_ratio)
+  }
+}
+
+///| `new RoundedBoxGeometry(width, height, depth, segments, radius)`: a unit box with
+///| `2 * segments + 1` segments per side, de-indexed, its vertices pushed out to the
+///| rounded shell (groups kept from the box).
+pub fn RoundedBoxGeometry::new(
+  width~ : Double = 1.0,
+  height~ : Double = 1.0,
+  depth~ : Double = 1.0,
+  segments~ : Int = 2,
+  radius~ : Double = 0.1,
+) -> core::BufferGeometry {
+  let total = segments * 2 + 1
+  let r = (width / 2.0).min(height / 2.0).min(depth / 2.0).min(radius)
+  let g = BoxGeometry::new(width_segments=total, height_segments=total, depth_segments=total)
+  if total == 1 {
+    return g
+  }
+  // toNonIndexed(): float32 values copied per index.
+  let (src_pos, src_uv, index) = match (g.get_attribute("position"), g.get_attribute("uv"), g.get_index()) {
+    (Some(p), Some(u), Some(i)) => (p, u, i)
+    _ => return g
+  }
+  let n = index.count()
+  let positions : Array[Double] = []
+  let src_uvs : Array[Double] = []
+  for i in 0..n {
+    let k = index.get_index(i)
+    for c in 0..3 {
+      positions.push(src_pos.get(k, c))
+    }
+    src_uvs.push(src_uv.get(k, 0))
+    src_uvs.push(src_uv.get(k, 1))
+  }
+  let box = math::Vector3::new(width, height, depth).divide_scalar(2.0).add_scalar(-r)
+  let out_pos : Array[Double] = []
+  let out_nrm : Array[Double] = []
+  let out_uv : Array[Double] = []
+  let face_tris = positions.length().to_double() / 6.0
+  let half_segment = 0.5 / total.to_double()
+  let mut i = 0
+  while i < positions.length() {
+    let position = math::Vector3::new(positions[i], positions[i + 1], positions[i + 2])
+    let normal = math::Vector3::new(
+      position.x - dsign(position.x) * half_segment,
+      position.y - dsign(position.y) * half_segment,
+      position.z - dsign(position.z) * half_segment,
+    ).normalize()
+    // The Float32 arrays are written in place: store float32-rounded values.
+    let f = fn(x : Double) -> Double { x.to_float().to_double() }
+    out_pos.push(f(box.x * dsign(position.x) + normal.x * r))
+    out_pos.push(f(box.y * dsign(position.y) + normal.y * r))
+    out_pos.push(f(box.z * dsign(position.z) + normal.z * r))
+    out_nrm.push(normal.x)
+    out_nrm.push(normal.y)
+    out_nrm.push(normal.z)
+    let side = (i.to_double() / face_tris).floor().to_int()
+    let (u, v) = match side {
+      0 => {
+        let d = math::Vector3::new(1.0, 0.0, 0.0)
+        (rounded_uv(d, normal, 2, 1, r, depth), 1.0 - rounded_uv(d, normal, 1, 2, r, height))
+      }
+      1 => {
+        let d = math::Vector3::new(-1.0, 0.0, 0.0)
+        (1.0 - rounded_uv(d, normal, 2, 1, r, depth), 1.0 - rounded_uv(d, normal, 1, 2, r, height))
+      }
+      2 => {
+        let d = math::Vector3::new(0.0, 1.0, 0.0)
+        (1.0 - rounded_uv(d, normal, 0, 2, r, width), rounded_uv(d, normal, 2, 0, r, depth))
+      }
+      3 => {
+        let d = math::Vector3::new(0.0, -1.0, 0.0)
+        (1.0 - rounded_uv(d, normal, 0, 2, r, width), 1.0 - rounded_uv(d, normal, 2, 0, r, depth))
+      }
+      4 => {
+        let d = math::Vector3::new(0.0, 0.0, 1.0)
+        (1.0 - rounded_uv(d, normal, 0, 1, r, width), 1.0 - rounded_uv(d, normal, 1, 0, r, height))
+      }
+      5 => {
+        let d = math::Vector3::new(0.0, 0.0, -1.0)
+        (rounded_uv(d, normal, 0, 1, r, width), 1.0 - rounded_uv(d, normal, 1, 0, r, height))
+      }
+      _ => (src_uvs[i / 3 * 2], src_uvs[i / 3 * 2 + 1])
+    }
+    out_uv.push(u)
+    out_uv.push(v)
+    i += 3
+  }
+  g.set_index_attribute(None)
+  g.set_attribute("position", core::BufferAttribute::float32(out_pos, 3))
+  g.set_attribute("normal", core::BufferAttribute::float32(out_nrm, 3))
+  g.set_attribute("uv", core::BufferAttribute::float32(out_uv, 2))
+  g
+}

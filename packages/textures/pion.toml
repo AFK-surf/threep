@@ -10,3 +10,4 @@ jpeg = { workspace = true }
 webp = { workspace = true }
 bmp = { workspace = true }
 gif = { workspace = true }
+rgbe = { workspace = true }

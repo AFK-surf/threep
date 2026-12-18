@@ -1,4 +1,5 @@
 import "core"
+import "math"
 
 // FNV-1a over float32 bit patterns of position/normal/uv, then indices and groups.
 // Reference hashes come from three@0.187.0 with the same parameters (tools/oracle).
@@ -43,11 +44,13 @@ fn check(name : String, g : core::BufferGeometry, vertices : Int, indices : Int,
   if h != hash {
     panic("\{name}: hash \{h}, want \{hash}")
   }
-  // No NaN anywhere and unit normals.
+  // No NaN anywhere and unit normals (a degenerate face of a non-indexed
+  // geometry keeps the zero normal `computeVertexNormals` gives it).
   match g.get_attribute("normal") {
     Some(n) => { for i in 0..n.count() {
       let v = n.get_vector3(i)
-      if !v.is_finite() || (v.length() - 1.0).abs() > 1.0e-5 {
+      let zero_ok = ic == 0 && v.length() == 0.0
+      if !v.is_finite() || ((v.length() - 1.0).abs() > 1.0e-5 && !zero_ok) {
         panic("\{name}: bad normal at \{i}")
       }
     } }
@@ -142,6 +145,148 @@ test "nan poisoning: zero-size geometries" {
           }
         } }
         None => ()
+      }
+    }
+  }
+}
+
+fn test_shape() -> Shape {
+  let s = Shape::new()
+  let _ = s.move_to(-0.5, -0.4).line_to(0.5, -0.4).quadratic_curve_to(0.7, 0.0, 0.5, 0.4)
+  let _ = s.bezier_curve_to(0.2, 0.6, -0.2, 0.2, -0.5, 0.4).line_to(-0.5, -0.4)
+  let h = Path::new()
+  let _ = h.absarc(0.0, 0.0, 0.15, 0.0, math::PI * 2.0, clockwise=true)
+  s.holes.push(h)
+  s
+}
+
+fn test_curve(closed : Bool, curve_type : CurveType, tension : Double) -> CatmullRomCurve3 {
+  CatmullRomCurve3::new(
+    [
+      math::Vector3::new(-1.0, 0.0, 0.0),
+      math::Vector3::new(-0.4, 0.6, 0.2),
+      math::Vector3::new(0.2, -0.3, 0.5),
+      math::Vector3::new(0.8, 0.4, -0.2),
+      math::Vector3::new(1.1, 0.0, 0.3),
+    ],
+    closed~,
+    curve_type~,
+    tension~,
+  )
+}
+
+// References: tools/oracle/geo_hash.mjs on three@0.187.0.
+test "M2 geometries are bit-identical to three r187" {
+  check(
+    "extrude_bevel",
+    ExtrudeGeometry::new(
+      [test_shape()],
+      options=ExtrudeOptions::new(depth=0.4, steps=2, curve_segments=8, bevel_thickness=0.1, bevel_size=0.08, bevel_segments=3),
+    ),
+    1836,
+    0,
+    2436142004L,
+  )
+  check("extrude_flat", ExtrudeGeometry::new([test_shape()], options=ExtrudeOptions::new(depth=0.3, bevel_enabled=false)), 600, 0, 566954062L)
+  let square = Shape::new(
+    points=[math::Vector2::new(0.5, 0.5), math::Vector2::new(-0.5, 0.5), math::Vector2::new(-0.5, -0.5), math::Vector2::new(0.5, -0.5)],
+  )
+  check("extrude_default", ExtrudeGeometry::new([square]), 180, 0, 4130497448L)
+  check("tube", TubeGeometry::new(test_curve(false, Centripetal, 0.5), tubular_segments=32, radius=0.2, radial_segments=8), 297, 1536, 2742147950L)
+  check(
+    "tube_closed_chordal",
+    TubeGeometry::new(test_curve(true, Chordal, 0.5), tubular_segments=40, radius=0.1, radial_segments=6, closed=true),
+    287,
+    1440,
+    2437690301L,
+  )
+  check(
+    "tube_catmullrom",
+    TubeGeometry::new(test_curve(false, CatmullRom, 0.3), tubular_segments=16, radius=0.3, radial_segments=5),
+    102,
+    480,
+    1474836383L,
+  )
+  let ep = CatmullRomCurve3::new([math::Vector3::new(0.0, 0.0, 0.0), math::Vector3::new(0.3, 0.5, 1.0), math::Vector3::new(0.0, 1.0, 2.0)])
+  let sq = Shape::new()
+  let _ = sq.move_to(-0.1, -0.1).line_to(0.1, -0.1).line_to(0.1, 0.1).line_to(-0.1, 0.1)
+  check("extrude_path", ExtrudeGeometry::new([sq], options=ExtrudeOptions::new(steps=10, extrude_path=ep)), 252, 0, 1130503587L)
+  check("rounded_box", RoundedBoxGeometry::new(width=1.0, height=1.2, depth=0.8, segments=3, radius=0.15), 1764, 0, 2395184944L)
+  check("rounded_box_default", RoundedBoxGeometry::new(), 900, 0, 3445639508L)
+}
+
+test "earcut z-order path matches three r187" {
+  let ring : Array[math::Vector2] = []
+  for i in 0..100 {
+    let a = i.to_double() / 100.0 * math::PI * 2.0
+    let r = 1.0 + 0.3 * (5.0 * a).sin()
+    ring.push(math::Vector2::new(r * a.cos(), r * a.sin()))
+  }
+  let hole : Array[math::Vector2] = []
+  for i in 0..12 {
+    let a = -i.to_double() / 12.0 * math::PI * 2.0
+    hole.push(math::Vector2::new(0.3 * a.cos() + 0.1, 0.3 * a.sin()))
+  }
+  let faces = triangulate_shape(ring, [hole])
+  let mut h = 0x811c9dc5L
+  for f in faces {
+    for v in [f.0, f.1, f.2] {
+      h = ((h ^ v.to_int64()) * 0x01000193L) & 0xFFFFFFFFL
+    }
+  }
+  if faces.length() * 3 != 336 || h != 3598348297L {
+    panic("earcut: \{faces.length() * 3} indices, hash \{h}")
+  }
+}
+
+test "curves and shapes survive degenerate input" {
+  // Zero-length curve, coincident points, zero radius: finite output, no panic.
+  let same = CatmullRomCurve3::new([math::Vector3::new(1.0, 1.0, 1.0), math::Vector3::new(1.0, 1.0, 1.0)])
+  for p in same.get_points(divisions=4) {
+    if !p.is_finite() {
+      panic("coincident Catmull-Rom point not finite")
+    }
+  }
+  let empty = Shape::new()
+  let g = ExtrudeGeometry::new([empty])
+  if g.vertex_count() != 0 {
+    panic("empty shape extruded to \{g.vertex_count()} vertices")
+  }
+  let flat = RoundedBoxGeometry::new(radius=0.0)
+  match flat.get_attribute("position") {
+    Some(a) => {
+      for i in 0..a.count() {
+        if !a.get_vector3(i).is_finite() {
+          panic("rounded box radius 0: NaN position")
+        }
+      }
+    }
+    None => panic("no positions")
+  }
+  if triangulate_shape([math::Vector2::new(0.0, 0.0), math::Vector2::new(1.0, 1.0), math::Vector2::new(2.0, 2.0)], []).length() != 0 {
+    panic("collinear contour produced triangles")
+  }
+}
+
+test "nan poisoning: zero width, height or depth rounded boxes stay finite" {
+  for g in [
+    RoundedBoxGeometry::new(width=0.0),
+    RoundedBoxGeometry::new(height=0.0),
+    RoundedBoxGeometry::new(depth=0.0),
+    RoundedBoxGeometry::new(width=0.0, height=0.0, depth=0.0),
+  ] {
+    for name in ["position", "normal", "uv"] {
+      match g.get_attribute(name) {
+        Some(a) => {
+          for i in 0..a.count() {
+            for k in 0..a.item_size {
+              if !a.get(i, k).is_finite() {
+                panic("\{name} \{i}.\{k} is not finite")
+              }
+            }
+          }
+        }
+        None => panic("no \{name}")
       }
     }
   }

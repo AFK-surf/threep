@@ -1,0 +1,175 @@
+///| Hardware instancing (Three.js r187 `InstancedBufferAttribute`,
+///| `InstancedBufferGeometry`, `InstancedMesh`).
+
+import "math"
+import "materials"
+
+///| Namespace for `InstancedBufferAttribute::new`.
+pub struct InstancedBufferAttribute {}
+
+///| `new InstancedBufferAttribute(array, itemSize, normalized, meshPerAttribute)`:
+///| a float attribute read once per `mesh_per_attribute` instances.
+pub fn InstancedBufferAttribute::new(values : Array[Double], item_size : Int, mesh_per_attribute~ : Int = 1) -> BufferAttribute {
+  let a = BufferAttribute::float32(values, item_size)
+  a.instanced = true
+  a.mesh_per_attribute = mesh_per_attribute
+  a
+}
+
+///| Namespace for `InstancedBufferGeometry::new`.
+pub struct InstancedBufferGeometry {}
+
+///| `new InstancedBufferGeometry()`: `instance_count` `None` (`Infinity`).
+pub fn InstancedBufferGeometry::new() -> BufferGeometry {
+  let g = BufferGeometry::new()
+  g.is_instanced = true
+  g
+}
+
+///| Instances drawn by `count`: as many as `instance_count` (or `Infinity`) allows
+///| and every instanced attribute holds (r187 `WebGLBindingStates` /
+///| `renderBufferDirect`: `Math.min( geometry.instanceCount, geometry._maxInstanceCount )`).
+pub fn BufferGeometry::effective_instance_count(self : BufferGeometry) -> Int {
+  let mut max = 2147483647
+  let mut any = false
+  for name in self.attribute_names() {
+    match self.get_attribute(name) {
+      Some(a) =>
+      if a.instanced {
+        any = true
+        let n = a.count() * a.mesh_per_attribute.max(1)
+        if n < max {
+          max = n
+        }
+      }
+      None => ()
+    }
+  }
+  let want = self.instance_count.unwrap_or(2147483647)
+  if !any {
+    want.max(0)
+  } else {
+    want.min(max).max(0)
+  }
+}
+
+///| Per-instance data of an `InstancedMesh`.
+pub struct Instances {
+  mut count : Int
+  ///| 16 floats (a column-major matrix) per instance.
+  mut instance_matrix : BufferAttribute
+  ///| 3 floats per instance, created by the first `set_color_at`.
+  mut instance_color : Option[BufferAttribute]
+  mut bounding_box : Option[math::Box3]
+  mut bounding_sphere : Option[math::Sphere]
+}
+
+///| Namespace for `InstancedMesh::new`.
+pub struct InstancedMesh {}
+
+///| `new InstancedMesh(geometry, material, count)`: every instance matrix is the identity.
+pub fn InstancedMesh::new(geometry : BufferGeometry, material : materials::Material, count : Int) -> Object3D {
+  let n = count.max(0)
+  let m : FixedArray[Float] = FixedArray::make(n * 16, 0.0)
+  for i in 0..n {
+    for k in 0..4 {
+      m[i * 16 + k * 5] = (1.0).to_float()
+    }
+  }
+  let im = BufferAttribute::from_floats(m, 16)
+  im.instanced = true
+  Object3D::with_kind(
+    InstancedMesh(Drawable::{ geometry, material }, Instances::{
+      count: n,
+      instance_matrix: im,
+      instance_color: None,
+      bounding_box: None,
+      bounding_sphere: None,
+    }),
+  )
+}
+
+///| The instances of an `InstancedMesh` node.
+pub fn Object3D::instances(self : Object3D) -> Option[Instances] {
+  match self.kind {
+    InstancedMesh(_, i) => Some(i)
+    _ => None
+  }
+}
+
+///| `setMatrixAt(index, matrix)`.
+pub fn Instances::set_matrix_at(self : Instances, index : Int, matrix : math::Matrix4) -> Unit {
+  if index < 0 || index >= self.instance_matrix.count() {
+    return
+  }
+  let e = matrix.elements()
+  for k in 0..16 {
+    self.instance_matrix.set(index, k, e[k])
+  }
+}
+
+///| `getMatrixAt(index)`.
+pub fn Instances::get_matrix_at(self : Instances, index : Int) -> math::Matrix4 {
+  let e : FixedArray[Double] = FixedArray::make(16, 0.0)
+  for k in 0..16 {
+    e[k] = self.instance_matrix.get(index, k)
+  }
+  math::Matrix4::from_array(e)
+}
+
+///| `setColorAt(index, color)`: creates `instance_color` (white) on first use.
+pub fn Instances::set_color_at(self : Instances, index : Int, color : math::Color) -> Unit {
+  let c = match self.instance_color {
+    Some(c) => c
+    None => {
+      let n = self.instance_matrix.count()
+      let init : Array[Double] = Array::make(n * 3, 1.0)
+      let a = BufferAttribute::float32(init, 3)
+      a.instanced = true
+      self.instance_color = Some(a)
+      a
+    }
+  }
+  if index < 0 || index >= c.count() {
+    return
+  }
+  c.set(index, 0, color.r)
+  c.set(index, 1, color.g)
+  c.set(index, 2, color.b)
+}
+
+///| `getColorAt(index)` (white without `instance_color`).
+pub fn Instances::get_color_at(self : Instances, index : Int) -> math::Color {
+  match self.instance_color {
+    Some(c) => math::Color::new(c.get(index, 0), c.get(index, 1), c.get(index, 2))
+    None => math::Color::white()
+  }
+}
+
+///| `computeBoundingSphere()`: the union of the geometry's sphere under every instance matrix.
+pub fn Instances::compute_bounding_sphere(self : Instances, geometry : BufferGeometry) -> math::Sphere {
+  if geometry.bounding_sphere is None {
+    geometry.compute_bounding_sphere()
+  }
+  let gs = geometry.bounding_sphere.unwrap_or(math::Sphere::new(math::Vector3::zero(), 0.0))
+  let mut s = math::Sphere::empty()
+  for i in 0..self.count {
+    s = s.union(gs.apply_matrix4(self.get_matrix_at(i)))
+  }
+  self.bounding_sphere = Some(s)
+  s
+}
+
+///| `computeBoundingBox()`: the union of the geometry's box under every instance matrix.
+pub fn Instances::compute_bounding_box(self : Instances, geometry : BufferGeometry) -> math::Box3 {
+  if geometry.bounding_box is None {
+    geometry.compute_bounding_box()
+  }
+  let gb = geometry.bounding_box.unwrap_or(math::Box3::empty())
+  let mut b = math::Box3::empty()
+  for i in 0..self.count {
+    b = b.union(gb.apply_matrix4(self.get_matrix_at(i)))
+  }
+  self.bounding_box = Some(b)
+  b
+}
