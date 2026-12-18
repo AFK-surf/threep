@@ -1,5 +1,5 @@
-import "math"
-import "core"
+import "threep_math" as math
+import "threep_core" as core
 
 fn near(a : Double, b : Double, what : String) -> Unit {
   // NaN compares false with everything: reject it explicitly on either side.

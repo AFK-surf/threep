@@ -1,8 +1,8 @@
 ///| Lights (Three.js r187, physically based units, `useLegacyLights = false`)
 ///| and the per-frame light uniform state that `WebGLLights` computes.
 
-import "math"
-import "core"
+import "threep_math" as math
+import "threep_core" as core
 
 ///| Namespace for `AmbientLight::new`.
 pub struct AmbientLight {}

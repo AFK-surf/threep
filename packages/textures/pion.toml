@@ -1,10 +1,10 @@
 [package]
-name = "textures"
+name = "threep_textures"
 version = "0.1.0"
 license = "MIT"
 
 [dependencies]
-math = { workspace = true }
+threep_math = { workspace = true }
 png = { workspace = true }
 jpeg = { workspace = true }
 webp = { workspace = true }

@@ -1,8 +1,8 @@
 [package]
-name = "materials"
+name = "threep_materials"
 version = "0.1.0"
 license = "MIT"
 
 [dependencies]
-math = { workspace = true }
-textures = { workspace = true }
+threep_math = { workspace = true }
+threep_textures = { workspace = true }

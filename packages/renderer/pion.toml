@@ -1,19 +1,19 @@
 [package]
-name = "renderer"
+name = "threep_renderer"
 version = "0.1.0"
 license = "MIT"
 
 [dependencies]
-math = { workspace = true }
-core = { workspace = true }
-textures = { workspace = true }
-materials = { workspace = true }
-lights = { workspace = true }
-shaders = { workspace = true }
+threep_math = { workspace = true }
+threep_core = { workspace = true }
+threep_textures = { workspace = true }
+threep_materials = { workspace = true }
+threep_lights = { workspace = true }
+threep_shaders = { workspace = true }
 gpu = { workspace = true }
 png = { workspace = true }
 glsl = { workspace = true }
 rgbe = { workspace = true }
 
 [dev-dependencies]
-geometries = { workspace = true }
+threep_geometries = { workspace = true }

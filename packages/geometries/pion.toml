@@ -1,8 +1,8 @@
 [package]
-name = "geometries"
+name = "threep_geometries"
 version = "0.1.0"
 license = "MIT"
 
 [dependencies]
-math = { workspace = true }
-core = { workspace = true }
+threep_math = { workspace = true }
+threep_core = { workspace = true }

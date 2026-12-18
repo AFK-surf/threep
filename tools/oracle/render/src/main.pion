@@ -2,7 +2,7 @@
 ///| Writes `<out_dir>/<scene>.png` (512x512, top-down RGBA8, `antialias: false`).
 
 import "oracle_scenes"
-import "renderer"
+import "threep_renderer" as renderer
 
 pub fn main(world : World) -> Int {
   let args = world_args(world)

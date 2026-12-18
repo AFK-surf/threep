@@ -1,13 +1,13 @@
 ///| ThreeP facade: `import "threep"` and write Three.js-style code (`threep::Scene::new()`,
 ///| `threep::Mesh::new(...)`, `threep::PerspectiveCamera::new(...)`, ...).
 
-import "math"
-import "core"
-import "geometries"
-import "textures"
-import "materials"
-import "lights"
-import "renderer"
+import "threep_math" as math
+import "threep_core" as core
+import "threep_geometries" as geometries
+import "threep_textures" as textures
+import "threep_materials" as materials
+import "threep_lights" as lights
+import "threep_renderer" as renderer
 
 pub use math::Vector2
 pub use math::Vector3

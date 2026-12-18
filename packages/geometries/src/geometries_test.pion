@@ -1,5 +1,5 @@
-import "core"
-import "math"
+import "threep_core" as core
+import "threep_math" as math
 
 // FNV-1a over float32 bit patterns of position/normal/uv, then indices and groups.
 // Reference hashes come from three@0.187.0 with the same parameters (tools/oracle).

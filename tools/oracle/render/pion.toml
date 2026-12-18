@@ -5,4 +5,4 @@ license = "MIT"
 
 [dependencies]
 oracle_scenes = { workspace = true }
-renderer = { workspace = true }
+threep_renderer = { workspace = true }

@@ -1,8 +1,8 @@
 ///| `ExtrudeGeometry`, `TubeGeometry` (Three.js r187 `src/geometries/`) and
 ///| `RoundedBoxGeometry` (`examples/jsm/geometries/RoundedBoxGeometry.js`).
 
-import "math"
-import "core"
+import "threep_math" as math
+import "threep_core" as core
 
 ///| `ExtrudeGeometry` options (r187 defaults).
 pub struct ExtrudeOptions {

@@ -1,10 +1,10 @@
 ///| Translation of generated WGSL to GLSL ES 3.00 and MSL 2.x (`wgsl` package),
 ///| and std140 / MSL-identical uniform block packing.
 
-import "math"
-import "materials"
+import "threep_math" as math
+import "threep_materials" as materials
 import "wgsl"
-import "textures"
+import "threep_textures" as textures
 
 ///| A program in every target language.
 pub struct CompiledProgram {

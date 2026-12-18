@@ -1,10 +1,10 @@
 import "rgbe"
-import "math"
-import "core"
-import "geometries"
-import "textures"
-import "materials"
-import "lights"
+import "threep_math" as math
+import "threep_core" as core
+import "threep_geometries" as geometries
+import "threep_textures" as textures
+import "threep_materials" as materials
+import "threep_lights" as lights
 
 ///| Offscreen rendering on the real device (Mesa llvmpipe on Linux, Metal on macOS).
 
