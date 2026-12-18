@@ -9,6 +9,8 @@ import "threep_materials" as materials
 import "threep_lights" as lights
 import "threep_renderer" as renderer
 import "threep_postprocessing" as postprocessing
+import "threep_animation" as animation
+import "threep_loaders" as loaders
 
 pub use math::Vector2
 pub use math::Vector3
@@ -78,6 +80,11 @@ pub use core::InstancedBufferAttribute
 pub use core::InstancedBufferGeometry
 pub use core::InstancedMesh
 pub use core::Instances
+pub use core::Bone
+pub use core::Skeleton
+pub use core::SkinnedMesh
+pub use core::Skin
+pub use core::BindMode
 pub use core::project
 pub use core::unproject
 
@@ -166,6 +173,22 @@ pub use postprocessing::copy_shader
 pub use postprocessing::luminosity_high_pass_shader
 pub use postprocessing::output_shader
 pub use postprocessing::fullscreen_triangle_geometry
+
+pub use animation::KeyframeTrack
+pub use animation::NumberKeyframeTrack
+pub use animation::VectorKeyframeTrack
+pub use animation::QuaternionKeyframeTrack
+pub use animation::TrackType
+pub use animation::Interpolation
+pub use animation::Ending
+pub use animation::AnimationClip
+pub use animation::AnimationMixer
+pub use animation::AnimationAction
+pub use animation::LoopMode
+pub use animation::sanitize_node_name
+
+pub use loaders::GLTFLoader
+pub use loaders::GltfResult
 
 ///| Three.js revision whose behavior ThreeP follows.
 pub let REVISION : String = "187"

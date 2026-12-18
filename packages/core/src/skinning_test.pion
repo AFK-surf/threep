@@ -1,0 +1,111 @@
+import "threep_math" as math
+import "threep_materials" as materials
+
+fn near_s(got : Double, want : Double, tol : Double, what : String) -> Unit {
+  if got.is_nan() || (got - want).abs() > tol {
+    panic("\{what}: got \{got}, want \{want}")
+  }
+}
+
+///| Two bones (the second one unit up, child of the first) under a moved skinned mesh,
+///| bound in the rest pose and then posed. Expected values: Three.js r187 for the same
+///| calls (`bind`, `normalizeSkinWeights`, `Skeleton.update`, `applyBoneTransform`,
+///| `computeBoundingBox`).
+fn two_bone_rig() -> (Object3D, Skeleton) {
+  let g = BufferGeometry::new()
+  g.set_attribute("position", BufferAttribute::float32([0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.5, 1.5, 0.0], 3))
+  g.set_attribute("skinIndex", BufferAttribute::uint16([0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0], 4))
+  g.set_attribute(
+    "skinWeight",
+    BufferAttribute::float32([1.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.3, 0.6, 0.0, 0.0], 4),
+  )
+  let m = SkinnedMesh::new(g, materials::MeshBasicMaterial::new())
+  m.set_position(0.5, -0.25, 0.1)
+  let b0 = Bone::new()
+  let b1 = Bone::new()
+  b1.set_position(0.0, 1.0, 0.0)
+  b0.add(b1)
+  m.add(b0)
+  m.update_matrix_world()
+  let sk = Skeleton::new([b0, b1])
+  m.bind(sk)
+  m.normalize_skin_weights()
+  b0.set_rotation_xyz(0.0, 0.0, 0.4)
+  b1.set_rotation_xyz(0.3, 0.0, -0.9)
+  b1.set_scale(1.0, 1.5, 1.0)
+  m.update_matrix_world()
+  sk.update()
+  (m, sk)
+}
+
+test "skeleton bone matrices, applyBoneTransform and skinned bounds match r187" {
+  let (m, sk) = two_bone_rig()
+  let want_matrices : Array[Double] = [
+    0.9210609793663025, 0.3894183337688446, 0.0, 0.0, -0.3894183337688446, 0.9210609793663025, 0.0, 0.0, 0.0, 0.0, 1.0,
+    0.0, -0.05788508430123329, -0.21444392204284668, 0.0, 1.0, 0.8639582991600037, -0.4472011923789978, -0.2314889281988144,
+    0.0, 0.7353556156158447, 1.2780163288116455, 0.27554744482040405, 0.0, 0.11508098989725113, -0.272192120552063,
+    0.9553365111351013, 0.0, -0.8844223022460938, -0.036631446331739426, -0.08644977957010269, 1.0,
+  ]
+  for i, w in want_matrices {
+    near_s(sk.bone_matrices[i].to_double(), w, 0.0, "boneMatrices[\{i}]")
+  }
+  let want : Array[Array[Double]] = [
+    [0.0, 0.0, 0.0],
+    [-0.38941834230865047, 0.9210609940028851, 0.0],
+    [0.3459372633993403, 2.1990773204854457, 0.27554745942914316],
+    [0.23229343042138617, 1.4164126339842984, 0.014686179822128012],
+  ]
+  for i, w in want {
+    let v = m.skinned_vertex_position(i)
+    near_s(v.x, w[0], 1.0e-12, "vertex \{i} x")
+    near_s(v.y, w[1], 1.0e-12, "vertex \{i} y")
+    near_s(v.z, w[2], 1.0e-12, "vertex \{i} z")
+  }
+  guard m.drawable() is Some(d) else { panic("no drawable") }
+  guard d.geometry.get_attribute("skinWeight") is Some(sw) else { panic("no weights") }
+  near_s(sw.get(3, 0), 0.3333333432674408, 0.0, "normalized weight 0")
+  near_s(sw.get(3, 1), 0.6666666865348816, 0.0, "normalized weight 1")
+  m.compute_skinned_bounding_box()
+  guard m.skin() is Some(skin) else { panic("no skin") }
+  guard skin.bounding_box is Some(bb) else { panic("no box") }
+  near_s(bb.min.x, -0.38941834230865047, 1.0e-12, "box min x")
+  near_s(bb.max.y, 2.1990773204854457, 1.0e-12, "box max y")
+  near_s(bb.max.z, 0.27554745942914316, 1.0e-12, "box max z")
+}
+
+test "nan poisoning: zero weights, zero-scale bones, out-of-range indices, no skeleton" {
+  let (m, sk) = two_bone_rig()
+  guard m.drawable() is Some(d) else { panic("no drawable") }
+  guard d.geometry.get_attribute("skinWeight") is Some(sw) else { panic("no weights") }
+  guard d.geometry.get_attribute("skinIndex") is Some(si) else { panic("no indices") }
+  for k in 0..4 {
+    sw.set(0, k, 0.0)
+  }
+  si.set(1, 1, 9.0)
+  m.normalize_skin_weights()
+  near_s(sw.get(0, 0), 1.0, 0.0, "all-zero weights become (1, 0, 0, 0)")
+  sk.bones[1].set_scale(0.0, 0.0, 0.0)
+  m.update_matrix_world()
+  sk.update()
+  for i in 0..4 {
+    let v = m.skinned_vertex_position(i)
+    if v.x.is_nan() || v.y.is_nan() || v.z.is_nan() {
+      panic("NaN at vertex \{i}")
+    }
+  }
+  // A bone at zero scale in the bind pose has a singular world matrix: its inverse
+  // must not poison the others.
+  let z = Bone::new()
+  z.set_scale(0.0, 0.0, 0.0)
+  z.update_matrix_world()
+  let s2 = Skeleton::new([z])
+  s2.update()
+  for x in s2.bone_matrices {
+    if x.to_double().is_nan() {
+      panic("NaN bone matrix")
+    }
+  }
+  let lone = SkinnedMesh::new(BufferGeometry::new(), materials::MeshBasicMaterial::new())
+  let p = lone.apply_bone_transform(0, math::Vector3::new(1.0, 2.0, 3.0))
+  near_s(p.y, 2.0, 0.0, "unbound mesh leaves points as they are")
+}

@@ -1,0 +1,8 @@
+[package]
+name = "threep_animation"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+threep_math = { workspace = true }
+threep_core = { workspace = true }

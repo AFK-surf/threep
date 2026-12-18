@@ -57,6 +57,8 @@ SCENES = [
     "14_shader_material_glsl",
     "15_unreal_bloom",
     "16_lines_sprites",
+    "17_gltf_pbr",
+    "18_gltf_skinned_anim",
 ]
 
 # Largest neighbour difference (levels) a pixel may have and still be interior.

@@ -1,0 +1,12 @@
+[package]
+name = "threep_loaders"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+threep_math = { workspace = true }
+threep_core = { workspace = true }
+threep_textures = { workspace = true }
+threep_materials = { workspace = true }
+threep_animation = { workspace = true }
+gltf = { workspace = true }

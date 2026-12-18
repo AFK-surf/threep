@@ -68,6 +68,9 @@ pub fn compile(key : ProgramKey) -> Result[CompiledProgram, String] {
     textures.push((u.role, ts, ss, "t_" + u.role))
   }
   let blocks : Array[(Int, String)] = [(slot_of("frame"), "_U_frame"), (slot_of("object"), "_U_object")]
+  if key.skinning {
+    blocks.push((slot_of("skin"), "_U_skin"))
+  }
   Ok(CompiledProgram::{
     key,
     wgsl_source: src,

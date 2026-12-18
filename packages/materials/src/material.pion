@@ -954,3 +954,38 @@ pub fn Material::get_uniform_ref(self : Material, name : String) -> Option[Unifo
     None => None
   }
 }
+
+///| `material.clone()`: a new material (own id) with every property of this one.
+///| Textures and shader sources are shared, as r187 shares them.
+pub fn Material::clone(self : Material) -> Material {
+  Material::{ ..self, id: NEXT_MATERIAL_ID.fetch_add(1), version: 0 }
+}
+
+///| `Material.prototype.copy`: the base `Material` properties of `source` (not the
+///| kind-specific ones such as color or maps).
+pub fn Material::copy_common(self : Material, source : Material) -> Unit {
+  self.name = source.name
+  self.side = source.side
+  self.blending = source.blending
+  self.opacity = source.opacity
+  self.transparent = source.transparent
+  self.alpha_test = source.alpha_test
+  self.depth_test = source.depth_test
+  self.depth_write = source.depth_write
+  self.depth_func = source.depth_func
+  self.color_write = source.color_write
+  self.visible = source.visible
+  self.tone_mapped = source.tone_mapped
+  self.premultiplied_alpha = source.premultiplied_alpha
+  self.force_single_pass = source.force_single_pass
+  self.polygon_offset = source.polygon_offset
+  self.polygon_offset_factor = source.polygon_offset_factor
+  self.polygon_offset_units = source.polygon_offset_units
+  self.vertex_colors = source.vertex_colors
+  self.blend_src = source.blend_src
+  self.blend_dst = source.blend_dst
+  self.blend_equation = source.blend_equation
+  self.blend_src_alpha = source.blend_src_alpha
+  self.blend_dst_alpha = source.blend_dst_alpha
+  self.blend_equation_alpha = source.blend_equation_alpha
+}

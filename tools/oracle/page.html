@@ -5,7 +5,7 @@
 <script type="importmap">{ "imports": { "three": "/node_modules/three/build/three.module.js", "three/examples/jsm/": "/node_modules/three/examples/jsm/" } }</script>
 <script type="module">
 import * as THREE from 'three';
-import { SIZE, SCENE_NAMES, renderScene } from '/scenes.mjs';
+import { SIZE, SCENE_NAMES, renderScene, prepare } from '/scenes.mjs';
 
 function toBase64(bytes) {
 	let s = '';
@@ -28,6 +28,7 @@ window.renderAll = (names) => {
 	}
 	return { revision: THREE.REVISION, renderer: navigator.userAgent, images: out };
 };
+await prepare();
 window.sceneNames = SCENE_NAMES;
 window.oracleReady = true;
 </script>

@@ -141,6 +141,10 @@ pub enum Kind {
   InstancedMesh(Drawable, Instances)
   ///| `Sprite`: the shared unit quad, drawn facing the camera by a `SpriteMaterial`.
   Sprite(Drawable, SpriteProps)
+  ///| `SkinnedMesh`: a mesh deformed by the bones of its skeleton on the GPU.
+  SkinnedMesh(Drawable, Skin)
+  ///| `Bone`: a joint of a `Skeleton` (an `Object3D` the skeleton reads).
+  Bone
   CameraNode(Camera)
   LightNode(Light)
 }
@@ -343,6 +347,13 @@ pub fn Object3D::update_matrix(self : Object3D) -> Unit {
 }
 
 fn after_world_update(self : Object3D) -> Unit {
+  // SkinnedMesh.updateMatrixWorld: the bind matrix inverse follows the bind mode.
+  if self.kind is SkinnedMesh(_, skin) {
+    skin.bind_matrix_inverse = match skin.bind_mode {
+      AttachedBindMode => self.matrix_world.invert()
+      DetachedBindMode => skin.bind_matrix.invert()
+    }
+  }
   if self.kind is CameraNode(cam) {
     cam.matrix_world = self.matrix_world
     // Exclude scale from the view matrix (glTF convention, `Camera.updateMatrixWorld`).
@@ -460,7 +471,7 @@ pub fn Object3D::get_object_by_name(self : Object3D, name : String) -> Option[Ob
 pub fn Object3D::drawable(self : Object3D) -> Option[Drawable] {
   match self.kind {
     Mesh(d) | Points(d) => Some(d)
-    Line(d, _) | InstancedMesh(d, _) | Sprite(d, _) => Some(d)
+    Line(d, _) | InstancedMesh(d, _) | Sprite(d, _) | SkinnedMesh(d, _) => Some(d)
     _ => None
   }
 }

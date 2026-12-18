@@ -549,7 +549,10 @@ let COMPOSITE_FRAGMENT : String =
 
 ///| `_getSeparableBlurMaterial(kernelRadius)`: Gaussian coefficients with sigma =
 ///| kernelRadius / 3, adjacent taps merged into one bilinear fetch each.
-pub fn separable_blur_material(kernel_radius : Int) -> materials::Material {
+pub fn separable_blur_material(kernel_radius_in : Int) -> materials::Material {
+  // At least the centre tap: a radius below 1 would leave no `centerWeight` and a zero
+  // sigma.
+  let kernel_radius = kernel_radius_in.max(1)
   let coefficients : Array[Double] = []
   let sigma = kernel_radius.to_double() / 3.0
   for i in 0..kernel_radius {
@@ -607,16 +610,18 @@ pub fn UnrealBloomPass::new(
   threshold~ : Double,
 ) -> UnrealBloomPass {
   let n_mips = 5
-  let mut resx = js_round(resolution.x / 2.0)
-  let mut resy = js_round(resolution.y / 2.0)
+  // Every level is at least 1x1: a zero or tiny resolution never makes a 0-sized
+  // target or an infinite `invSize`.
+  let mut resx = js_round(resolution.x / 2.0).max(1)
+  let mut resy = js_round(resolution.y / 2.0).max(1)
   let bright = bloom_target(resx, resy, "UnrealBloomPass.bright")
   let horizontal : Array[textures::RenderTarget] = []
   let vertical : Array[textures::RenderTarget] = []
   for i in 0..n_mips {
     horizontal.push(bloom_target(resx, resy, "UnrealBloomPass.h\{i}"))
     vertical.push(bloom_target(resx, resy, "UnrealBloomPass.v\{i}"))
-    resx = js_round(resx.to_double() / 2.0)
-    resy = js_round(resy.to_double() / 2.0)
+    resx = js_round(resx.to_double() / 2.0).max(1)
+    resy = js_round(resy.to_double() / 2.0).max(1)
   }
   let hp = luminosity_high_pass_shader()
   let high_pass_uniforms = hp.uniform_cells()
@@ -626,14 +631,14 @@ pub fn UnrealBloomPass::new(
   // These sizes account for the bilinear coefficient merge (three.js#31528).
   let kernel_size_array = [6, 10, 14, 18, 22]
   let blurs : Array[materials::Material] = []
-  resx = js_round(resolution.x / 2.0)
-  resy = js_round(resolution.y / 2.0)
+  resx = js_round(resolution.x / 2.0).max(1)
+  resy = js_round(resolution.y / 2.0).max(1)
   for i in 0..n_mips {
     let m = separable_blur_material(kernel_size_array[i])
     m.set_uniform("invSize", materials::UniformValue::Vec2(math::Vector2::new(1.0 / resx.to_double(), 1.0 / resy.to_double())))
     blurs.push(m)
-    resx = js_round(resx.to_double() / 2.0)
-    resy = js_round(resy.to_double() / 2.0)
+    resx = js_round(resx.to_double() / 2.0).max(1)
+    resy = js_round(resy.to_double() / 2.0).max(1)
   }
   let composite = composite_material(n_mips)
   for k in 0..5 {
@@ -763,8 +768,8 @@ impl Pass for UnrealBloomPass {
   }
 
   fn set_size(self : UnrealBloomPass, width : Int, height : Int) -> Unit {
-    let mut resx = js_round(width.to_double() / 2.0)
-    let mut resy = js_round(height.to_double() / 2.0)
+    let mut resx = js_round(width.to_double() / 2.0).max(1)
+    let mut resy = js_round(height.to_double() / 2.0).max(1)
     self.render_target_bright.set_size(resx, resy)
     for i in 0..self.n_mips {
       self.render_targets_horizontal[i].set_size(resx, resy)
@@ -773,8 +778,8 @@ impl Pass for UnrealBloomPass {
         "invSize",
         materials::UniformValue::Vec2(math::Vector2::new(1.0 / resx.to_double(), 1.0 / resy.to_double())),
       )
-      resx = js_round(resx.to_double() / 2.0)
-      resy = js_round(resy.to_double() / 2.0)
+      resx = js_round(resx.to_double() / 2.0).max(1)
+      resy = js_round(resy.to_double() / 2.0).max(1)
     }
   }
 

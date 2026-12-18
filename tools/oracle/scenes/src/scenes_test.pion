@@ -1,5 +1,5 @@
 test "every oracle scene builds" {
-  let expected_meshes = [4, 1, 2, 5, 5, 2, 4, 4, 6, 15, 5, 4, 3, 3, 11, 5, 7, 8]
+  let expected_meshes = [4, 1, 2, 5, 5, 2, 4, 4, 6, 15, 5, 4, 3, 3, 11, 5, 7, 8, 1, 1]
   for i, name in SCENE_NAMES {
     match build(name) {
       Some(s) => {

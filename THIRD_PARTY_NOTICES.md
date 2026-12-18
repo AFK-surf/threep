@@ -11,9 +11,11 @@ license follows. Ported material includes:
   `meshnormal` / `depth` programs), and the 16×16 DFG lookup table copied
   verbatim from `src/renderers/shaders/DFGLUTData.js` (`packages/shaders/src/dfg_lut.pion`).
 - `packages/math`, `packages/core`, `packages/geometries`, `packages/textures`,
-  `packages/materials`, `packages/lights`, `packages/renderer`: the algorithms of
-  the corresponding r187 classes (math types, `Object3D`, `BufferGeometry`,
-  `Raycaster`, the geometry generators, `Texture`, materials, lights,
+  `packages/materials`, `packages/lights`, `packages/animation`, `packages/loaders`,
+  `packages/renderer`: the algorithms of the corresponding r187 classes (math types,
+  `Object3D`, `BufferGeometry`, `Raycaster`, `Bone` / `Skeleton` / `SkinnedMesh`,
+  the geometry generators, `Texture`, materials, lights, `KeyframeTrack` /
+  `AnimationClip` / `AnimationAction` / `AnimationMixer`, `GLTFLoader`,
   `WebGLRenderer` / `WebGLLights` / `WebGLGeometries` / `WebGLState` behaviour).
 - `packages/geometries`: `ExtrudeGeometry`, `TubeGeometry`, `Shape` / `Path` /
   curves (`extras/core`, `extras/curves`), `ShapeUtils` and
@@ -25,6 +27,9 @@ license follows. Ported material includes:
   (`src/extras/lib/earcut.js`, mapbox/earcut 3.0.2, ISC license below).
 - `tools/oracle`: the reference renders are produced by three.js `0.187.0`
   itself (installed from npm, not redistributed in this repository).
+- `tools/oracle/scenes/assets/BoxTextured.glb` and
+  `tools/oracle/scenes/assets/RiggedSimple.glb`: Khronos glTF 2.0 Sample Assets
+  (CC BY 4.0, attribution below).
 
 ## three.js
 
@@ -75,3 +80,12 @@ OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
 TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
 ```
+
+## Khronos glTF 2.0 Sample Assets
+
+Source: https://github.com/KhronosGroup/glTF-Sample-Assets
+
+- `tools/oracle/scenes/assets/BoxTextured.glb` (`Models/BoxTextured/glTF-Binary/BoxTextured.glb`):
+  © 2017, Cesium. Licensed under the [Creative Commons Attribution 4.0 International License](https://creativecommons.org/licenses/by/4.0/legalcode) (CC BY 4.0). Includes the Cesium logo (© 2015, Cesium).
+- `tools/oracle/scenes/assets/RiggedSimple.glb` (`Models/RiggedSimple/glTF-Binary/RiggedSimple.glb`):
+  © 2017, Cesium. Licensed under the [Creative Commons Attribution 4.0 International License](https://creativecommons.org/licenses/by/4.0/legalcode) (CC BY 4.0).

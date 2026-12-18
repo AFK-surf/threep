@@ -7,7 +7,8 @@ Checks every tracked file:
   - no absolute home or machine paths (/home/<user>, /Users/<user>, /root/, C:\\Users\\);
   - no private network addresses (10/8, 172.16/12, 192.168/16) or .internal / .local / .lan hosts;
   - no C, C++, Objective-C or Swift sources (ThreeP is pure Pion);
-  - binary files only under tools/oracle/ref/ (PNG references), each at most 1 MiB;
+  - binary files only under tools/oracle/ref/ (PNG references) and
+    tools/oracle/scenes/assets/ (GLB sample assets), each at most 1 MiB;
   - text files end with a newline and carry no CR line endings.
 Exits 1 and lists every finding.
 """
@@ -23,7 +24,10 @@ HOME_PATH = re.compile(rb"(/home/[a-z_][a-z0-9_-]*/|/Users/[A-Za-z0-9._-]+/|/roo
 IPV4 = re.compile(rb"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
 HOST = re.compile(rb"\b[a-z0-9-]+(\.[a-z0-9-]+)*\.(internal|local|lan|corp)\b")
 NATIVE_EXT = (".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".m", ".mm", ".swift")
-BINARY_DIR = "tools/oracle/ref/"
+BINARY_ALLOWED = (
+    ("tools/oracle/ref/", ".png"),
+    ("tools/oracle/scenes/assets/", ".glb"),
+)
 MAX_BINARY = 1 << 20
 
 
@@ -42,8 +46,8 @@ def main():
         if path.lower().endswith(NATIVE_EXT):
             findings.append(f"{path}: native source in a pure-Pion repository")
         if b"\0" in data:
-            if not path.startswith(BINARY_DIR) or not path.endswith(".png"):
-                findings.append(f"{path}: binary file outside {BINARY_DIR}")
+            if not any(path.startswith(d) and path.endswith(ext) for d, ext in BINARY_ALLOWED):
+                findings.append(f"{path}: binary file outside allowed asset directories")
             elif len(data) > MAX_BINARY:
                 findings.append(f"{path}: {len(data)} bytes > {MAX_BINARY}")
             continue
