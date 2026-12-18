@@ -1,0 +1,14 @@
+///| Tests of the `threep` facade as a downstream package sees it (`import "threep"`
+///| only): re-exports are visible to importers, not inside the facade itself.
+
+import "threep"
+
+///| Builds the Three.js "hello cube" scene with the facade alone.
+pub fn hello_cube() -> (threep::Object3D, threep::Object3D) {
+  let scene = threep::Scene::new()
+  let cube = threep::Mesh::new(threep::BoxGeometry::new(), threep::MeshBasicMaterial::new(color=0x44aa88))
+  scene.add(cube)
+  let camera = threep::PerspectiveCamera::new(fov=75.0, aspect=1.0, near=0.1, far=5.0)
+  camera.set_position(0.0, 0.0, 2.0)
+  (scene, camera)
+}

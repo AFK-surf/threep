@@ -1,0 +1,938 @@
+///| WGSL shader generator with Three.js r187 `ShaderChunk` semantics.
+///|
+///| One WGSL module per program variant (`ProgramKey`) is generated and then
+///| translated by `wgsl` (pion-packages) to GLSL ES 3.00 and MSL 2.x. Every
+///| formula below cites the r187 chunk it was ported from; operation order is
+///| kept so float32 results match Three.js.
+///|
+///| GPU conventions (shared with the `pion-native` gpu device): clip space is
+///| top-left origin on every backend, so texture memory row 0 is `uv.y = 0`,
+///| `dpdy` grows downwards (WebGL's `dFdy` is `-dpdy`), and textures uploaded
+///| top-down with `flip_y = true` are sampled at `(u, 1 - v)`.
+
+import "materials"
+
+///| Fog variant (`USE_FOG` / `FOG_EXP2`).
+pub enum FogMode {
+  NoFog
+  LinearFog
+  Exp2Fog
+}
+
+///|
+pub fn FogMode::to_int(self : FogMode) -> Int {
+  match self {
+    NoFog => 0
+    LinearFog => 1
+    Exp2Fog => 2
+  }
+}
+
+///| Everything that changes the generated program (Three.js `WebGLPrograms.getParameters`).
+pub struct ProgramKey {
+  kind : materials::MaterialKind
+  use_map : Bool
+  map_flip_y : Bool
+  vertex_colors : Bool
+  vertex_alpha : Bool
+  flat_shading : Bool
+  double_sided : Bool
+  flip_sided : Bool
+  fog : FogMode
+  tone_mapping : materials::ToneMapping
+  srgb_output : Bool
+  alpha_test : Bool
+  opaque : Bool
+  premultiplied_alpha : Bool
+  num_dir : Int
+  num_point : Int
+  num_spot : Int
+  num_hemi : Int
+  depth_packing : materials::DepthPacking
+  ///| The object is a `Points`: every point is a screen-space sprite (whatever its
+  ///| material; `PointsMaterial` gives the size, any other material 1 pixel).
+  sprite : Bool
+  ///| `pointsUvs` (r187 WebGLPrograms): a sprite whose geometry has a `uv`
+  ///| attribute samples its map at that uv (`USE_POINTS_UV`), else at the sprite
+  ///| corner (`gl_PointCoord`).
+  points_uv : Bool
+}
+
+///| A key with every option off.
+pub fn ProgramKey::new(kind : materials::MaterialKind) -> ProgramKey {
+  ProgramKey::{
+    kind,
+    use_map: false,
+    map_flip_y: false,
+    vertex_colors: false,
+    vertex_alpha: false,
+    flat_shading: false,
+    double_sided: false,
+    flip_sided: false,
+    fog: NoFog,
+    tone_mapping: .NoToneMapping,
+    srgb_output: true,
+    alpha_test: false,
+    opaque: true,
+    premultiplied_alpha: false,
+    num_dir: 0,
+    num_point: 0,
+    num_spot: 0,
+    num_hemi: 0,
+    depth_packing: .BasicDepthPacking,
+    sprite: false,
+    points_uv: false,
+  }
+}
+
+fn b(v : Bool) -> String {
+  if v {
+    "1"
+  } else {
+    "0"
+  }
+}
+
+///| Program cache key.
+pub fn ProgramKey::cache_key(self : ProgramKey) -> String {
+  let dp = match self.depth_packing {
+    BasicDepthPacking => "b"
+    RGBADepthPacking => "r"
+  }
+  "k\{self.kind.to_int()}m\{b(self.use_map)}\{b(self.map_flip_y)}c\{b(self.vertex_colors)}\{b(self.vertex_alpha)}" +
+  "f\{b(self.flat_shading)}s\{b(self.double_sided)}\{b(self.flip_sided)}g\{self.fog.to_int()}" +
+  "t\{self.tone_mapping.to_int()}o\{b(self.srgb_output)}a\{b(self.alpha_test)}\{b(self.opaque)}\{b(self.premultiplied_alpha)}" +
+  "l\{self.num_dir}.\{self.num_point}.\{self.num_spot}.\{self.num_hemi}d\{dp}p\{b(self.sprite)}\{b(self.points_uv)}"
+}
+
+///| Maximum `vec4f` slots for light uniforms (the `lights` array of the `Frame` block).
+pub let MAX_LIGHT_VEC4 : Int = 256
+
+///| `vec4f` slots one light of each kind uses.
+pub let DIR_VEC4 : Int = 2
+
+///|
+pub let POINT_VEC4 : Int = 2
+
+///|
+pub let SPOT_VEC4 : Int = 4
+
+///|
+pub let HEMI_VEC4 : Int = 3
+
+///| The light counts that fit `MAX_LIGHT_VEC4` slots, kept in slot order (directional,
+///| point, spot, hemisphere): later lights of a kind, then later kinds, are dropped.
+///| The renderer, `pack_frame` and `generate_wgsl` all go through this one function,
+///| so the program and the uniform block always agree and never index past the array.
+pub fn fit_lights(num_dir : Int, num_point : Int, num_spot : Int, num_hemi : Int) -> (Int, Int, Int, Int) {
+  let mut left = MAX_LIGHT_VEC4
+  let take = fn(n : Int, per : Int) -> Int {
+    let k = n.max(0).min(left / per)
+    left -= k * per
+    k
+  }
+  let d = take(num_dir, DIR_VEC4)
+  let p = take(num_point, POINT_VEC4)
+  let s = take(num_spot, SPOT_VEC4)
+  let h = take(num_hemi, HEMI_VEC4)
+  (d, p, s, h)
+}
+
+///| `key` with its light counts passed through `fit_lights`.
+pub fn ProgramKey::with_fitted_lights(self : ProgramKey) -> ProgramKey {
+  let (d, p, s, h) = fit_lights(self.num_dir, self.num_point, self.num_spot, self.num_hemi)
+  ProgramKey::{ ..self, num_dir: d, num_point: p, num_spot: s, num_hemi: h }
+}
+
+///| Light slots a key needs.
+pub fn ProgramKey::light_vec4s(self : ProgramKey) -> Int {
+  self.num_dir * DIR_VEC4 + self.num_point * POINT_VEC4 + self.num_spot * SPOT_VEC4 + self.num_hemi * HEMI_VEC4
+}
+
+///| Whether the program reads the `normal` attribute.
+pub fn ProgramKey::needs_normal(self : ProgramKey) -> Bool {
+  match self.kind {
+    Normal | Lambert | Phong | Standard => !self.flat_shading
+    _ => false
+  }
+}
+
+///| Whether the program reads the `uv` attribute (sprites without `points_uv`
+///| take their map coordinates from the sprite corner, like `gl_PointCoord`).
+pub fn ProgramKey::needs_uv(self : ProgramKey) -> Bool {
+  self.use_map && (!self.sprite || self.points_uv)
+}
+
+///| Whether the program reads the `color` attribute.
+pub fn ProgramKey::needs_color(self : ProgramKey) -> Bool {
+  self.vertex_colors && !self.kind_is_unshaded_special()
+}
+
+fn ProgramKey::kind_is_unshaded_special(self : ProgramKey) -> Bool {
+  match self.kind {
+    Normal | Depth => true
+    _ => false
+  }
+}
+
+fn ProgramKey::is_lit(self : ProgramKey) -> Bool {
+  self.kind.is_lit()
+}
+
+fn ProgramKey::needs_view_position(self : ProgramKey) -> Bool {
+  match self.kind {
+    Lambert | Phong | Standard => true
+    Normal => self.flat_shading
+    _ => false
+  }
+}
+
+fn ProgramKey::uses_fog(self : ProgramKey) -> Bool {
+  match self.kind {
+    Normal | Depth => false
+    _ =>
+    match self.fog {
+      NoFog => false
+      _ => true
+    }
+  }
+}
+
+///| Vertex attribute locations.
+pub let LOC_POSITION : Int = 0
+
+///|
+pub let LOC_NORMAL : Int = 1
+
+///|
+pub let LOC_UV : Int = 2
+
+///|
+pub let LOC_COLOR : Int = 3
+
+///| Point sprite corner in `[-1, 1]^2` (points only).
+pub let LOC_CORNER : Int = 4
+
+///| Bindings: frame uniforms, object uniforms, map texture + sampler, DFG LUT texture + sampler.
+pub let BIND_FRAME : Int = 0
+
+///|
+pub let BIND_OBJECT : Int = 1
+
+///|
+pub let BIND_MAP : Int = 2
+
+///|
+pub let BIND_MAP_SAMPLER : Int = 3
+
+///|
+pub let BIND_DFG : Int = 4
+
+///|
+pub let BIND_DFG_SAMPLER : Int = 5
+
+///| Float offset of the `lights` array in the frame uniform block.
+pub let FRAME_LIGHTS_OFFSET : Int = 52
+
+///| Floats in the frame uniform block.
+pub let FRAME_FLOATS : Int = 52 + 256 * 4
+
+///| Floats in the object uniform block.
+pub let OBJECT_FLOATS : Int = 64
+
+let COMMON : String =
+#|const PI : f32 = 3.141592653589793;
+#|const RECIPROCAL_PI : f32 = 0.3183098861837907;
+#|const EPSILON : f32 = 1e-6;
+#|
+#|struct Frame {
+#|  projection : mat4x4f,
+#|  view : mat4x4f,
+#|  flags : vec4f,
+#|  fog_color : vec4f,
+#|  fog_params : vec4f,
+#|  ambient : vec4f,
+#|  viewport : vec4f,
+#|  lights : array<vec4f, 256>,
+#|};
+#|
+#|struct Object {
+#|  model_view : mat4x4f,
+#|  normal_matrix : mat4x4f,
+#|  map_transform : mat4x4f,
+#|  diffuse : vec4f,
+#|  emissive : vec4f,
+#|  specular : vec4f,
+#|  params : vec4f,
+#|};
+#|
+#|@group(0) @binding(0) var<uniform> frame : Frame;
+#|@group(0) @binding(1) var<uniform> object : Object;
+#|
+#|// normalize() of a zero vector is NaN; degenerate input (zero normals, a light at
+#|// the shaded point, opposite light and view directions) yields a zero vector.
+#|fn safe_normalize(v : vec3f) -> vec3f {
+#|  if (dot(v, v) > 0.0) {
+#|    return normalize(v);
+#|  }
+#|  return vec3f(0.0);
+#|}
+#|// GLSL / WGSL smoothstep is undefined for edge0 >= edge1 (e.g. penumbra = 0 or
+#|// fog near = far): equal edges become a step at the edge.
+#|fn safe_smoothstep(edge0 : f32, edge1 : f32, x : f32) -> f32 {
+#|  if (edge0 == edge1) {
+#|    return select(0.0, 1.0, x >= edge0);
+#|  }
+#|  return smoothstep(edge0, edge1, x);
+#|}
+#|
+let LIGHT_FNS : String =
+#|// common: BRDF_Lambert, F_Schlick
+#|fn BRDF_Lambert(diffuse_color : vec3f) -> vec3f {
+#|  return RECIPROCAL_PI * diffuse_color;
+#|}
+#|fn F_Schlick(f0 : vec3f, f90 : f32, dot_vh : f32) -> vec3f {
+#|  let fresnel = exp2((-5.55473 * dot_vh - 6.98316) * dot_vh);
+#|  return f0 * (1.0 - fresnel) + (f90 * fresnel);
+#|}
+#|// lights_pars_begin
+#|fn getDistanceAttenuation(light_distance : f32, cutoff_distance : f32, decay_exponent : f32) -> f32 {
+#|  var distance_falloff = 1.0 / max(pow(light_distance, decay_exponent), 0.01);
+#|  if (cutoff_distance > 0.0) {
+#|    let t = saturate(1.0 - pow4(light_distance / cutoff_distance));
+#|    distance_falloff = distance_falloff * (t * t);
+#|  }
+#|  return distance_falloff;
+#|}
+#|fn pow4(x : f32) -> f32 {
+#|  let x2 = x * x;
+#|  return x2 * x2;
+#|}
+#|fn getSpotAttenuation(cone_cosine : f32, penumbra_cosine : f32, angle_cosine : f32) -> f32 {
+#|  return safe_smoothstep(cone_cosine, penumbra_cosine, angle_cosine);
+#|}
+#|fn getHemisphereLightIrradiance(direction : vec3f, sky : vec3f, ground : vec3f, normal : vec3f) -> vec3f {
+#|  let dot_nl = dot(normal, direction);
+#|  let hemi_diffuse_weight = 0.5 * dot_nl + 0.5;
+#|  return mix(ground, sky, hemi_diffuse_weight);
+#|}
+#|
+
+let BLINN_PHONG_FNS : String =
+#|// bsdfs
+#|fn D_BlinnPhong(shininess : f32, dot_nh : f32) -> f32 {
+#|  return RECIPROCAL_PI * (shininess * 0.5 + 1.0) * pow(dot_nh, shininess);
+#|}
+#|fn BRDF_BlinnPhong(light_dir : vec3f, view_dir : vec3f, normal : vec3f, specular_color : vec3f, shininess : f32) -> vec3f {
+#|  let half_dir = safe_normalize(light_dir + view_dir);
+#|  let dot_nh = saturate(dot(normal, half_dir));
+#|  let dot_vh = saturate(dot(view_dir, half_dir));
+#|  let F = F_Schlick(specular_color, 1.0, dot_vh);
+#|  let G = 0.25;
+#|  let D = D_BlinnPhong(shininess, dot_nh);
+#|  return F * (G * D);
+#|}
+#|
+
+let PHYSICAL_FNS : String =
+#|// lights_physical_pars_fragment
+#|fn V_GGX_SmithCorrelated(alpha : f32, dot_nl : f32, dot_nv : f32) -> f32 {
+#|  let a2 = alpha * alpha;
+#|  let gv = dot_nl * sqrt(a2 + (1.0 - a2) * (dot_nv * dot_nv));
+#|  let gl = dot_nv * sqrt(a2 + (1.0 - a2) * (dot_nl * dot_nl));
+#|  return 0.5 / max(gv + gl, EPSILON);
+#|}
+#|fn D_GGX(alpha : f32, dot_nh : f32) -> f32 {
+#|  let a2 = alpha * alpha;
+#|  let denom = (dot_nh * dot_nh) * (a2 - 1.0) + 1.0;
+#|  return RECIPROCAL_PI * a2 / (denom * denom);
+#|}
+#|fn BRDF_GGX(light_dir : vec3f, view_dir : vec3f, normal : vec3f, f0 : vec3f, f90 : f32, roughness_in : f32) -> vec3f {
+#|  let roughness = max(roughness_in, 0.045);
+#|  let alpha = roughness * roughness;
+#|  let half_dir = safe_normalize(light_dir + view_dir);
+#|  let dot_nl = saturate(dot(normal, light_dir));
+#|  let dot_nv = saturate(dot(normal, view_dir));
+#|  let dot_nh = saturate(dot(normal, half_dir));
+#|  let dot_vh = saturate(dot(view_dir, half_dir));
+#|  let F = F_Schlick(f0, f90, dot_vh);
+#|  let V = V_GGX_SmithCorrelated(alpha, dot_nl, dot_nv);
+#|  let D = D_GGX(alpha, dot_nh);
+#|  return F * (V * D);
+#|}
+#|
+
+let TONE_FNS : String =
+#|// tonemapping_pars_fragment
+#|fn LinearToneMapping(color : vec3f, exposure : f32) -> vec3f {
+#|  return saturate(exposure * color);
+#|}
+#|fn ReinhardToneMapping(color_in : vec3f, exposure : f32) -> vec3f {
+#|  let color = color_in * exposure;
+#|  return saturate(color / (vec3f(1.0) + color));
+#|}
+#|fn CineonToneMapping(color_in : vec3f, exposure : f32) -> vec3f {
+#|  var color = color_in * exposure;
+#|  color = max(vec3f(0.0), color - 0.004);
+#|  return pow((color * (6.2 * color + 0.5)) / (color * (6.2 * color + 1.7) + 0.06), vec3f(2.2));
+#|}
+#|fn RRTAndODTFit(v : vec3f) -> vec3f {
+#|  let a = v * (v + 0.0245786) - 0.000090537;
+#|  let b = v * (0.983729 * v + 0.4329510) + 0.238081;
+#|  return a / b;
+#|}
+#|fn ACESFilmicToneMapping(color_in : vec3f, exposure : f32) -> vec3f {
+#|  let ACESInputMat = mat3x3f(
+#|    vec3f(0.59719, 0.07600, 0.02840),
+#|    vec3f(0.35458, 0.90834, 0.13383),
+#|    vec3f(0.04823, 0.01566, 0.83777));
+#|  let ACESOutputMat = mat3x3f(
+#|    vec3f(1.60475, -0.10208, -0.00327),
+#|    vec3f(-0.53108, 1.10813, -0.07276),
+#|    vec3f(-0.07367, -0.00605, 1.07602));
+#|  var color = color_in * (exposure / 0.6);
+#|  color = ACESInputMat * color;
+#|  color = RRTAndODTFit(color);
+#|  color = ACESOutputMat * color;
+#|  return saturate(color);
+#|}
+#|fn agxDefaultContrastApprox(x : vec3f) -> vec3f {
+#|  let x2 = x * x;
+#|  let x4 = x2 * x2;
+#|  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+#|}
+#|fn AgXToneMapping(color_in : vec3f, exposure : f32) -> vec3f {
+#|  let LINEAR_REC2020_TO_LINEAR_SRGB = mat3x3f(
+#|    vec3f(1.6605, -0.1246, -0.0182),
+#|    vec3f(-0.5876, 1.1329, -0.1006),
+#|    vec3f(-0.0728, -0.0083, 1.1187));
+#|  let LINEAR_SRGB_TO_LINEAR_REC2020 = mat3x3f(
+#|    vec3f(0.6274, 0.0691, 0.0164),
+#|    vec3f(0.3293, 0.9195, 0.0880),
+#|    vec3f(0.0433, 0.0113, 0.8956));
+#|  let AgXInsetMatrix = mat3x3f(
+#|    vec3f(0.856627153315983, 0.137318972929847, 0.11189821299995),
+#|    vec3f(0.0951212405381588, 0.761241990602591, 0.0767994186031903),
+#|    vec3f(0.0482516061458583, 0.101439036467562, 0.811302368396859));
+#|  let AgXOutsetMatrix = mat3x3f(
+#|    vec3f(1.1271005818144368, -0.1413297634984383, -0.14132976349843826),
+#|    vec3f(-0.11060664309660323, 1.157823702216272, -0.11060664309660294),
+#|    vec3f(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405));
+#|  let AgxMinEv = -12.47393;
+#|  let AgxMaxEv = 4.026069;
+#|  var color = color_in * exposure;
+#|  color = LINEAR_SRGB_TO_LINEAR_REC2020 * color;
+#|  color = AgXInsetMatrix * color;
+#|  color = max(color, vec3f(1e-10));
+#|  color = log2(color);
+#|  color = (color - AgxMinEv) / (AgxMaxEv - AgxMinEv);
+#|  color = clamp(color, vec3f(0.0), vec3f(1.0));
+#|  color = agxDefaultContrastApprox(color);
+#|  color = AgXOutsetMatrix * color;
+#|  color = pow(max(vec3f(0.0), color), vec3f(2.2));
+#|  color = LINEAR_REC2020_TO_LINEAR_SRGB * color;
+#|  color = clamp(color, vec3f(0.0), vec3f(1.0));
+#|  return color;
+#|}
+#|fn NeutralToneMapping(color_in : vec3f, exposure : f32) -> vec3f {
+#|  let StartCompression = 0.8 - 0.04;
+#|  let Desaturation = 0.15;
+#|  var color = color_in * exposure;
+#|  let x = min(color.r, min(color.g, color.b));
+#|  var offset = 0.04;
+#|  if (x < 0.08) {
+#|    offset = x - 6.25 * x * x;
+#|  }
+#|  color = color - offset;
+#|  let peak = max(color.r, max(color.g, color.b));
+#|  if (peak < StartCompression) {
+#|    return color;
+#|  }
+#|  let d = 1.0 - StartCompression;
+#|  let newPeak = 1.0 - d * d / (peak + d - StartCompression);
+#|  color = color * (newPeak / peak);
+#|  let g = 1.0 - 1.0 / (Desaturation * (peak - newPeak) + 1.0);
+#|  return mix(color, vec3f(newPeak), g);
+#|}
+#|
+
+let COLORSPACE_FNS : String =
+#|// colorspace_pars_fragment
+#|fn sRGBTransferOETF(value : vec4f) -> vec4f {
+#|  let c = value.rgb;
+#|  return vec4f(select(pow(c, vec3f(0.41666)) * 1.055 - vec3f(0.055), c * 12.92, c <= vec3f(0.0031308)), value.a);
+#|}
+#|
+
+let PACKING_FNS : String =
+#|// packing: packDepthToRGBA
+#|fn packDepthToRGBA(v : f32) -> vec4f {
+#|  if (v <= 0.0) {
+#|    return vec4f(0.0, 0.0, 0.0, 0.0);
+#|  }
+#|  if (v >= 1.0) {
+#|    return vec4f(1.0, 1.0, 1.0, 1.0);
+#|  }
+#|  let PackUpscale = 256.0 / 255.0;
+#|  let ShiftRight8 = 1.0 / 256.0;
+#|  let Inv255 = 1.0 / 255.0;
+#|  let va = v * (256.0 * 256.0 * 256.0);
+#|  var vuf = floor(va);
+#|  let af = va - vuf;
+#|  let vb = vuf * ShiftRight8;
+#|  vuf = floor(vb);
+#|  let bf = vb - vuf;
+#|  let vg = vuf * ShiftRight8;
+#|  vuf = floor(vg);
+#|  let gf = vg - vuf;
+#|  return vec4f(vuf * Inv255, gf * PackUpscale, bf * PackUpscale, af);
+#|}
+#|
+
+fn f(x : Int) -> String {
+  x.to_string()
+}
+
+///| Generates the WGSL module (entry points `vs_main` and `fs_main`) for `key`.
+pub fn generate_wgsl(key_in : ProgramKey) -> String {
+  let key = key_in.with_fitted_lights()
+  let sb = StringBuilder::new()
+  let w = fn(s : String) { sb.write_string(s) }
+  w(COMMON)
+  let lit = key.is_lit()
+  let use_fog = key.uses_fog()
+  let use_color = key.needs_color()
+  let use_normal_attr = key.needs_normal()
+  let view_pos = key.needs_view_position()
+  let is_depth = match key.kind {
+    Depth => true
+    _ => false
+  }
+  let is_standard = match key.kind {
+    Standard => true
+    _ => false
+  }
+  let is_phong = match key.kind {
+    Phong => true
+    _ => false
+  }
+  let is_normal = match key.kind {
+    Normal => true
+    _ => false
+  }
+  let is_lambert = match key.kind {
+    Lambert => true
+    _ => false
+  }
+  let varying_normal = (lit || is_normal) && !key.flat_shading
+  if key.use_map {
+    w("@group(0) @binding(2) var t_map : texture_2d<f32>;\n")
+    w("@group(0) @binding(3) var s_map : sampler;\n")
+  }
+  if is_standard {
+    w("@group(0) @binding(4) var t_dfg : texture_2d<f32>;\n")
+    w("@group(0) @binding(5) var s_dfg : sampler;\n")
+  }
+  w("\n")
+  // Vertex input / output.
+  w("struct VsIn {\n  @location(0) position : vec3f,\n")
+  if use_normal_attr {
+    w("  @location(1) normal : vec3f,\n")
+  }
+  if key.needs_uv() {
+    w("  @location(2) uv : vec2f,\n")
+  }
+  if use_color {
+    if key.vertex_alpha {
+      w("  @location(3) color : vec4f,\n")
+    } else {
+      w("  @location(3) color : vec3f,\n")
+    }
+  }
+  if key.sprite {
+    w("  @location(4) corner : vec2f,\n")
+  }
+  w("};\n\n")
+  w("struct VsOut {\n  @builtin(position) position : vec4f,\n")
+  let mut loc = 0
+  let mut loc_view = -1
+  let mut loc_normal = -1
+  let mut loc_uv = -1
+  let mut loc_color = -1
+  let mut loc_fog = -1
+  let mut loc_zw = -1
+  if view_pos {
+    loc_view = loc
+    w("  @location(\{f(loc)}) v_view_position : vec3f,\n")
+    loc += 1
+  }
+  if varying_normal {
+    loc_normal = loc
+    w("  @location(\{f(loc)}) v_normal : vec3f,\n")
+    loc += 1
+  }
+  if key.use_map {
+    loc_uv = loc
+    w("  @location(\{f(loc)}) v_map_uv : vec2f,\n")
+    loc += 1
+  }
+  if use_color {
+    loc_color = loc
+    w("  @location(\{f(loc)}) v_color : vec4f,\n")
+    loc += 1
+  }
+  if use_fog {
+    loc_fog = loc
+    w("  @location(\{f(loc)}) v_fog_depth : f32,\n")
+    loc += 1
+  }
+  if is_depth {
+    loc_zw = loc
+    w("  @location(\{f(loc)}) v_high_precision_zw : vec2f,\n")
+    loc += 1
+  }
+  w("};\n\n")
+  let _ = (loc_view, loc_normal, loc_uv, loc_color, loc_fog, loc_zw)
+  // ---- vertex shader ----
+  w("@vertex\nfn vs_main(i : VsIn) -> VsOut {\n  var o : VsOut;\n")
+  if key.use_map {
+    // uv_vertex: vMapUv = ( mapTransform * vec3( MAP_UV, 1 ) ).xy
+    w("  let map_transform = mat3x3f(object.map_transform[0].xyz, object.map_transform[1].xyz, object.map_transform[2].xyz);\n")
+    if key.sprite && !key.points_uv {
+      // map_particle_fragment: uv = uvTransform * (gl_PointCoord.x, 1 - gl_PointCoord.y, 1),
+      // gl_PointCoord running from the sprite's top-left corner.
+      w("  o.v_map_uv = (map_transform * vec3f(i.corner * 0.5 + 0.5, 1.0)).xy;\n")
+    } else {
+      w("  o.v_map_uv = (map_transform * vec3f(i.uv, 1.0)).xy;\n")
+    }
+  }
+  if use_color {
+    // color_vertex
+    w("  var v_color = vec4f(1.0);\n")
+    if key.vertex_alpha {
+      w("  v_color = v_color * i.color;\n")
+    } else {
+      w("  v_color = vec4f(v_color.rgb * i.color, v_color.a);\n")
+    }
+    w("  o.v_color = v_color;\n")
+  }
+  if varying_normal {
+    // beginnormal_vertex / defaultnormal_vertex / normal_vertex
+    w("  let object_normal = i.normal;\n")
+    w("  let normal_matrix = mat3x3f(object.normal_matrix[0].xyz, object.normal_matrix[1].xyz, object.normal_matrix[2].xyz);\n")
+    w("  var transformed_normal = normal_matrix * object_normal;\n")
+    if key.flip_sided {
+      w("  transformed_normal = -transformed_normal;\n")
+    }
+    w("  o.v_normal = safe_normalize(transformed_normal);\n")
+  }
+  // begin_vertex / project_vertex
+  w("  let transformed = i.position;\n")
+  w("  var mv_position = vec4f(transformed, 1.0);\n")
+  w("  mv_position = object.model_view * mv_position;\n")
+  w("  o.position = frame.projection * mv_position;\n")
+  if key.sprite {
+    // points_vert: gl_PointSize = size (x pixel ratio), times scale / -mvPosition.z with
+    // sizeAttenuation under a perspective projection. The sprite is expanded here, a
+    // square of that many pixels around the projected point (no point primitives:
+    // neither WGSL nor Metal without [[point_size]] can size them).
+    w("  var point_size = object.params.w;\n")
+    w("  if (object.emissive.w > 0.5 && frame.flags.x < 0.5) {\n    point_size = point_size * (frame.viewport.z / -mv_position.z);\n  }\n")
+    w("  o.position = vec4f(o.position.xy + i.corner * (point_size / frame.viewport.xy) * o.position.w, o.position.zw);\n")
+  }
+  if view_pos {
+    w("  o.v_view_position = -mv_position.xyz;\n")
+  }
+  if use_fog {
+    // fog_vertex
+    w("  o.v_fog_depth = -mv_position.z;\n")
+  }
+  if is_depth {
+    w("  o.v_high_precision_zw = o.position.zw;\n")
+  }
+  w("  return o;\n}\n\n")
+  // ---- fragment helpers ----
+  if lit {
+    w(LIGHT_FNS)
+  }
+  if is_phong {
+    w(BLINN_PHONG_FNS)
+  }
+  if is_standard {
+    w(PHYSICAL_FNS)
+  }
+  match key.tone_mapping {
+    NoToneMapping => ()
+    _ => w(TONE_FNS)
+  }
+  if key.srgb_output {
+    w(COLORSPACE_FNS)
+  }
+  if is_depth {
+    w(PACKING_FNS)
+  }
+  // ---- fragment shader ----
+  if key.double_sided || key.flat_shading || is_standard {
+    w("@fragment\nfn fs_main(@builtin(front_facing) front_facing : bool, i : VsOut) -> @location(0) vec4f {\n")
+  } else {
+    w("@fragment\nfn fs_main(i : VsOut) -> @location(0) vec4f {\n")
+  }
+  let opacity = "object.diffuse.a"
+  match key.kind {
+    Normal => w("  var diffuse_color = vec4f(0.0, 0.0, 0.0, \{opacity});\n")
+    Depth => w("  var diffuse_color = vec4f(1.0, 1.0, 1.0, \{opacity});\n")
+    _ => w("  var diffuse_color = vec4f(object.diffuse.rgb, \{opacity});\n")
+  }
+  if lit {
+    w("  var direct_diffuse = vec3f(0.0);\n  var direct_specular = vec3f(0.0);\n")
+    w("  var indirect_diffuse = vec3f(0.0);\n")
+    w("  let total_emissive_radiance = object.emissive.rgb;\n")
+  }
+  if key.use_map {
+    // map_fragment
+    if key.map_flip_y {
+      w("  let sampled_diffuse_color = textureSample(t_map, s_map, vec2f(i.v_map_uv.x, 1.0 - i.v_map_uv.y));\n")
+    } else {
+      w("  let sampled_diffuse_color = textureSample(t_map, s_map, i.v_map_uv);\n")
+    }
+    w("  diffuse_color = diffuse_color * sampled_diffuse_color;\n")
+  }
+  if use_color {
+    // color_fragment
+    w("  diffuse_color = diffuse_color * i.v_color;\n")
+  }
+  if key.alpha_test {
+    // alphatest_fragment
+    w("  if (diffuse_color.a < object.params.z) {\n    discard;\n  }\n")
+  }
+  if lit || is_normal {
+    // normal_fragment_begin
+    w("  var face_direction = -1.0;\n")
+    if key.double_sided || key.flat_shading || is_standard {
+      w("  if (front_facing) {\n    face_direction = 1.0;\n  }\n")
+    }
+    if key.flat_shading {
+      // WebGL dFdy points up; ours points down.
+      w("  let fdx = dpdx(i.v_view_position);\n  let fdy = -dpdy(i.v_view_position);\n")
+      w("  var normal = safe_normalize(cross(fdx, fdy));\n")
+    } else {
+      w("  var normal = safe_normalize(i.v_normal);\n")
+      if key.double_sided {
+        w("  normal = normal * face_direction;\n")
+      }
+    }
+    w("  let non_perturbed_normal = normal;\n")
+  }
+  if is_normal {
+    w("  var frag = vec4f(safe_normalize(normal) * 0.5 + 0.5, diffuse_color.a);\n")
+    if key.opaque {
+      w("  frag.a = 1.0;\n")
+    }
+    w("  return frag;\n}\n")
+    return sb.to_string()
+  }
+  if is_depth {
+    // depth.glsl.js: fragCoordZ in WebGL [0, 1] window depth for either clip convention.
+    w("  var frag_coord_z = 0.5 * i.v_high_precision_zw[0] / i.v_high_precision_zw[1] + 0.5;\n")
+    w("  if (frame.flags.z > 0.5) {\n    frag_coord_z = i.v_high_precision_zw[0] / i.v_high_precision_zw[1];\n  }\n")
+    match key.depth_packing {
+      BasicDepthPacking => w("  return vec4f(vec3f(1.0 - frag_coord_z), \{opacity});\n}\n")
+      RGBADepthPacking => w("  return packDepthToRGBA(frag_coord_z);\n}\n")
+    }
+    return sb.to_string()
+  }
+  if lit {
+    // Material setup.
+    if is_lambert {
+      // lights_lambert_fragment (specularStrength = 1.0)
+      w("  let material_diffuse_color = diffuse_color.rgb;\n")
+    }
+    if is_phong {
+      // lights_phong_fragment
+      w("  let material_diffuse_color = diffuse_color.rgb;\n")
+      w("  let material_specular_color = object.specular.rgb;\n")
+      w("  let material_specular_shininess = object.specular.w;\n")
+    }
+    if is_standard {
+      // roughnessmap_fragment, metalnessmap_fragment, lights_physical_fragment
+      w("  let roughness_factor = object.params.x;\n  let metalness_factor = object.params.y;\n")
+      w("  let material_diffuse_color = diffuse_color.rgb;\n")
+      w("  let material_diffuse_contribution = diffuse_color.rgb * (1.0 - metalness_factor);\n")
+      w("  let dxy = max(abs(dpdx(non_perturbed_normal)), abs(dpdy(non_perturbed_normal)));\n")
+      w("  let geometry_roughness = max(max(dxy.x, dxy.y), dxy.z);\n")
+      w("  var material_roughness = max(roughness_factor, 0.045);\n")
+      w("  material_roughness = material_roughness + geometry_roughness;\n")
+      w("  material_roughness = min(material_roughness, 1.0);\n")
+      w("  let material_specular_color = vec3f(0.04);\n")
+      w("  let material_specular_color_blended = mix(material_specular_color, diffuse_color.rgb, metalness_factor);\n")
+      w("  let material_specular_f90 = 1.0;\n")
+    }
+    // lights_fragment_begin
+    w("  let geometry_position = -i.v_view_position;\n")
+    w("  let geometry_normal = normal;\n")
+    w("  var geometry_view_dir = safe_normalize(i.v_view_position);\n")
+    w("  if (frame.flags.x > 0.5) {\n    geometry_view_dir = vec3f(0.0, 0.0, 1.0);\n  }\n")
+    let direct = key.num_dir + key.num_point + key.num_spot
+    if is_standard {
+      w("  let dot_nv_ms = saturate(dot(geometry_normal, geometry_view_dir));\n")
+      w("  let material_dfg = textureSample(t_dfg, s_dfg, vec2f(material_roughness, dot_nv_ms)).rg;\n")
+      if direct > 0 {
+        w("  let ess_ms = material_dfg.x + material_dfg.y;\n")
+        w("  let multi_scattering_compensation = 1.0 + material_specular_color_blended * (1.0 / ess_ms - 1.0);\n")
+      }
+    }
+    // Light slot offsets: directional, point, spot, hemisphere.
+    let dir_base = 0
+    let point_base = dir_base + key.num_dir * DIR_VEC4
+    let spot_base = point_base + key.num_point * POINT_VEC4
+    let hemi_base = spot_base + key.num_spot * SPOT_VEC4
+    let re_direct = fn(color : String, dir : String) {
+      // RE_Direct_*
+      w("    {\n")
+      w("      let light_color = \{color};\n      let light_direction = \{dir};\n")
+      w("      let dot_nl = saturate(dot(geometry_normal, light_direction));\n")
+      w("      let irradiance = dot_nl * light_color;\n")
+      match key.kind {
+        Lambert => w("      direct_diffuse = direct_diffuse + irradiance * BRDF_Lambert(material_diffuse_color);\n")
+        Phong => {
+          w("      direct_diffuse = direct_diffuse + irradiance * BRDF_Lambert(material_diffuse_color);\n")
+          w(
+            "      direct_specular = direct_specular + irradiance * BRDF_BlinnPhong(light_direction, geometry_view_dir, geometry_normal, material_specular_color, material_specular_shininess) * 1.0;\n",
+          )
+        }
+        _ => {
+          w(
+            "      let specular_brdf = BRDF_GGX(light_direction, geometry_view_dir, geometry_normal, material_specular_color_blended, material_specular_f90, material_roughness);\n",
+          )
+          w("      direct_specular = direct_specular + irradiance * specular_brdf * multi_scattering_compensation;\n")
+          w("      let half_dir = safe_normalize(light_direction + geometry_view_dir);\n")
+          w("      let dot_vh = saturate(dot(geometry_view_dir, half_dir));\n")
+          w("      let F = F_Schlick(material_specular_color, material_specular_f90, dot_vh);\n")
+          w("      let diffuse_brdf = BRDF_Lambert(material_diffuse_contribution);\n")
+          w("      direct_diffuse = direct_diffuse + irradiance * diffuse_brdf * (1.0 - F);\n")
+        }
+      }
+      w("    }\n")
+    }
+    // Point lights (getPointLightInfo).
+    for k in 0..key.num_point {
+      let o = point_base + k * POINT_VEC4
+      w("  {\n")
+      w("    let l_position = frame.lights[\{f(o)}].xyz;\n    let l_distance = frame.lights[\{f(o)}].w;\n")
+      w("    let l_color = frame.lights[\{f(o + 1)}].xyz;\n    let l_decay = frame.lights[\{f(o + 1)}].w;\n")
+      w("    let l_vector = l_position - geometry_position;\n")
+      w("    let l_dir = safe_normalize(l_vector);\n")
+      w("    let light_distance = length(l_vector);\n")
+      w("    var lc = l_color;\n")
+      w("    lc = lc * getDistanceAttenuation(light_distance, l_distance, l_decay);\n")
+      re_direct("lc", "l_dir")
+      w("  }\n")
+    }
+    // Spot lights (getSpotLightInfo).
+    for k in 0..key.num_spot {
+      let o = spot_base + k * SPOT_VEC4
+      w("  {\n")
+      w("    let l_position = frame.lights[\{f(o)}].xyz;\n    let l_distance = frame.lights[\{f(o)}].w;\n")
+      w("    let l_direction = frame.lights[\{f(o + 1)}].xyz;\n    let l_decay = frame.lights[\{f(o + 1)}].w;\n")
+      w("    let l_color = frame.lights[\{f(o + 2)}].xyz;\n    let l_cone_cos = frame.lights[\{f(o + 2)}].w;\n")
+      w("    let l_penumbra_cos = frame.lights[\{f(o + 3)}].x;\n")
+      w("    let l_vector = l_position - geometry_position;\n")
+      w("    let l_dir = safe_normalize(l_vector);\n")
+      w("    let angle_cos = dot(l_dir, l_direction);\n")
+      w("    let spot_attenuation = getSpotAttenuation(l_cone_cos, l_penumbra_cos, angle_cos);\n")
+      w("    var lc = vec3f(0.0);\n")
+      w("    if (spot_attenuation > 0.0) {\n")
+      w("      let light_distance = length(l_vector);\n")
+      w("      lc = l_color * spot_attenuation;\n")
+      w("      lc = lc * getDistanceAttenuation(light_distance, l_distance, l_decay);\n")
+      w("    }\n")
+      re_direct("lc", "l_dir")
+      w("  }\n")
+    }
+    // Directional lights (getDirectionalLightInfo).
+    for k in 0..key.num_dir {
+      let o = dir_base + k * DIR_VEC4
+      w("  {\n")
+      re_direct("frame.lights[\{f(o + 1)}].xyz", "frame.lights[\{f(o)}].xyz")
+      w("  }\n")
+    }
+    // Indirect diffuse: ambient + hemisphere lights (lights_fragment_begin / _end).
+    w("  var irradiance = frame.ambient.rgb;\n")
+    for k in 0..key.num_hemi {
+      let o = hemi_base + k * HEMI_VEC4
+      w(
+        "  irradiance = irradiance + getHemisphereLightIrradiance(frame.lights[\{f(o)}].xyz, frame.lights[\{f(o + 1)}].xyz, frame.lights[\{f(o + 2)}].xyz, geometry_normal);\n",
+      )
+    }
+    if is_standard {
+      // RE_IndirectDiffuse_Physical with computeMultiscattering.
+      w("  let fr = material_specular_color;\n")
+      w("  let fss_ess = fr * material_dfg.x + material_specular_f90 * material_dfg.y;\n")
+      w("  let ess = material_dfg.x + material_dfg.y;\n")
+      w("  let ems = 1.0 - ess;\n")
+      w("  let favg = fr + (1.0 - fr) * 0.047619;\n")
+      w("  let fms = fss_ess * favg / (1.0 - ems * favg);\n")
+      w("  let single_scattering = fss_ess;\n")
+      w("  let multi_scattering = fms * ems;\n")
+      w(
+        "  indirect_diffuse = indirect_diffuse + irradiance * BRDF_Lambert(material_diffuse_contribution) * (1.0 - single_scattering - multi_scattering);\n",
+      )
+      w("  let outgoing_light = (direct_diffuse + indirect_diffuse) + (direct_specular + vec3f(0.0)) + total_emissive_radiance;\n")
+    } else {
+      // LAMBERT / PHONG: irradiance += iblIrradiance (0); RE_IndirectDiffuse_*.
+      w("  indirect_diffuse = indirect_diffuse + irradiance * BRDF_Lambert(material_diffuse_color);\n")
+      if is_phong {
+        w(
+          "  let outgoing_light = direct_diffuse + indirect_diffuse + direct_specular + vec3f(0.0) + total_emissive_radiance;\n",
+        )
+      } else {
+        w("  let outgoing_light = direct_diffuse + indirect_diffuse + total_emissive_radiance;\n")
+      }
+    }
+  } else {
+    // meshbasic: indirectDiffuse = vec3(1.0) * diffuseColor.rgb
+    w("  var indirect_diffuse = vec3f(0.0);\n")
+    w("  indirect_diffuse = indirect_diffuse + vec3f(1.0);\n")
+    w("  indirect_diffuse = indirect_diffuse * diffuse_color.rgb;\n")
+    w("  let outgoing_light = indirect_diffuse;\n")
+  }
+  // opaque_fragment
+  if key.opaque {
+    w("  diffuse_color.a = 1.0;\n")
+  }
+  w("  var frag = vec4f(outgoing_light, diffuse_color.a);\n")
+  // tonemapping_fragment
+  let tm = match key.tone_mapping {
+    NoToneMapping => ""
+    LinearToneMapping => "LinearToneMapping"
+    ReinhardToneMapping => "ReinhardToneMapping"
+    CineonToneMapping => "CineonToneMapping"
+    ACESFilmicToneMapping => "ACESFilmicToneMapping"
+    AgXToneMapping => "AgXToneMapping"
+    NeutralToneMapping => "NeutralToneMapping"
+  }
+  if tm != "" {
+    w("  frag = vec4f(\{tm}(frag.rgb, frame.flags.y), frag.a);\n")
+  }
+  // colorspace_fragment
+  if key.srgb_output {
+    w("  frag = sRGBTransferOETF(frag);\n")
+  }
+  // fog_fragment
+  if use_fog {
+    match key.fog {
+      Exp2Fog =>
+      w(
+        "  let fog_density = frame.fog_params.z;\n  let fog_factor = 1.0 - exp(-fog_density * fog_density * i.v_fog_depth * i.v_fog_depth);\n",
+      )
+      _ => w("  let fog_factor = safe_smoothstep(frame.fog_params.x, frame.fog_params.y, i.v_fog_depth);\n")
+    }
+    w("  frag = vec4f(mix(frag.rgb, frame.fog_color.rgb, fog_factor), frag.a);\n")
+  }
+  // premultiplied_alpha_fragment
+  if key.premultiplied_alpha {
+    w("  frag = vec4f(frag.rgb * frag.a, frag.a);\n")
+  }
+  w("  return frag;\n}\n")
+  sb.to_string()
+}

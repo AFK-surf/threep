@@ -1,0 +1,229 @@
+// Expected values come from three@0.187.0 (tools/oracle) for the same inputs.
+
+fn near(a : Double, b : Double, what : String) -> Unit {
+  // NaN compares false with everything: reject it explicitly on either side.
+  if a.is_nan() || b.is_nan() {
+    panic("\{what}: NaN (got \{a}, want \{b})")
+  }
+  if (a - b).abs() > 1.0e-12 * (1.0).max(b.abs()) {
+    panic("\{what}: got \{a}, want \{b}")
+  }
+}
+
+fn near_all(a : FixedArray[Double], b : FixedArray[Double], what : String) -> Unit {
+  for i in 0..b.length() {
+    near(a[i], b[i], "\{what}[\{i}]")
+  }
+}
+
+fn no_nan_m4(m : Matrix4, what : String) -> Unit {
+  for v in m.elements() {
+    if v.is_nan() {
+      panic("\{what}: NaN")
+    }
+  }
+}
+
+test "quaternion from YXZ euler matches three" {
+  let q = Quaternion::from_euler(Euler::new(0.3, 0.5, 0.1, order=YXZ))
+  near(q.x, 0.15683770819400747, "x")
+  near(q.y, 0.23708355381879526, "y")
+  near(q.z, 0.01095629168193675, "z")
+  near(q.w, 0.9586830975195515, "w")
+}
+
+test "compose, invert and normal matrix match three" {
+  let q = Quaternion::from_euler(Euler::new(0.3, 0.5, 0.1, order=YXZ))
+  let m = Matrix4::compose(Vector3::new(1.0, 2.0, 3.0), q, Vector3::new(1.0, 1.2, 0.8))
+  near_all(
+    m.elements(),
+    [
+      0.8873426963624614, 0.0953745057567946, -0.4511392721364918, 0.0, 0.06403207100271277,
+      1.140676543106476, 0.36709251952302596, 0.0, 0.3664101686778336, -0.23641616532907161,
+      0.6707093148753629, 0.0, 1.0, 2.0, 3.0, 1.0,
+    ],
+    "compose",
+  )
+  near_all(
+    m.invert().elements(),
+    [
+      0.8873426963624615, 0.04446671597410607, 0.572515888559115, 0.0, 0.09537450575679456,
+      0.7921364882683862, -0.3694002583266744, 0.0, -0.4511392721364919, 0.2549253607798792,
+      1.0479833044927545, 0.0, 0.2753261085334251, -2.393515774850516, -2.9776652853840293,
+      1.0000000000000002,
+    ],
+    "invert",
+  )
+  near_all(
+    Matrix3::normal_matrix(m).elements(),
+    [
+      0.8873426963624615, 0.09537450575679456, -0.4511392721364919, 0.04446671597410607,
+      0.7921364882683862, 0.2549253607798792, 0.572515888559115, -0.3694002583266744,
+      1.0479833044927545,
+    ],
+    "normal",
+  )
+  let d = m.decompose()
+  near(d.scale.y, 1.2, "decompose scale")
+  near(d.quaternion.w, q.w, "decompose rotation")
+  let e2 = Euler::from_quaternion(q, order=ZXY)
+  near(e2.x, 0.31089455910451463, "zxy x")
+  near(e2.y, 0.4936642139837611, "zxy y")
+  near(e2.z, -0.05607631707160066, "zxy z")
+}
+
+test "perspective projection in both coordinate systems" {
+  let top = 0.1 * (deg_to_rad(0.5 * 50.0)).tan()
+  let gl = Matrix4::make_perspective(-top, top, top, -top, 0.1, 100.0)
+  near_all(
+    gl.elements(),
+    [
+      2.1445069205095586, 0.0, 0.0, 0.0, 0.0, 2.1445069205095586, 0.0, 0.0, 0.0, 0.0, -1.002002002002002,
+      -1.0, 0.0, 0.0, -0.20020020020020018, 0.0,
+    ],
+    "webgl",
+  )
+  let gpu = Matrix4::make_perspective(-top, top, top, -top, 0.1, 100.0, coordinate_system=WebGPU)
+  // Near plane maps to depth 0, far plane to depth 1.
+  let n = Vector3::new(0.0, 0.0, -0.1).apply_matrix4(gpu)
+  let f = Vector3::new(0.0, 0.0, -100.0).apply_matrix4(gpu)
+  near(n.z, 0.0, "webgpu near")
+  near(f.z, 1.0, "webgpu far")
+  let o = Matrix4::make_orthographic(-1.0, 1.0, 1.0, -1.0, 0.1, 10.0, coordinate_system=WebGPU)
+  near(Vector3::new(0.0, 0.0, -10.0).apply_matrix4(o).z, 1.0, "ortho far")
+}
+
+test "color management follows three" {
+  let c = Color::from_hex(0x3388ff)
+  near(c.r, 0.033104766565152086, "r")
+  near(c.g, 0.24620132669705552, "g")
+  near(c.b, 1.0, "b")
+  if c.get_hex_string() != "3388ff" {
+    panic("hex string \{c.get_hex_string()}")
+  }
+  let h = Color::from_hsl(0.6, 0.5, 0.4)
+  near(h.r, 0.19999999999999996, "hsl r")
+  near(h.g, 0.3599999999999997, "hsl g")
+  near(h.b, 0.6000000000000001, "hsl b")
+  match Color::from_style("rgb(51, 136, 255)") {
+    Ok(s) => if s.get_hex() != 0x3388ff { panic("style rgb") }
+    Err(e) => panic(e)
+  }
+  match Color::from_style("orange") {
+    Ok(s) => if s.get_hex() != 0xffa500 { panic("style named") }
+    Err(e) => panic(e)
+  }
+  match Color::from_style("not a color") {
+    Ok(_) => panic("bad style accepted")
+    Err(_) => ()
+  }
+}
+
+test "euler orders round trip through matrices" {
+  let orders : Array[EulerOrder] = [XYZ, YXZ, ZXY, ZYX, YZX, XZY]
+  for order in orders {
+    let e = Euler::new(0.4, -0.3, 0.2, order~)
+    let m1 = Matrix4::make_rotation_from_euler(e)
+    let m2 = Matrix4::make_rotation_from_quaternion(Quaternion::from_euler(e))
+    near_all(m1.elements(), m2.elements(), "order \{order.to_int()}")
+    let back = Euler::from_rotation_matrix(m1, order~)
+    near(back.x, 0.4, "x")
+    near(back.y, -0.3, "y")
+    near(back.z, 0.2, "z")
+  }
+}
+
+test "slerp and look_at" {
+  let a = Quaternion::identity()
+  let b = Quaternion::from_axis_angle(Vector3::new(0.0, 1.0, 0.0), 1.0)
+  let h = a.slerp(b, 0.5)
+  near(h.angle_to(a), 0.5, "half angle")
+  let m = Matrix4::identity().look_at(Vector3::new(0.0, 0.0, 5.0), Vector3::zero(), Vector3::new(0.0, 1.0, 0.0))
+  near(m.e10, 1.0, "look_at z axis")
+}
+
+test "nan poisoning: degenerate inputs stay finite" {
+  // Zero scale: singular matrix inverts to zeros, decomposes to identity.
+  let z = Matrix4::compose(Vector3::zero(), Quaternion::identity(), Vector3::zero())
+  no_nan_m4(z.invert(), "invert zero scale")
+  let d = z.decompose()
+  if d.scale.x != 1.0 || d.quaternion.w != 1.0 {
+    panic("decompose zero scale")
+  }
+  no_nan_m4(z.extract_rotation(), "extract_rotation")
+  let n = Matrix3::normal_matrix(z)
+  for v in n.elements() {
+    if v.is_nan() {
+      panic("normal matrix NaN")
+    }
+  }
+  // Zero vectors and quaternions normalize without NaN.
+  if !Vector3::zero().normalize().is_finite() {
+    panic("zero normalize")
+  }
+  let nanv = Vector3::new(0.0 / 0.0, 0.0, 0.0)
+  if nanv.normalize().y.is_nan() {
+    panic("NaN length normalize")
+  }
+  if Quaternion::new(0.0, 0.0, 0.0, 0.0).normalize().w != 1.0 {
+    panic("zero quaternion")
+  }
+  // look_at with eye == target and up parallel to the view axis.
+  no_nan_m4(Matrix4::identity().look_at(Vector3::zero(), Vector3::zero(), Vector3::new(0.0, 1.0, 0.0)), "eye==target")
+  no_nan_m4(
+    Matrix4::identity().look_at(Vector3::new(0.0, 5.0, 0.0), Vector3::zero(), Vector3::new(0.0, 1.0, 0.0)),
+    "up parallel",
+  )
+  // Bounding volumes ignore NaN points.
+  let b = Box3::from_points([Vector3::new(1.0, 1.0, 1.0), nanv, Vector3::new(-1.0, 0.0, 2.0)])
+  if !b.min.is_finite() || !b.max.is_finite() {
+    panic("box NaN")
+  }
+  let s = Sphere::from_points([Vector3::new(1.0, 0.0, 0.0), nanv])
+  if s.radius.is_nan() {
+    panic("sphere NaN")
+  }
+  // Degenerate triangle and zero-normal plane.
+  let r = Ray::new(Vector3::zero(), Vector3::new(0.0, 0.0, -1.0))
+  let p = Vector3::new(1.0, 1.0, -1.0)
+  if r.intersect_triangle(p, p, p) is Some(_) {
+    panic("degenerate triangle hit")
+  }
+  if Plane::new(Vector3::zero(), 1.0).normalize().constant.is_nan() {
+    panic("plane normalize")
+  }
+}
+
+test "frustum culls spheres and ray hits" {
+  let top = 0.1 * (deg_to_rad(25.0)).tan()
+  let proj = Matrix4::make_perspective(-top, top, top, -top, 0.1, 100.0)
+  let f = Frustum::from_projection_matrix(proj)
+  if !f.intersects_sphere(Sphere::new(Vector3::new(0.0, 0.0, -5.0), 1.0)) {
+    panic("visible sphere culled")
+  }
+  if f.intersects_sphere(Sphere::new(Vector3::new(0.0, 0.0, 5.0), 1.0)) {
+    panic("sphere behind camera kept")
+  }
+  let r = Ray::new(Vector3::new(0.0, 0.0, 5.0), Vector3::new(0.0, 0.0, -1.0))
+  match r.intersect_sphere(Sphere::new(Vector3::zero(), 1.0)) {
+    Some(p) => near(p.z, 1.0, "sphere hit")
+    None => panic("sphere miss")
+  }
+  match r.intersect_box(Box3::new(Vector3::splat(-1.0), Vector3::splat(1.0))) {
+    Some(p) => near(p.z, 1.0, "box hit")
+    None => panic("box miss")
+  }
+  match
+  r.intersect_triangle(Vector3::new(-1.0, -1.0, 0.0), Vector3::new(1.0, -1.0, 0.0), Vector3::new(0.0, 1.0, 0.0)) {
+    Some(t) => near(t, 5.0, "triangle distance")
+    None => panic("triangle miss")
+  }
+}
+
+test "math utils" {
+  near(smoothstep(0.5, 0.0, 1.0), 0.5, "smoothstep")
+  near(euclidean_modulo(-0.25, 1.0), 0.75, "mod")
+  near(clamp(2.0, 0.0, 1.0), 1.0, "clamp")
+  near(rad_to_deg(PI), 180.0, "deg")
+  near(lerp(1.0, 3.0, 0.5), 2.0, "lerp")
+}

@@ -1,0 +1,808 @@
+///| Built-in geometries, ported formula-for-formula from Three.js r187 so that
+///| vertices, normals, UVs, indices and groups match exactly.
+
+import "math"
+import "core"
+
+fn finish(
+  indices : Array[Int],
+  vertices : Array[Double],
+  normals : Array[Double],
+  uvs : Array[Double],
+) -> core::BufferGeometry {
+  let g = core::BufferGeometry::new()
+  if indices.length() > 0 {
+    g.set_index(indices)
+  }
+  g.set_attribute("position", core::BufferAttribute::float32(vertices, 3))
+  g.set_attribute("normal", core::BufferAttribute::float32(normals, 3))
+  g.set_attribute("uv", core::BufferAttribute::float32(uvs, 2))
+  g
+}
+
+fn segs(n : Int, min : Int) -> Int {
+  if n < min {
+    min
+  } else {
+    n
+  }
+}
+
+///| Namespace for `BoxGeometry::new`.
+pub struct BoxGeometry {}
+
+///| `new BoxGeometry(width, height, depth, widthSegments, heightSegments, depthSegments)`.
+pub fn BoxGeometry::new(
+  width~ : Double = 1.0,
+  height~ : Double = 1.0,
+  depth~ : Double = 1.0,
+  width_segments~ : Int = 1,
+  height_segments~ : Int = 1,
+  depth_segments~ : Int = 1,
+) -> core::BufferGeometry {
+  let ws = segs(width_segments, 1)
+  let hs = segs(height_segments, 1)
+  let ds = segs(depth_segments, 1)
+  let indices : Array[Int] = []
+  let vertices : Array[Double] = []
+  let normals : Array[Double] = []
+  let uvs : Array[Double] = []
+  let groups : Array[(Int, Int, Int)] = []
+  let mut number_of_vertices = 0
+  let mut group_start = 0
+  // u, v, w: axis index 0 = x, 1 = y, 2 = z.
+  let build = fn(
+    u : Int,
+    v : Int,
+    w : Int,
+    udir : Double,
+    vdir : Double,
+    pw : Double,
+    ph : Double,
+    pd : Double,
+    grid_x : Int,
+    grid_y : Int,
+    material_index : Int,
+    base : Int,
+    gstart : Int,
+  ) -> (Int, Int) {
+    let segment_width = pw / grid_x.to_double()
+    let segment_height = ph / grid_y.to_double()
+    let width_half = pw / 2.0
+    let height_half = ph / 2.0
+    let depth_half = pd / 2.0
+    let grid_x1 = grid_x + 1
+    let grid_y1 = grid_y + 1
+    let mut vertex_counter = 0
+    let mut group_count = 0
+    for iy in 0..grid_y1 {
+      let y = iy.to_double() * segment_height - height_half
+      for ix in 0..grid_x1 {
+        let x = ix.to_double() * segment_width - width_half
+        let vec : FixedArray[Double] = FixedArray::make(3, 0.0)
+        vec[u] = x * udir
+        vec[v] = y * vdir
+        vec[w] = depth_half
+        vertices.push(vec[0])
+        vertices.push(vec[1])
+        vertices.push(vec[2])
+        let nrm : FixedArray[Double] = FixedArray::make(3, 0.0)
+        nrm[w] = if pd > 0.0 { 1.0 } else { -1.0 }
+        normals.push(nrm[0])
+        normals.push(nrm[1])
+        normals.push(nrm[2])
+        uvs.push(ix.to_double() / grid_x.to_double())
+        uvs.push(1.0 - iy.to_double() / grid_y.to_double())
+        vertex_counter += 1
+      }
+    }
+    for iy in 0..grid_y {
+      for ix in 0..grid_x {
+        let a = base + ix + grid_x1 * iy
+        let b = base + ix + grid_x1 * (iy + 1)
+        let c = base + (ix + 1) + grid_x1 * (iy + 1)
+        let d = base + (ix + 1) + grid_x1 * iy
+        indices.push(a)
+        indices.push(b)
+        indices.push(d)
+        indices.push(b)
+        indices.push(c)
+        indices.push(d)
+        group_count += 6
+      }
+    }
+    groups.push((gstart, group_count, material_index))
+    (vertex_counter, group_count)
+  }
+  let planes : Array[(Int, Int, Int, Double, Double, Double, Double, Double, Int, Int)] = [
+    (2, 1, 0, -1.0, -1.0, depth, height, width, ds, hs),
+    (2, 1, 0, 1.0, -1.0, depth, height, -width, ds, hs),
+    (0, 2, 1, 1.0, 1.0, width, depth, height, ws, ds),
+    (0, 2, 1, 1.0, -1.0, width, depth, -height, ws, ds),
+    (0, 1, 2, 1.0, -1.0, width, height, depth, ws, hs),
+    (0, 1, 2, -1.0, -1.0, width, height, -depth, ws, hs),
+  ]
+  for i, p in planes {
+    let (vc, gc) = build(p.0, p.1, p.2, p.3, p.4, p.5, p.6, p.7, p.8, p.9, i, number_of_vertices, group_start)
+    number_of_vertices += vc
+    group_start += gc
+  }
+  let g = finish(indices, vertices, normals, uvs)
+  for gr in groups {
+    g.add_group(gr.0, gr.1, material_index=gr.2)
+  }
+  g
+}
+
+///| Namespace for `PlaneGeometry::new`.
+pub struct PlaneGeometry {}
+
+///| `new PlaneGeometry(width, height, widthSegments, heightSegments)` in the XY plane facing +Z.
+pub fn PlaneGeometry::new(
+  width~ : Double = 1.0,
+  height~ : Double = 1.0,
+  width_segments~ : Int = 1,
+  height_segments~ : Int = 1,
+) -> core::BufferGeometry {
+  let width_half = width / 2.0
+  let height_half = height / 2.0
+  let grid_x = segs(width_segments, 1)
+  let grid_y = segs(height_segments, 1)
+  let grid_x1 = grid_x + 1
+  let grid_y1 = grid_y + 1
+  let segment_width = width / grid_x.to_double()
+  let segment_height = height / grid_y.to_double()
+  let indices : Array[Int] = []
+  let vertices : Array[Double] = []
+  let normals : Array[Double] = []
+  let uvs : Array[Double] = []
+  for iy in 0..grid_y1 {
+    let y = iy.to_double() * segment_height - height_half
+    for ix in 0..grid_x1 {
+      let x = ix.to_double() * segment_width - width_half
+      vertices.push(x)
+      vertices.push(-y)
+      vertices.push(0.0)
+      normals.push(0.0)
+      normals.push(0.0)
+      normals.push(1.0)
+      uvs.push(ix.to_double() / grid_x.to_double())
+      uvs.push(1.0 - iy.to_double() / grid_y.to_double())
+    }
+  }
+  for iy in 0..grid_y {
+    for ix in 0..grid_x {
+      let a = ix + grid_x1 * iy
+      let b = ix + grid_x1 * (iy + 1)
+      let c = ix + 1 + grid_x1 * (iy + 1)
+      let d = ix + 1 + grid_x1 * iy
+      indices.push(a)
+      indices.push(b)
+      indices.push(d)
+      indices.push(b)
+      indices.push(c)
+      indices.push(d)
+    }
+  }
+  finish(indices, vertices, normals, uvs)
+}
+
+///| Namespace for `SphereGeometry::new`.
+pub struct SphereGeometry {}
+
+///| `new SphereGeometry(radius, widthSegments, heightSegments, phiStart, phiLength, thetaStart, thetaLength)`.
+pub fn SphereGeometry::new(
+  radius~ : Double = 1.0,
+  width_segments~ : Int = 32,
+  height_segments~ : Int = 16,
+  phi_start~ : Double = 0.0,
+  phi_length~ : Double = math::PI * 2.0,
+  theta_start~ : Double = 0.0,
+  theta_length~ : Double = math::PI,
+) -> core::BufferGeometry {
+  let ws = segs(width_segments, 3)
+  let hs = segs(height_segments, 2)
+  let theta_end = (theta_start + theta_length).min(math::PI)
+  let mut index = 0
+  let grid : Array[Array[Int]] = []
+  let indices : Array[Int] = []
+  let vertices : Array[Double] = []
+  let normals : Array[Double] = []
+  let uvs : Array[Double] = []
+  for iy in 0..=hs {
+    let row : Array[Int] = []
+    let v = iy.to_double() / hs.to_double()
+    let theta = theta_start + v * theta_length
+    let y = radius * theta.cos()
+    let ring_radius = (radius * radius - y * y).sqrt()
+    let mut u_offset = 0.0
+    if iy == 0 && theta_start == 0.0 {
+      u_offset = 0.5 / ws.to_double()
+    } else if iy == hs && theta_end == math::PI {
+      u_offset = -0.5 / ws.to_double()
+    }
+    for ix in 0..=ws {
+      let u = ix.to_double() / ws.to_double()
+      let phi = phi_start + u * phi_length
+      let vx = -ring_radius * phi.cos()
+      let vz = ring_radius * phi.sin()
+      vertices.push(vx)
+      vertices.push(y)
+      vertices.push(vz)
+      let n = math::Vector3::new(vx, y, vz).normalize()
+      normals.push(n.x)
+      normals.push(n.y)
+      normals.push(n.z)
+      uvs.push(u + u_offset)
+      uvs.push(1.0 - v)
+      row.push(index)
+      index += 1
+    }
+    grid.push(row)
+  }
+  for iy in 0..hs {
+    for ix in 0..ws {
+      let a = grid[iy][ix + 1]
+      let b = grid[iy][ix]
+      let c = grid[iy + 1][ix]
+      let d = grid[iy + 1][ix + 1]
+      if iy != 0 || theta_start > 0.0 {
+        indices.push(a)
+        indices.push(b)
+        indices.push(d)
+      }
+      if iy != hs - 1 || theta_end < math::PI {
+        indices.push(b)
+        indices.push(c)
+        indices.push(d)
+      }
+    }
+  }
+  finish(indices, vertices, normals, uvs)
+}
+
+///| Namespace for `CylinderGeometry::new`.
+pub struct CylinderGeometry {}
+
+///| `new CylinderGeometry(radiusTop, radiusBottom, height, radialSegments, heightSegments, openEnded, thetaStart, thetaLength)`.
+pub fn CylinderGeometry::new(
+  radius_top~ : Double = 1.0,
+  radius_bottom~ : Double = 1.0,
+  height~ : Double = 1.0,
+  radial_segments~ : Int = 32,
+  height_segments~ : Int = 1,
+  open_ended~ : Bool = false,
+  theta_start~ : Double = 0.0,
+  theta_length~ : Double = math::PI * 2.0,
+) -> core::BufferGeometry {
+  let rs = segs(radial_segments, 1)
+  let hs = segs(height_segments, 1)
+  let indices : Array[Int] = []
+  let vertices : Array[Double] = []
+  let normals : Array[Double] = []
+  let uvs : Array[Double] = []
+  let groups : Array[(Int, Int, Int)] = []
+  let index_array : Array[Array[Int]] = []
+  let half_height = height / 2.0
+  let mut index = 0
+  let mut group_start = 0
+  // Torso.
+  let mut group_count = 0
+  // Three.js divides by `height` unguarded; a zero height would turn every normal into NaN.
+  let slope = if height == 0.0 { 0.0 } else { (radius_bottom - radius_top) / height }
+  for y in 0..=hs {
+    let row : Array[Int] = []
+    let v = y.to_double() / hs.to_double()
+    let radius = v * (radius_bottom - radius_top) + radius_top
+    for x in 0..=rs {
+      let u = x.to_double() / rs.to_double()
+      let theta = u * theta_length + theta_start
+      let sin_theta = theta.sin()
+      let cos_theta = theta.cos()
+      vertices.push(radius * sin_theta)
+      vertices.push(-v * height + half_height)
+      vertices.push(radius * cos_theta)
+      let n = math::Vector3::new(sin_theta, slope, cos_theta).normalize()
+      normals.push(n.x)
+      normals.push(n.y)
+      normals.push(n.z)
+      uvs.push(u)
+      uvs.push(1.0 - v)
+      row.push(index)
+      index += 1
+    }
+    index_array.push(row)
+  }
+  for x in 0..rs {
+    for y in 0..hs {
+      let a = index_array[y][x]
+      let b = index_array[y + 1][x]
+      let c = index_array[y + 1][x + 1]
+      let d = index_array[y][x + 1]
+      if radius_top > 0.0 || y != 0 {
+        indices.push(a)
+        indices.push(b)
+        indices.push(d)
+        group_count += 3
+      }
+      if radius_bottom > 0.0 || y != hs - 1 {
+        indices.push(b)
+        indices.push(c)
+        indices.push(d)
+        group_count += 3
+      }
+    }
+  }
+  groups.push((group_start, group_count, 0))
+  group_start += group_count
+  // Caps.
+  let cap = fn(top : Bool, start_index : Int, gstart : Int) -> (Int, Int) {
+    let mut idx = start_index
+    let center_index_start = idx
+    let mut gcount = 0
+    let radius = if top { radius_top } else { radius_bottom }
+    let sign = if top { 1.0 } else { -1.0 }
+    for _x in 1..=rs {
+      vertices.push(0.0)
+      vertices.push(half_height * sign)
+      vertices.push(0.0)
+      normals.push(0.0)
+      normals.push(sign)
+      normals.push(0.0)
+      uvs.push(0.5)
+      uvs.push(0.5)
+      idx += 1
+    }
+    let center_index_end = idx
+    for x in 0..=rs {
+      let u = x.to_double() / rs.to_double()
+      let theta = u * theta_length + theta_start
+      let cos_theta = theta.cos()
+      let sin_theta = theta.sin()
+      vertices.push(radius * sin_theta)
+      vertices.push(half_height * sign)
+      vertices.push(radius * cos_theta)
+      normals.push(0.0)
+      normals.push(sign)
+      normals.push(0.0)
+      uvs.push(cos_theta * 0.5 + 0.5)
+      uvs.push(sin_theta * 0.5 * sign + 0.5)
+      idx += 1
+    }
+    for x in 0..rs {
+      let c = center_index_start + x
+      let i = center_index_end + x
+      if top {
+        indices.push(i)
+        indices.push(i + 1)
+        indices.push(c)
+      } else {
+        indices.push(i + 1)
+        indices.push(i)
+        indices.push(c)
+      }
+      gcount += 3
+    }
+    groups.push((gstart, gcount, if top { 1 } else { 2 }))
+    (idx, gcount)
+  }
+  if !open_ended {
+    if radius_top > 0.0 {
+      let (ni, gc) = cap(true, index, group_start)
+      index = ni
+      group_start += gc
+    }
+    if radius_bottom > 0.0 {
+      let (ni, gc) = cap(false, index, group_start)
+      index = ni
+      group_start += gc
+    }
+  }
+  let g = finish(indices, vertices, normals, uvs)
+  for gr in groups {
+    g.add_group(gr.0, gr.1, material_index=gr.2)
+  }
+  g
+}
+
+///| Namespace for `ConeGeometry::new`.
+pub struct ConeGeometry {}
+
+///| `new ConeGeometry(radius, height, radialSegments, heightSegments, openEnded, thetaStart, thetaLength)`.
+pub fn ConeGeometry::new(
+  radius~ : Double = 1.0,
+  height~ : Double = 1.0,
+  radial_segments~ : Int = 32,
+  height_segments~ : Int = 1,
+  open_ended~ : Bool = false,
+  theta_start~ : Double = 0.0,
+  theta_length~ : Double = math::PI * 2.0,
+) -> core::BufferGeometry {
+  CylinderGeometry::new(
+    radius_top=0.0,
+    radius_bottom=radius,
+    height~,
+    radial_segments~,
+    height_segments~,
+    open_ended~,
+    theta_start~,
+    theta_length~,
+  )
+}
+
+///| Namespace for `TorusGeometry::new`.
+pub struct TorusGeometry {}
+
+///| `new TorusGeometry(radius, tube, radialSegments, tubularSegments, arc, thetaStart, thetaLength)`.
+pub fn TorusGeometry::new(
+  radius~ : Double = 1.0,
+  tube~ : Double = 0.4,
+  radial_segments~ : Int = 12,
+  tubular_segments~ : Int = 48,
+  arc~ : Double = math::PI * 2.0,
+  theta_start~ : Double = 0.0,
+  theta_length~ : Double = math::PI * 2.0,
+) -> core::BufferGeometry {
+  let rs = segs(radial_segments, 1)
+  let ts = segs(tubular_segments, 1)
+  let indices : Array[Int] = []
+  let vertices : Array[Double] = []
+  let normals : Array[Double] = []
+  let uvs : Array[Double] = []
+  for j in 0..=rs {
+    let v = theta_start + j.to_double() / rs.to_double() * theta_length
+    for i in 0..=ts {
+      let u = i.to_double() / ts.to_double() * arc
+      let vx = (radius + tube * v.cos()) * u.cos()
+      let vy = (radius + tube * v.cos()) * u.sin()
+      let vz = tube * v.sin()
+      vertices.push(vx)
+      vertices.push(vy)
+      vertices.push(vz)
+      let center = math::Vector3::new(radius * u.cos(), radius * u.sin(), 0.0)
+      let n = math::Vector3::new(vx, vy, vz).sub(center).normalize()
+      normals.push(n.x)
+      normals.push(n.y)
+      normals.push(n.z)
+      uvs.push(i.to_double() / ts.to_double())
+      uvs.push(j.to_double() / rs.to_double())
+    }
+  }
+  for j in 1..=rs {
+    for i in 1..=ts {
+      let a = (ts + 1) * j + i - 1
+      let b = (ts + 1) * (j - 1) + i - 1
+      let c = (ts + 1) * (j - 1) + i
+      let d = (ts + 1) * j + i
+      indices.push(a)
+      indices.push(b)
+      indices.push(d)
+      indices.push(b)
+      indices.push(c)
+      indices.push(d)
+    }
+  }
+  finish(indices, vertices, normals, uvs)
+}
+
+///| Namespace for `TorusKnotGeometry::new`.
+pub struct TorusKnotGeometry {}
+
+fn knot_point(u : Double, p : Double, q : Double, radius : Double) -> math::Vector3 {
+  let cu = u.cos()
+  let su = u.sin()
+  let qu_over_p = q / p * u
+  let cs = qu_over_p.cos()
+  math::Vector3::new(radius * (2.0 + cs) * 0.5 * cu, radius * (2.0 + cs) * su * 0.5, radius * qu_over_p.sin() * 0.5)
+}
+
+///| `new TorusKnotGeometry(radius, tube, tubularSegments, radialSegments, p, q)`.
+pub fn TorusKnotGeometry::new(
+  radius~ : Double = 1.0,
+  tube~ : Double = 0.4,
+  tubular_segments~ : Int = 64,
+  radial_segments~ : Int = 8,
+  p~ : Int = 2,
+  q~ : Int = 3,
+) -> core::BufferGeometry {
+  let ts = segs(tubular_segments, 1)
+  let rs = segs(radial_segments, 1)
+  let pd = p.to_double()
+  let qd = q.to_double()
+  let indices : Array[Int] = []
+  let vertices : Array[Double] = []
+  let normals : Array[Double] = []
+  let uvs : Array[Double] = []
+  for i in 0..=ts {
+    let u = i.to_double() / ts.to_double() * pd * math::PI * 2.0
+    let p1 = knot_point(u, pd, qd, radius)
+    let p2 = knot_point(u + 0.01, pd, qd, radius)
+    let t = p2.sub(p1)
+    let n0 = p2.add(p1)
+    let b0 = t.cross(n0)
+    let n = b0.cross(t).normalize()
+    let b = b0.normalize()
+    for j in 0..=rs {
+      let v = j.to_double() / rs.to_double() * math::PI * 2.0
+      let cx = -tube * v.cos()
+      let cy = tube * v.sin()
+      let vx = p1.x + (cx * n.x + cy * b.x)
+      let vy = p1.y + (cx * n.y + cy * b.y)
+      let vz = p1.z + (cx * n.z + cy * b.z)
+      vertices.push(vx)
+      vertices.push(vy)
+      vertices.push(vz)
+      let nrm = math::Vector3::new(vx, vy, vz).sub(p1).normalize()
+      normals.push(nrm.x)
+      normals.push(nrm.y)
+      normals.push(nrm.z)
+      uvs.push(i.to_double() / ts.to_double())
+      uvs.push(j.to_double() / rs.to_double())
+    }
+  }
+  for j in 1..=ts {
+    for i in 1..=rs {
+      let a = (rs + 1) * (j - 1) + (i - 1)
+      let b = (rs + 1) * j + (i - 1)
+      let c = (rs + 1) * j + i
+      let d = (rs + 1) * (j - 1) + i
+      indices.push(a)
+      indices.push(b)
+      indices.push(d)
+      indices.push(b)
+      indices.push(c)
+      indices.push(d)
+    }
+  }
+  finish(indices, vertices, normals, uvs)
+}
+
+///| Namespace for `CircleGeometry::new`.
+pub struct CircleGeometry {}
+
+///| `new CircleGeometry(radius, segments, thetaStart, thetaLength)`.
+pub fn CircleGeometry::new(
+  radius~ : Double = 1.0,
+  segments~ : Int = 32,
+  theta_start~ : Double = 0.0,
+  theta_length~ : Double = math::PI * 2.0,
+) -> core::BufferGeometry {
+  let s_count = segs(segments, 3)
+  let indices : Array[Int] = []
+  let vertices : Array[Double] = [0.0, 0.0, 0.0]
+  let normals : Array[Double] = [0.0, 0.0, 1.0]
+  let uvs : Array[Double] = [0.5, 0.5]
+  for s in 0..=s_count {
+    let segment = theta_start + s.to_double() / s_count.to_double() * theta_length
+    let vx = radius * segment.cos()
+    let vy = radius * segment.sin()
+    vertices.push(vx)
+    vertices.push(vy)
+    vertices.push(0.0)
+    normals.push(0.0)
+    normals.push(0.0)
+    normals.push(1.0)
+    // Zero radius would make the UVs 0 / 0; Three.js leaves them NaN, we use the center.
+    uvs.push(if radius == 0.0 { 0.5 } else { (vx / radius + 1.0) / 2.0 })
+    uvs.push(if radius == 0.0 { 0.5 } else { (vy / radius + 1.0) / 2.0 })
+  }
+  for i in 1..=s_count {
+    indices.push(i)
+    indices.push(i + 1)
+    indices.push(0)
+  }
+  finish(indices, vertices, normals, uvs)
+}
+
+///| Namespace for `RingGeometry::new`.
+pub struct RingGeometry {}
+
+///| `new RingGeometry(innerRadius, outerRadius, thetaSegments, phiSegments, thetaStart, thetaLength)`.
+pub fn RingGeometry::new(
+  inner_radius~ : Double = 0.5,
+  outer_radius~ : Double = 1.0,
+  theta_segments~ : Int = 32,
+  phi_segments~ : Int = 1,
+  theta_start~ : Double = 0.0,
+  theta_length~ : Double = math::PI * 2.0,
+) -> core::BufferGeometry {
+  let tsg = segs(theta_segments, 3)
+  let psg = segs(phi_segments, 1)
+  let indices : Array[Int] = []
+  let vertices : Array[Double] = []
+  let normals : Array[Double] = []
+  let uvs : Array[Double] = []
+  let mut radius = inner_radius
+  let radius_step = (outer_radius - inner_radius) / psg.to_double()
+  for _j in 0..=psg {
+    for i in 0..=tsg {
+      let segment = theta_start + i.to_double() / tsg.to_double() * theta_length
+      let vx = radius * segment.cos()
+      let vy = radius * segment.sin()
+      vertices.push(vx)
+      vertices.push(vy)
+      vertices.push(0.0)
+      normals.push(0.0)
+      normals.push(0.0)
+      normals.push(1.0)
+      uvs.push(if outer_radius == 0.0 { 0.5 } else { (vx / outer_radius + 1.0) / 2.0 })
+      uvs.push(if outer_radius == 0.0 { 0.5 } else { (vy / outer_radius + 1.0) / 2.0 })
+    }
+    radius += radius_step
+  }
+  for j in 0..psg {
+    let level = j * (tsg + 1)
+    for i in 0..tsg {
+      let segment = i + level
+      let a = segment
+      let b = segment + tsg + 1
+      let c = segment + tsg + 2
+      let d = segment + 1
+      indices.push(a)
+      indices.push(b)
+      indices.push(d)
+      indices.push(b)
+      indices.push(c)
+      indices.push(d)
+    }
+  }
+  finish(indices, vertices, normals, uvs)
+}
+
+fn azimuth(v : math::Vector3) -> Double {
+  v.z.atan2(-v.x)
+}
+
+fn inclination(v : math::Vector3) -> Double {
+  (-v.y).atan2((v.x * v.x + v.z * v.z).sqrt())
+}
+
+///| `PolyhedronGeometry`: subdivided, radius-projected, non-indexed triangles.
+pub fn polyhedron(
+  base_vertices : Array[Double],
+  base_indices : Array[Int],
+  radius : Double,
+  detail : Int,
+) -> core::BufferGeometry {
+  let vb : Array[Double] = []
+  let push_v = fn(v : math::Vector3) {
+    vb.push(v.x)
+    vb.push(v.y)
+    vb.push(v.z)
+  }
+  let get = fn(i : Int) -> math::Vector3 {
+    math::Vector3::new(base_vertices[i * 3], base_vertices[i * 3 + 1], base_vertices[i * 3 + 2])
+  }
+  let mut f = 0
+  while f + 2 < base_indices.length() {
+    let a = get(base_indices[f])
+    let b = get(base_indices[f + 1])
+    let c = get(base_indices[f + 2])
+    let cols = detail + 1
+    let v : Array[Array[math::Vector3]] = []
+    for i in 0..=cols {
+      let row : Array[math::Vector3] = []
+      let t = i.to_double() / cols.to_double()
+      let aj = a.lerp(c, t)
+      let bj = b.lerp(c, t)
+      let rows = cols - i
+      for j in 0..=rows {
+        if j == 0 && i == cols {
+          row.push(aj)
+        } else {
+          row.push(aj.lerp(bj, j.to_double() / rows.to_double()))
+        }
+      }
+      v.push(row)
+    }
+    for i in 0..cols {
+      for j in 0..(2 * (cols - i) - 1) {
+        let k = j / 2
+        if j % 2 == 0 {
+          push_v(v[i][k + 1])
+          push_v(v[i + 1][k])
+          push_v(v[i][k])
+        } else {
+          push_v(v[i][k + 1])
+          push_v(v[i + 1][k + 1])
+          push_v(v[i + 1][k])
+        }
+      }
+    }
+    f += 3
+  }
+  // applyRadius
+  let mut i = 0
+  while i < vb.length() {
+    let p = math::Vector3::new(vb[i], vb[i + 1], vb[i + 2]).normalize().multiply_scalar(radius)
+    vb[i] = p.x
+    vb[i + 1] = p.y
+    vb[i + 2] = p.z
+    i += 3
+  }
+  // generateUVs
+  let uvb : Array[Double] = []
+  i = 0
+  while i < vb.length() {
+    let p = math::Vector3::new(vb[i], vb[i + 1], vb[i + 2])
+    let u = azimuth(p) / 2.0 / math::PI + 0.5
+    let vv = inclination(p) / math::PI + 0.5
+    uvb.push(u)
+    uvb.push(1.0 - vv)
+    i += 3
+  }
+  // correctUVs
+  i = 0
+  let mut j = 0
+  while i < vb.length() {
+    let a = math::Vector3::new(vb[i], vb[i + 1], vb[i + 2])
+    let b = math::Vector3::new(vb[i + 3], vb[i + 4], vb[i + 5])
+    let c = math::Vector3::new(vb[i + 6], vb[i + 7], vb[i + 8])
+    let uva = uvb[j]
+    let uvbx = uvb[j + 2]
+    let uvc = uvb[j + 4]
+    let centroid = a.add(b).add(c).divide_scalar(3.0)
+    let azi = azimuth(centroid)
+    let fix = fn(uvx : Double, stride : Int, vec : math::Vector3) {
+      if azi < 0.0 && uvx == 1.0 {
+        uvb[stride] = uvx - 1.0
+      }
+      if vec.x == 0.0 && vec.z == 0.0 {
+        uvb[stride] = azi / 2.0 / math::PI + 0.5
+      }
+    }
+    fix(uva, j, a)
+    fix(uvbx, j + 2, b)
+    fix(uvc, j + 4, c)
+    i += 9
+    j += 6
+  }
+  // correctSeam
+  j = 0
+  while j < uvb.length() {
+    let x0 = uvb[j]
+    let x1 = uvb[j + 2]
+    let x2 = uvb[j + 4]
+    let mx = x0.max(x1).max(x2)
+    let mn = x0.min(x1).min(x2)
+    if mx > 0.9 && mn < 0.1 {
+      if x0 < 0.2 {
+        uvb[j] = uvb[j] + 1.0
+      }
+      if x1 < 0.2 {
+        uvb[j + 2] = uvb[j + 2] + 1.0
+      }
+      if x2 < 0.2 {
+        uvb[j + 4] = uvb[j + 4] + 1.0
+      }
+    }
+    j += 6
+  }
+  let g = core::BufferGeometry::new()
+  g.set_attribute("position", core::BufferAttribute::float32(vb, 3))
+  g.set_attribute("normal", core::BufferAttribute::float32(vb.copy(), 3))
+  g.set_attribute("uv", core::BufferAttribute::float32(uvb, 2))
+  if detail == 0 {
+    g.compute_vertex_normals()
+  } else {
+    g.normalize_normals()
+  }
+  g
+}
+
+///| Namespace for `IcosahedronGeometry::new`.
+pub struct IcosahedronGeometry {}
+
+///| `new IcosahedronGeometry(radius, detail)` (flat normals at detail 0, smooth otherwise).
+pub fn IcosahedronGeometry::new(radius~ : Double = 1.0, detail~ : Int = 0) -> core::BufferGeometry {
+  let t = (1.0 + (5.0).sqrt()) / 2.0
+  let vertices = [
+    -1.0, t, 0.0, 1.0, t, 0.0, -1.0, -t, 0.0, 1.0, -t, 0.0, 0.0, -1.0, t, 0.0, 1.0, t, 0.0, -1.0, -t, 0.0,
+    1.0, -t, t, 0.0, -1.0, t, 0.0, 1.0, -t, 0.0, -1.0, -t, 0.0, 1.0,
+  ]
+  let indices = [
+    0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8, 3, 9, 4,
+    3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1,
+  ]
+  polyhedron(vertices, indices, radius, if detail < 0 { 0 } else { detail })
+}

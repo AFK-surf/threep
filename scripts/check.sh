@@ -1,0 +1,122 @@
+#!/bin/sh
+# The ThreeP gate, locally and in CI: format, check, unit tests (they render on the
+# real GPU device), the ten oracle scenes rendered by ThreeP and compared with
+# Three.js r187 (tools/oracle/compare.py and its self-test), repository hygiene and
+# a clean worktree. Every step must exit 0 and, for pionc --json, report ok.
+#
+#   sh scripts/check.sh [out_dir]
+#
+# Pixel gates: `primary` (same rasterizer, ref/gl-egl) runs where ThreeP renders on
+# Mesa llvmpipe (Linux); `secondary` (cross-rasterizer, ref/swiftshader) runs
+# everywhere. Override with THREEP_GATES="primary secondary". Renders, triptychs
+# and summary.json land in out_dir (default: a new temporary directory).
+set -eu
+
+cd "$(dirname "$0")/.."
+PIONC=${PIONC:-pionc}
+OUT=${1:-$(mktemp -d "${TMPDIR:-/tmp}/threep-check.XXXXXX")}
+mkdir -p "$OUT"
+if [ -z "${THREEP_GATES:-}" ]; then
+	case "$(uname -s)" in
+	Linux) THREEP_GATES="primary secondary" ;;
+	*) THREEP_GATES="secondary" ;;
+	esac
+fi
+
+step() { printf '\n== %s\n' "$1"; }
+
+# run_json <label> <require-tests> <pionc args...>: the command must exit 0 and print
+# one JSON object whose top-level "ok" is true; with require-tests=1 also "total" > 0
+# and "failed" == 0.
+run_json() {
+	label=$1
+	tests=$2
+	shift 2
+	log="$OUT/$(printf '%s' "$label" | tr -c 'a-z0-9' '_').json"
+	set +e
+	"$PIONC" "$@" >"$log" 2>&1
+	rc=$?
+	set -e
+	if ! python3 - "$log" "$rc" "$tests" "$label" <<'PY'
+import json, sys
+path, rc, tests, label = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "1", sys.argv[4]
+text = open(path, encoding="utf-8", errors="replace").read()
+start = text.find("{")
+try:
+    d = json.loads(text[start:]) if start >= 0 else None
+except ValueError:
+    d = None
+problems = []
+if rc != 0:
+    problems.append(f"exit code {rc}")
+if not isinstance(d, dict):
+    problems.append("no JSON object")
+else:
+    if d.get("ok") is not True:
+        problems.append("ok is not true")
+    if tests:
+        if not isinstance(d.get("total"), int) or d["total"] <= 0:
+            problems.append(f"total {d.get('total')!r}")
+        if d.get("failed") != 0:
+            problems.append(f"failed {d.get('failed')!r}")
+if problems:
+    print(f"{label}: " + ", ".join(problems), file=sys.stderr)
+    sys.exit(1)
+if tests:
+    print(f"{label}: {d['passed']}/{d['total']} passed")
+PY
+	then
+		cat "$log"
+		return 1
+	fi
+}
+
+step "toolchain"
+"$PIONC" --version
+
+step "fmt, check, hygiene"
+rc=0
+run_json "pionc fmt --check" 0 fmt --check --json . &
+p1=$!
+run_json "pionc check" 0 check --include-tests --json . &
+p2=$!
+python3 scripts/check_hygiene.py &
+p3=$!
+wait $p1 || rc=1
+wait $p2 || rc=1
+wait $p3 || rc=1
+[ "$rc" -eq 0 ] || exit 1
+echo "ok"
+
+step "unit tests (offscreen GPU)"
+run_json "pionc test" 1 test --json .
+
+step "oracle renders"
+"$PIONC" run tools/oracle/render -- "$OUT/threep"
+
+step "pixel gates: $THREEP_GATES (+ compare.py self-test)"
+pids=""
+python3 -I -B tools/oracle/test_compare.py >"$OUT/test-compare.txt" 2>&1 &
+pids="$pids $!"
+for g in $THREEP_GATES; do
+	python3 -I tools/oracle/compare.py --gate "$g" --test "$OUT/threep" --out "$OUT/compare/$g" >"$OUT/compare-$g.txt" 2>&1 &
+	pids="$pids $!"
+done
+rc=0
+for p in $pids; do
+	wait "$p" || rc=1
+done
+cat "$OUT/test-compare.txt"
+for g in $THREEP_GATES; do
+	cat "$OUT/compare-$g.txt"
+done
+[ "$rc" -eq 0 ] || exit 1
+
+step "clean worktree"
+DIRTY=$(git status --porcelain --ignored --untracked-files=all -- . ':!tools/oracle/node_modules')
+if [ -n "$DIRTY" ]; then
+	printf '%s\n' "$DIRTY"
+	echo "worktree is not clean" >&2
+	exit 1
+fi
+echo "ok -> $OUT"

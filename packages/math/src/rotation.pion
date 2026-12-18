@@ -1,0 +1,356 @@
+///| Rotations: `Quaternion` and `Euler` (Three.js r187), immutable values.
+
+///|
+pub val struct Quaternion {
+  x : Double
+  y : Double
+  z : Double
+  w : Double
+}
+
+///|
+pub fn Quaternion::new(x : Double, y : Double, z : Double, w : Double) -> Quaternion {
+  Quaternion::{ x, y, z, w }
+}
+
+///|
+pub fn Quaternion::identity() -> Quaternion {
+  Quaternion::{ x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+///| `Quaternion.setFromEuler`.
+pub fn Quaternion::from_euler(e : Euler) -> Quaternion {
+  let c1 = (e.x / 2.0).cos()
+  let c2 = (e.y / 2.0).cos()
+  let c3 = (e.z / 2.0).cos()
+  let s1 = (e.x / 2.0).sin()
+  let s2 = (e.y / 2.0).sin()
+  let s3 = (e.z / 2.0).sin()
+  match e.order {
+    XYZ =>
+    Quaternion::{
+      x: s1 * c2 * c3 + c1 * s2 * s3,
+      y: c1 * s2 * c3 - s1 * c2 * s3,
+      z: c1 * c2 * s3 + s1 * s2 * c3,
+      w: c1 * c2 * c3 - s1 * s2 * s3,
+    }
+    YXZ =>
+    Quaternion::{
+      x: s1 * c2 * c3 + c1 * s2 * s3,
+      y: c1 * s2 * c3 - s1 * c2 * s3,
+      z: c1 * c2 * s3 - s1 * s2 * c3,
+      w: c1 * c2 * c3 + s1 * s2 * s3,
+    }
+    ZXY =>
+    Quaternion::{
+      x: s1 * c2 * c3 - c1 * s2 * s3,
+      y: c1 * s2 * c3 + s1 * c2 * s3,
+      z: c1 * c2 * s3 + s1 * s2 * c3,
+      w: c1 * c2 * c3 - s1 * s2 * s3,
+    }
+    ZYX =>
+    Quaternion::{
+      x: s1 * c2 * c3 - c1 * s2 * s3,
+      y: c1 * s2 * c3 + s1 * c2 * s3,
+      z: c1 * c2 * s3 - s1 * s2 * c3,
+      w: c1 * c2 * c3 + s1 * s2 * s3,
+    }
+    YZX =>
+    Quaternion::{
+      x: s1 * c2 * c3 + c1 * s2 * s3,
+      y: c1 * s2 * c3 + s1 * c2 * s3,
+      z: c1 * c2 * s3 - s1 * s2 * c3,
+      w: c1 * c2 * c3 - s1 * s2 * s3,
+    }
+    XZY =>
+    Quaternion::{
+      x: s1 * c2 * c3 - c1 * s2 * s3,
+      y: c1 * s2 * c3 - s1 * c2 * s3,
+      z: c1 * c2 * s3 + s1 * s2 * c3,
+      w: c1 * c2 * c3 + s1 * s2 * s3,
+    }
+  }
+}
+
+///| `Quaternion.setFromAxisAngle` (axis must be normalized).
+pub fn Quaternion::from_axis_angle(axis : Vector3, angle : Double) -> Quaternion {
+  let half = angle / 2.0
+  let s = half.sin()
+  Quaternion::{ x: axis.x * s, y: axis.y * s, z: axis.z * s, w: half.cos() }
+}
+
+///| `Quaternion.setFromRotationMatrix` (upper 3x3 must be a pure rotation).
+pub fn Quaternion::from_rotation_matrix(m : Matrix4) -> Quaternion {
+  let m11 = m.e0
+  let m12 = m.e4
+  let m13 = m.e8
+  let m21 = m.e1
+  let m22 = m.e5
+  let m23 = m.e9
+  let m31 = m.e2
+  let m32 = m.e6
+  let m33 = m.e10
+  let trace = m11 + m22 + m33
+  if trace > 0.0 {
+    let s = 0.5 / (trace + 1.0).sqrt()
+    Quaternion::{ w: 0.25 / s, x: (m32 - m23) * s, y: (m13 - m31) * s, z: (m21 - m12) * s }
+  } else if m11 > m22 && m11 > m33 {
+    let s = 2.0 * (1.0 + m11 - m22 - m33).sqrt()
+    Quaternion::{ w: (m32 - m23) / s, x: 0.25 * s, y: (m12 + m21) / s, z: (m13 + m31) / s }
+  } else if m22 > m33 {
+    let s = 2.0 * (1.0 + m22 - m11 - m33).sqrt()
+    Quaternion::{ w: (m13 - m31) / s, x: (m12 + m21) / s, y: 0.25 * s, z: (m23 + m32) / s }
+  } else {
+    let s = 2.0 * (1.0 + m33 - m11 - m22).sqrt()
+    Quaternion::{ w: (m21 - m12) / s, x: (m13 + m31) / s, y: (m23 + m32) / s, z: 0.25 * s }
+  }
+}
+
+///| `Quaternion.setFromUnitVectors`.
+pub fn Quaternion::from_unit_vectors(v_from : Vector3, v_to : Vector3) -> Quaternion {
+  let r = v_from.dot(v_to) + 1.0
+  let q = if r < 1.0e-8 {
+    if v_from.x.abs() > v_from.z.abs() {
+      Quaternion::{ x: -v_from.y, y: v_from.x, z: 0.0, w: 0.0 }
+    } else {
+      Quaternion::{ x: 0.0, y: -v_from.z, z: v_from.y, w: 0.0 }
+    }
+  } else {
+    Quaternion::{
+      x: v_from.y * v_to.z - v_from.z * v_to.y,
+      y: v_from.z * v_to.x - v_from.x * v_to.z,
+      z: v_from.x * v_to.y - v_from.y * v_to.x,
+      w: r,
+    }
+  }
+  q.normalize()
+}
+
+///|
+pub fn Quaternion::dot(self : Quaternion, v : Quaternion) -> Double {
+  self.x * v.x + self.y * v.y + self.z * v.z + self.w * v.w
+}
+
+///|
+pub fn Quaternion::length_sq(self : Quaternion) -> Double {
+  self.dot(self)
+}
+
+///|
+pub fn Quaternion::length(self : Quaternion) -> Double {
+  self.dot(self).sqrt()
+}
+
+///| Zero-length (or NaN) quaternions normalize to identity.
+pub fn Quaternion::normalize(self : Quaternion) -> Quaternion {
+  let l = self.length()
+  if l == 0.0 || l.is_nan() {
+    Quaternion::identity()
+  } else {
+    let inv = 1.0 / l
+    Quaternion::{ x: self.x * inv, y: self.y * inv, z: self.z * inv, w: self.w * inv }
+  }
+}
+
+///|
+pub fn Quaternion::conjugate(self : Quaternion) -> Quaternion {
+  Quaternion::{ x: self.x * -1.0, y: self.y * -1.0, z: self.z * -1.0, w: self.w }
+}
+
+///|
+pub fn Quaternion::invert(self : Quaternion) -> Quaternion {
+  self.conjugate()
+}
+
+///| `a.multiply(b)` is `multiplyQuaternions(a, b)`.
+pub fn Quaternion::multiply(self : Quaternion, b : Quaternion) -> Quaternion {
+  let qax = self.x
+  let qay = self.y
+  let qaz = self.z
+  let qaw = self.w
+  let qbx = b.x
+  let qby = b.y
+  let qbz = b.z
+  let qbw = b.w
+  Quaternion::{
+    x: qax * qbw + qaw * qbx + qay * qbz - qaz * qby,
+    y: qay * qbw + qaw * qby + qaz * qbx - qax * qbz,
+    z: qaz * qbw + qaw * qbz + qax * qby - qay * qbx,
+    w: qaw * qbw - qax * qbx - qay * qby - qaz * qbz,
+  }
+}
+
+///|
+pub fn Quaternion::premultiply(self : Quaternion, a : Quaternion) -> Quaternion {
+  a.multiply(self)
+}
+
+///| `Quaternion.slerp`.
+pub fn Quaternion::slerp(self : Quaternion, qb : Quaternion, t : Double) -> Quaternion {
+  let mut x = qb.x
+  let mut y = qb.y
+  let mut z = qb.z
+  let mut w = qb.w
+  let mut dot = self.dot(qb)
+  if dot < 0.0 {
+    x = -x
+    y = -y
+    z = -z
+    w = -w
+    dot = -dot
+  }
+  let mut s = 1.0 - t
+  let mut tt = t
+  if dot < 0.9995 {
+    let theta = dot.acos()
+    let sin = theta.sin()
+    s = (s * theta).sin() / sin
+    tt = (tt * theta).sin() / sin
+    Quaternion::{
+      x: self.x * s + x * tt,
+      y: self.y * s + y * tt,
+      z: self.z * s + z * tt,
+      w: self.w * s + w * tt,
+    }
+  } else {
+    Quaternion::{
+      x: self.x * s + x * tt,
+      y: self.y * s + y * tt,
+      z: self.z * s + z * tt,
+      w: self.w * s + w * tt,
+    }.normalize()
+  }
+}
+
+///|
+pub fn Quaternion::angle_to(self : Quaternion, q : Quaternion) -> Double {
+  2.0 * clamp(self.dot(q), -1.0, 1.0).abs().acos()
+}
+
+///|
+pub fn Quaternion::equals(self : Quaternion, q : Quaternion) -> Bool {
+  self.x == q.x && self.y == q.y && self.z == q.z && self.w == q.w
+}
+
+///| Euler rotation orders.
+pub enum EulerOrder {
+  XYZ
+  YXZ
+  ZXY
+  ZYX
+  YZX
+  XZY
+}
+
+///|
+pub fn EulerOrder::eq(self : EulerOrder, o : EulerOrder) -> Bool {
+  self.to_int() == o.to_int()
+}
+
+///|
+pub fn EulerOrder::to_int(self : EulerOrder) -> Int {
+  match self {
+    XYZ => 0
+    YXZ => 1
+    ZXY => 2
+    ZYX => 3
+    YZX => 4
+    XZY => 5
+  }
+}
+
+///|
+pub val struct Euler {
+  x : Double
+  y : Double
+  z : Double
+  order : EulerOrder
+}
+
+///|
+pub fn Euler::new(x : Double, y : Double, z : Double, order~ : EulerOrder = XYZ) -> Euler {
+  Euler::{ x, y, z, order }
+}
+
+///|
+pub fn Euler::zero() -> Euler {
+  Euler::{ x: 0.0, y: 0.0, z: 0.0, order: XYZ }
+}
+
+///| `Euler.setFromRotationMatrix` (upper 3x3 must be unscaled).
+pub fn Euler::from_rotation_matrix(m : Matrix4, order~ : EulerOrder = XYZ) -> Euler {
+  let m11 = m.e0
+  let m12 = m.e4
+  let m13 = m.e8
+  let m21 = m.e1
+  let m22 = m.e5
+  let m23 = m.e9
+  let m31 = m.e2
+  let m32 = m.e6
+  let m33 = m.e10
+  match order {
+    XYZ => {
+      let y = clamp(m13, -1.0, 1.0).asin()
+      if m13.abs() < 0.9999999 {
+        Euler::{ x: (-m23).atan2(m33), y, z: (-m12).atan2(m11), order }
+      } else {
+        Euler::{ x: m32.atan2(m22), y, z: 0.0, order }
+      }
+    }
+    YXZ => {
+      let x = (-clamp(m23, -1.0, 1.0)).asin()
+      if m23.abs() < 0.9999999 {
+        Euler::{ x, y: m13.atan2(m33), z: m21.atan2(m22), order }
+      } else {
+        Euler::{ x, y: (-m31).atan2(m11), z: 0.0, order }
+      }
+    }
+    ZXY => {
+      let x = clamp(m32, -1.0, 1.0).asin()
+      if m32.abs() < 0.9999999 {
+        Euler::{ x, y: (-m31).atan2(m33), z: (-m12).atan2(m22), order }
+      } else {
+        Euler::{ x, y: 0.0, z: m21.atan2(m11), order }
+      }
+    }
+    ZYX => {
+      let y = (-clamp(m31, -1.0, 1.0)).asin()
+      if m31.abs() < 0.9999999 {
+        Euler::{ x: m32.atan2(m33), y, z: m21.atan2(m11), order }
+      } else {
+        Euler::{ x: 0.0, y, z: (-m12).atan2(m22), order }
+      }
+    }
+    YZX => {
+      let z = clamp(m21, -1.0, 1.0).asin()
+      if m21.abs() < 0.9999999 {
+        Euler::{ x: (-m23).atan2(m22), y: (-m31).atan2(m11), z, order }
+      } else {
+        Euler::{ x: 0.0, y: m13.atan2(m33), z, order }
+      }
+    }
+    XZY => {
+      let z = (-clamp(m12, -1.0, 1.0)).asin()
+      if m12.abs() < 0.9999999 {
+        Euler::{ x: m32.atan2(m22), y: m13.atan2(m11), z, order }
+      } else {
+        Euler::{ x: (-m23).atan2(m33), y: 0.0, z, order }
+      }
+    }
+  }
+}
+
+///| `Euler.setFromQuaternion`.
+pub fn Euler::from_quaternion(q : Quaternion, order~ : EulerOrder = XYZ) -> Euler {
+  Euler::from_rotation_matrix(Matrix4::make_rotation_from_quaternion(q), order~)
+}
+
+///|
+pub fn Euler::reorder(self : Euler, order : EulerOrder) -> Euler {
+  Euler::from_quaternion(Quaternion::from_euler(self), order~)
+}
+
+///|
+pub fn Euler::equals(self : Euler, e : Euler) -> Bool {
+  self.x == e.x && self.y == e.y && self.z == e.z && self.order.eq(e.order)
+}

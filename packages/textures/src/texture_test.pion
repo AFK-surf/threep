@@ -1,0 +1,82 @@
+import "png"
+import "math"
+
+test "texture defaults follow three" {
+  let t = Texture::new(TextureImage::{ width: 1, height: 1, format: Rgba8, data: Bytes::new(4) })
+  if !t.flip_y || !t.generate_mipmaps || !t.min_filter.uses_mipmaps() || t.mag_filter.uses_mipmaps() {
+    panic("Texture defaults")
+  }
+  let d = DataTexture::new(Bytes::new(16), 2, 2)
+  if d.flip_y || d.generate_mipmaps || d.min_filter.uses_mipmaps() || d.unpack_alignment != 1 || !d.is_valid() {
+    panic("DataTexture defaults")
+  }
+  let short = DataTexture::new(Bytes::new(3), 2, 2)
+  if short.is_valid() {
+    panic("short data accepted")
+  }
+}
+
+test "uv transform matches setUvTransform" {
+  let t = DataTexture::new(Bytes::new(4), 1, 1)
+  t.repeat = math::Vector2::new(2.0, 2.0)
+  t.offset = math::Vector2::new(0.25, 0.1)
+  t.update_matrix()
+  let uv = math::Vector2::new(0.5, 0.5).apply_matrix3(t.matrix)
+  if uv.x != 1.25 || (uv.y - 1.1).abs() > 1.0e-12 {
+    panic("uv \{uv.x} \{uv.y}")
+  }
+}
+
+test "texture loader decodes png and rejects garbage" {
+  let px = Bytes::new(2 * 2 * 4)
+  px[0] = (255).to_byte()
+  px[3] = (255).to_byte()
+  let encoded = match png::encode_rgba(2, 2, px) {
+    Ok(b) => b
+    Err(_) => panic("encode")
+  }
+  match TextureLoader::new().parse(encoded) {
+    Ok(t) => if t.image.width != 2 || t.image.data[0].to_int() != 255 || !t.flip_y { panic("decoded") }
+    Err(e) => panic(e)
+  }
+  if TextureLoader::new().parse(Bytes::new(8)) is Ok(_) {
+    panic("garbage decoded")
+  }
+}
+
+fn no_nan(t : Texture, what : String) -> Unit {
+  for v in t.matrix.elements() {
+    if v.is_nan() || v == 1.0 / 0.0 || v == -1.0 / 0.0 {
+      panic("\{what}: non-finite uv transform")
+    }
+  }
+}
+
+test "nan poisoning: zero repeat and NaN / infinite transform inputs" {
+  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+  let t = DataTexture::new(Bytes::new(4), 1, 1)
+  t.repeat = math::Vector2::new(0.0, 0.0)
+  t.update_matrix()
+  no_nan(t, "zero repeat")
+  t.rotation = nan
+  t.update_matrix()
+  no_nan(t, "NaN rotation")
+  t.offset = math::Vector2::new(nan, inf)
+  t.center = math::Vector2::new(-inf, nan)
+  t.repeat = math::Vector2::new(nan, 2.0)
+  t.update_matrix()
+  no_nan(t, "NaN offset / center / repeat")
+  // The finite components still apply: repeat.y = 2 scales v.
+  let uv = math::Vector2::new(0.5, 0.5).apply_matrix3(t.matrix)
+  if uv.x != 0.5 || uv.y != 1.0 {
+    panic("finite components lost: \{uv.x} \{uv.y}")
+  }
+}
+
+test "render target textures are not flipped (RenderTarget.js flipY = false)" {
+  let rt = RenderTarget::new(4, 2)
+  if rt.texture.flip_y || rt.texture.generate_mipmaps || !rt.depth_buffer || rt.samples != 0 {
+    panic("RenderTarget defaults")
+  }
+}

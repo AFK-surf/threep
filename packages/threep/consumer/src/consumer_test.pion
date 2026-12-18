@@ -1,0 +1,89 @@
+import "threep"
+
+///| The facade alone is enough to build, render and read back a Three.js-style scene.
+
+fn px_at(px : Bytes, w : Int, x : Int, y : Int) -> (Int, Int, Int) {
+  let i = (y * w + x) * 4
+  (px[i].to_int(), px[i + 1].to_int(), px[i + 2].to_int())
+}
+
+fn near(got : (Int, Int, Int), want : (Int, Int, Int), what : String) -> Unit {
+  let (a, b, c) = got
+  let (x, y, z) = want
+  if (a - x).abs() > 1 || (b - y).abs() > 1 || (c - z).abs() > 1 {
+    panic("\{what}: got \{a},\{b},\{c} want \{x},\{y},\{z}")
+  }
+}
+
+test "revision follows three r187" {
+  if !threep::is_power_of_two(64) || threep::is_power_of_two(48) {
+    panic("MathUtils.isPowerOfTwo")
+  }
+  if threep::REVISION != "187" {
+    panic("revision \{threep::REVISION}")
+  }
+}
+
+test "hello cube renders through the facade" {
+  let (scene, camera) = hello_cube()
+  let r = match threep::WebGLRenderer::new(32, 32) {
+    Ok(r) => r
+    Err(e) => panic("no renderer: \{e}")
+  }
+  r.set_clear_color(0x000000)
+  match r.render(scene, camera) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  let px = match r.read_pixels_rgba() {
+    Ok(b) => b
+    Err(e) => panic(e)
+  }
+  // The front face (z = 0.5, 1.5 units away, fov 75) spans about 21 of 32 pixels.
+  near(px_at(px, 32, 16, 16), (0x44, 0xaa, 0x88), "cube center")
+  near(px_at(px, 32, 1, 1), (0, 0, 0), "background corner")
+  near(px_at(px, 32, 30, 30), (0, 0, 0), "background corner")
+  r.dispose()
+}
+
+test "raycaster through the facade hits what the renderer draws" {
+  let scene = threep::Scene::new()
+  let plane = threep::Mesh::new(threep::PlaneGeometry::new(width=2.0, height=2.0), threep::MeshBasicMaterial::new(color=0xffffff))
+  scene.add(plane)
+  scene.update_matrix_world()
+  let ray = threep::Raycaster::new(threep::Vector3::new(0.25, -0.5, 3.0), threep::Vector3::new(0.0, 0.0, -1.0))
+  let hits = ray.intersect_object(scene, recursive=true)
+  if hits.length() != 1 || (hits[0].distance - 3.0).abs() > 1.0e-12 {
+    panic("expected one hit at distance 3")
+  }
+}
+
+test "NaN poisoning through the facade: zero scale, zero-distance light, roughness 0" {
+  let scene = threep::Scene::new()
+  let m = threep::Mesh::new(threep::SphereGeometry::new(), threep::MeshStandardMaterial::new(roughness=0.0))
+  m.set_scale(0.0, 0.0, 0.0)
+  scene.add(m)
+  scene.add(threep::PointLight::new(intensity=1.0, distance=0.0, decay=2.0))
+  let camera = threep::PerspectiveCamera::new(fov=50.0, aspect=1.0, near=0.1, far=10.0)
+  camera.set_position(0.0, 0.0, 3.0)
+  let r = match threep::WebGLRenderer::new(8, 8) {
+    Ok(r) => r
+    Err(e) => panic(e)
+  }
+  r.set_clear_color(0x203040)
+  match r.render(scene, camera) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  match r.read_pixels_rgba() {
+    Ok(px) => {
+      for y in 0..8 {
+        for x in 0..8 {
+          near(px_at(px, 8, x, y), (0x20, 0x30, 0x40), "zero-scale sphere is invisible")
+        }
+      }
+    }
+    Err(e) => panic(e)
+  }
+  r.dispose()
+}

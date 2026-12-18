@@ -1,0 +1,9 @@
+{
+  "name": "threep-oracle",
+  "private": true,
+  "description": "Three.js r187 reference renders for ThreeP pixel parity",
+  "type": "module",
+  "dependencies": {
+    "three": "0.187.0"
+  }
+}

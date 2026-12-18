@@ -1,0 +1,296 @@
+///| Textures (Three.js r187 `Texture`, `DataTexture`, `RenderTarget`) and a
+///| `TextureLoader` that decodes PNG / JPEG / WebP / BMP / GIF with the
+///| pion-packages codecs.
+
+import "math"
+import "png"
+import "jpeg"
+import "webp"
+import "bmp"
+import "gif"
+
+///|
+pub enum Wrapping {
+  ClampToEdge
+  Repeat
+  MirroredRepeat
+}
+
+///|
+pub enum Filter {
+  Nearest
+  NearestMipmapNearest
+  NearestMipmapLinear
+  Linear
+  LinearMipmapNearest
+  LinearMipmapLinear
+}
+
+///| Whether the filter reads mipmap levels.
+pub fn Filter::uses_mipmaps(self : Filter) -> Bool {
+  match self {
+    Nearest | Linear => false
+    _ => true
+  }
+}
+
+///| Pixel layout of the texture data.
+pub enum TextureFormat {
+  ///| 4 x 8-bit unsigned normalized (`RGBAFormat` + `UnsignedByteType`).
+  Rgba8
+  ///| 2 x IEEE half float bit patterns (`RGFormat` + `HalfFloatType`).
+  Rg16Float
+  ///| 4 x IEEE half float bit patterns (`RGBAFormat` + `HalfFloatType`).
+  Rgba16Float
+}
+
+///| Bytes per texel.
+pub fn TextureFormat::bytes_per_texel(self : TextureFormat) -> Int {
+  match self {
+    Rgba8 => 4
+    Rg16Float => 4
+    Rgba16Float => 8
+  }
+}
+
+///| Texture pixels, rows stored first-row-first as uploaded (`flip_y` flips at upload).
+pub struct TextureImage {
+  width : Int
+  height : Int
+  format : TextureFormat
+  data : Bytes
+}
+
+let NEXT_TEXTURE_ID : AtomicInt = AtomicInt::new(0)
+
+///| A texture and its sampling state.
+pub struct Texture {
+  id : Int
+  mut name : String
+  mut image : TextureImage
+  mut wrap_s : Wrapping
+  mut wrap_t : Wrapping
+  mut mag_filter : Filter
+  mut min_filter : Filter
+  mut color_space : math::ColorSpace
+  mut flip_y : Bool
+  mut generate_mipmaps : Bool
+  mut unpack_alignment : Int
+  mut repeat : math::Vector2
+  mut offset : math::Vector2
+  mut rotation : Double
+  mut center : math::Vector2
+  mut matrix_auto_update : Bool
+  mut matrix : math::Matrix3
+  ///| Bumped by `needs_update()`; renderers re-upload when it changes.
+  mut version : Int
+}
+
+///| `Texture` defaults: clamp, linear / trilinear filtering, mipmaps, `flip_y = true`.
+pub fn Texture::new(image : TextureImage) -> Texture {
+  Texture::{
+    id: NEXT_TEXTURE_ID.fetch_add(1),
+    name: "",
+    image,
+    wrap_s: ClampToEdge,
+    wrap_t: ClampToEdge,
+    mag_filter: Linear,
+    min_filter: LinearMipmapLinear,
+    color_space: .NoColorSpace,
+    flip_y: true,
+    generate_mipmaps: true,
+    unpack_alignment: 4,
+    repeat: math::Vector2::new(1.0, 1.0),
+    offset: math::Vector2::zero(),
+    rotation: 0.0,
+    center: math::Vector2::zero(),
+    matrix_auto_update: true,
+    matrix: math::Matrix3::identity(),
+    version: 0,
+  }
+}
+
+///| Namespace for the `DataTexture` constructor (a `Texture` with data-texture defaults).
+pub struct DataTexture {}
+
+///| `DataTexture` defaults: nearest filtering, no mipmaps, `flip_y = false`,
+///| `unpack_alignment = 1`. `data` holds `width * height` texels of `format`.
+pub fn DataTexture::new(data : Bytes, width : Int, height : Int, format~ : TextureFormat = Rgba8) -> Texture {
+  let t = Texture::new(TextureImage::{ width, height, format, data })
+  t.mag_filter = Nearest
+  t.min_filter = Nearest
+  t.flip_y = false
+  t.generate_mipmaps = false
+  t.unpack_alignment = 1
+  t.version = 1
+  t
+}
+
+///| Marks the texture for re-upload (`texture.needsUpdate = true`).
+pub fn Texture::needs_update(self : Texture) -> Unit {
+  self.version = self.version + 1
+}
+
+///| `Texture.updateMatrix`: the UV transform from `offset`, `repeat`, `rotation`, `center`.
+pub fn Texture::update_matrix(self : Texture) -> Unit {
+  // A non-finite offset, repeat, rotation or center would put NaN in every sampled
+  // coordinate; such a component falls back to its default (offset / rotation /
+  // center 0, repeat 1) instead.
+  self.matrix = math::Matrix3::uv_transform(
+    finite_or(self.offset.x, 0.0),
+    finite_or(self.offset.y, 0.0),
+    finite_or(self.repeat.x, 1.0),
+    finite_or(self.repeat.y, 1.0),
+    finite_or(self.rotation, 0.0),
+    finite_or(self.center.x, 0.0),
+    finite_or(self.center.y, 0.0),
+  )
+}
+
+fn finite_or(v : Double, default : Double) -> Double {
+  if v.is_nan() || v == 1.0 / 0.0 || v == -1.0 / 0.0 {
+    default
+  } else {
+    v
+  }
+}
+
+///| Whether the data is complete for its declared size and format.
+pub fn Texture::is_valid(self : Texture) -> Bool {
+  let img = self.image
+  img.width > 0 && img.height > 0 &&
+  img.data.length() >= img.width * img.height * img.format.bytes_per_texel()
+}
+
+///| Offscreen color (+ optional depth) target (`WebGLRenderTarget`).
+pub struct RenderTarget {
+  mut width : Int
+  mut height : Int
+  mut texture : Texture
+  mut depth_buffer : Bool
+  mut samples : Int
+}
+
+///|
+pub fn RenderTarget::new(width : Int, height : Int, depth_buffer~ : Bool = true, samples~ : Int = 0) -> RenderTarget {
+  let tex = Texture::new(TextureImage::{ width, height, format: Rgba8, data: Bytes::new(0) })
+  tex.generate_mipmaps = false
+  tex.min_filter = Linear
+  // RenderTarget.js: the texture options default to flipY = false.
+  tex.flip_y = false
+  RenderTarget::{ width, height, texture: tex, depth_buffer, samples }
+}
+
+///|
+pub fn RenderTarget::set_size(self : RenderTarget, width : Int, height : Int) -> Unit {
+  self.width = width
+  self.height = height
+  self.texture.image = TextureImage::{ width, height, format: Rgba8, data: Bytes::new(0) }
+  self.texture.needs_update()
+}
+
+///| Image container formats recognized by `TextureLoader`.
+pub enum ImageKind {
+  Png
+  Jpeg
+  Webp
+  Bmp
+  Gif
+  Unknown
+}
+
+///| Sniffs the container format from magic bytes.
+pub fn sniff_image(data : Bytes) -> ImageKind {
+  let n = data.length()
+  if n >= 8 && data[0] == b'\x89' && data[1] == b'P' && data[2] == b'N' && data[3] == b'G' {
+    Png
+  } else if n >= 3 && data[0] == b'\xFF' && data[1] == b'\xD8' && data[2] == b'\xFF' {
+    Jpeg
+  } else if n >= 12 && data[0] == b'R' && data[1] == b'I' && data[2] == b'F' && data[3] == b'F' &&
+  data[8] == b'W' && data[9] == b'E' && data[10] == b'B' && data[11] == b'P' {
+    Webp
+  } else if n >= 2 && data[0] == b'B' && data[1] == b'M' {
+    Bmp
+  } else if n >= 6 && data[0] == b'G' && data[1] == b'I' && data[2] == b'F' {
+    Gif
+  } else {
+    Unknown
+  }
+}
+
+///| Decodes an encoded image to top-down RGBA8.
+pub fn decode_image(data : Bytes) -> Result[TextureImage, String] {
+  let rgba = fn(w : Int, h : Int, px : Bytes) -> TextureImage {
+    TextureImage::{ width: w, height: h, format: Rgba8, data: px }
+  }
+  match sniff_image(data) {
+    Png =>
+    match png::decode(data) {
+      Ok(img) => Ok(rgba(img.width, img.height, img.rgba))
+      Err(_) => Err("png: decode failed")
+    }
+    Jpeg =>
+    match jpeg::decode(data, jpeg::Params::default(), jpeg::Limits::default()) {
+      Ok(img) => {
+        let n = img.width * img.height
+        let out = Bytes::new(n * 4)
+        for i in 0..n {
+          if img.components >= 3 {
+            out[i * 4] = img.data[i * img.components]
+            out[i * 4 + 1] = img.data[i * img.components + 1]
+            out[i * 4 + 2] = img.data[i * img.components + 2]
+          } else {
+            let v = img.data[i * img.components]
+            out[i * 4] = v
+            out[i * 4 + 1] = v
+            out[i * 4 + 2] = v
+          }
+          out[i * 4 + 3] = b'\xFF'
+        }
+        Ok(rgba(img.width, img.height, out))
+      }
+      Err(_) => Err("jpeg: decode failed")
+    }
+    Webp =>
+    match webp::decode(data) {
+      Ok(img) => Ok(rgba(img.width, img.height, img.rgba))
+      Err(_) => Err("webp: decode failed")
+    }
+    Bmp =>
+    match bmp::decode(data) {
+      Ok(img) => Ok(rgba(img.width, img.height, img.rgba))
+      Err(_) => Err("bmp: decode failed")
+    }
+    Gif =>
+    match gif::decode_first_frame(data) {
+      Ok(f) => Ok(rgba(f.width, f.height, f.rgba))
+      Err(_) => Err("gif: decode failed")
+    }
+    Unknown => Err("unknown image format")
+  }
+}
+
+///| `TextureLoader`: decodes in-memory image bytes into a `Texture` with
+///| Three.js `Texture` defaults (`flip_y = true`, mipmaps on). Reading files is
+///| the caller's job (`World`-free library).
+pub struct TextureLoader {
+  mut color_space : math::ColorSpace
+}
+
+///|
+pub fn TextureLoader::new() -> TextureLoader {
+  TextureLoader::{ color_space: .NoColorSpace }
+}
+
+///| Decodes `data`; the texture gets the loader's `color_space`.
+pub fn TextureLoader::parse(self : TextureLoader, data : Bytes) -> Result[Texture, String] {
+  match decode_image(data) {
+    Ok(img) => {
+      let t = Texture::new(img)
+      t.color_space = self.color_space
+      t.version = 1
+      Ok(t)
+    }
+    Err(e) => Err(e)
+  }
+}

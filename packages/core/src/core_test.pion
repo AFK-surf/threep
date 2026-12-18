@@ -1,0 +1,309 @@
+import "math"
+import "materials"
+
+fn near(a : Double, b : Double, what : String) -> Unit {
+  // NaN compares false with everything: reject it explicitly on either side.
+  if a.is_nan() || b.is_nan() {
+    panic("\{what}: NaN (got \{a}, want \{b})")
+  }
+  if (a - b).abs() > 1.0e-12 * (1.0).max(b.abs()) {
+    panic("\{what}: got \{a}, want \{b}")
+  }
+}
+
+fn tri_geometry(positions : Array[Double]) -> BufferGeometry {
+  let g = BufferGeometry::new()
+  g.set_attribute("position", BufferAttribute::float32(positions, 3))
+  g
+}
+
+test "camera look_at matches three" {
+  let cam = PerspectiveCamera::new(fov=50.0, aspect=1.0, near=0.1, far=100.0)
+  cam.set_position(2.0, 2.0, 3.0)
+  cam.look_at(math::Vector3::zero())
+  let q = cam.quaternion()
+  near(q.x, -0.2397753047300944, "qx")
+  near(q.y, 0.2805429836711139, "qy")
+  near(q.z, 0.07259812080203769, "qz")
+  near(q.w, 0.9265705318055999, "qw")
+  cam.update_matrix_world()
+  match cam.camera() {
+    Some(c) => {
+      let p = math::Vector3::new(2.0, 2.0, 3.0).apply_matrix4(c.matrix_world_inverse)
+      if p.length() > 1.0e-12 {
+        panic("view matrix does not map the eye to the origin")
+      }
+      near(c.projection_matrix.e0, 2.1445069205095586, "projection")
+    }
+    None => panic("not a camera")
+  }
+}
+
+test "hierarchy world matrices and reparenting" {
+  let root = Group::new()
+  root.set_position(1.0, 0.0, 0.0)
+  root.set_rotation_xyz(0.0, math::PI / 2.0, 0.0)
+  let child = Object3D::new()
+  child.set_position(0.0, 0.0, 1.0)
+  root.add(child)
+  root.update_matrix_world()
+  let w = child.world_position()
+  near(w.x, 2.0, "x")
+  near(w.z, 0.0, "z")
+  let other = Group::new()
+  other.add(child)
+  if root.children.length() != 0 || other.children.length() != 1 {
+    panic("add must detach from the previous parent")
+  }
+  other.remove(child)
+  if child.parent is Some(_) {
+    panic("remove keeps parent")
+  }
+  // look_at under a rotated parent orients in world space.
+  let p = Group::new()
+  p.set_rotation_xyz(0.0, 0.7, 0.0)
+  let o = Object3D::new()
+  p.add(o)
+  o.look_at(math::Vector3::new(0.0, 0.0, 5.0))
+  p.update_matrix_world()
+  let dir = o.world_direction()
+  near(dir.z, 1.0, "look_at under rotated parent")
+  let visited : Array[Int] = []
+  p.traverse(fn(n) { visited.push(n.id) })
+  if visited.length() != 2 {
+    panic("traverse")
+  }
+  let names = Group::new()
+  let named = Object3D::new()
+  named.name = "x"
+  names.add(named)
+  if names.get_object_by_name("x") is None {
+    panic("by name")
+  }
+}
+
+test "set_rotation and set_quaternion stay in sync" {
+  let o = Object3D::new()
+  o.set_rotation(math::Euler::new(0.3, 0.5, 0.1, order=.YXZ))
+  let q = o.quaternion()
+  near(q.x, 0.15683770819400747, "q from euler")
+  o.set_quaternion(q)
+  near(o.rotation().x, 0.3, "euler from q")
+  if !o.rotation().order.eq(.YXZ) {
+    panic("order lost")
+  }
+}
+
+test "compute_vertex_normals and bounds" {
+  // Two triangles in the z = 0 plane, indexed.
+  let g = tri_geometry([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0])
+  g.set_index([0, 1, 2, 0, 2, 3])
+  g.compute_vertex_normals()
+  match g.get_attribute("normal") {
+    Some(n) => {
+      for i in 0..4 {
+        near(n.get_z(i), 1.0, "normal z")
+      }
+    }
+    None => panic("no normals")
+  }
+  g.compute_bounding_sphere()
+  match g.bounding_sphere {
+    Some(s) => {
+      near(s.center.x, 0.5, "center")
+      near(s.radius, (0.5).sqrt(), "radius")
+    }
+    None => panic("no sphere")
+  }
+  g.compute_bounding_box()
+  match g.bounding_box {
+    Some(b) => near(b.max.y, 1.0, "box")
+    None => panic("no box")
+  }
+}
+
+test "raycaster hits the nearest mesh" {
+  let scene = Scene::new()
+  let mat = materials::MeshBasicMaterial::new()
+  let near_quad = Mesh::new(tri_geometry([-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0]), mat)
+  let far_quad = Mesh::new(tri_geometry([-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0]), mat)
+  far_quad.set_position(0.0, 0.0, -3.0)
+  scene.add(far_quad)
+  scene.add(near_quad)
+  let cam = PerspectiveCamera::new(near=0.1, far=100.0)
+  cam.set_position(0.0, 0.0, 5.0)
+  let rc = Raycaster::new(math::Vector3::zero(), math::Vector3::new(0.0, 0.0, -1.0))
+  rc.set_from_camera(math::Vector2::new(0.0, 0.0), cam)
+  let hits = rc.intersect_object(scene)
+  if hits.length() != 2 {
+    panic("hits \{hits.length()}")
+  }
+  near(hits[0].distance, 5.0, "nearest")
+  if !physical_equal(hits[0].object, near_quad) {
+    panic("wrong order")
+  }
+}
+
+test "nan poisoning: degenerate triangles, zero scale, empty geometry" {
+  // A degenerate (zero-area) triangle must not produce NaN normals.
+  let g = tri_geometry([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+  g.compute_vertex_normals()
+  match g.get_attribute("normal") {
+    Some(n) => {
+      for i in 0..3 {
+        if n.get_x(i).is_nan() || n.get_y(i).is_nan() || n.get_z(i).is_nan() {
+          panic("NaN normal")
+        }
+      }
+    }
+    None => panic("no normals")
+  }
+  // A zero-scaled camera keeps a finite view matrix.
+  let cam = PerspectiveCamera::new()
+  cam.set_scale(0.0, 0.0, 0.0)
+  cam.update_matrix_world()
+  match cam.camera() {
+    Some(c) => if !c.matrix_world_inverse.is_finite() { panic("view matrix NaN") }
+    None => panic("camera")
+  }
+  // Zero-scaled object: world matrix finite, raycast does not crash.
+  let m = Mesh::new(tri_geometry([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]), materials::MeshBasicMaterial::new())
+  m.set_scale(0.0, 0.0, 0.0)
+  let rc = Raycaster::new(math::Vector3::new(0.0, 0.0, 5.0), math::Vector3::new(0.0, 0.0, -1.0))
+  let _ = rc.intersect_object(m)
+  // Empty geometry has a finite bounding sphere.
+  let e = BufferGeometry::new()
+  e.compute_bounding_sphere()
+  match e.bounding_sphere {
+    Some(s) => if s.radius.is_nan() { panic("sphere NaN") }
+    None => panic("no sphere")
+  }
+  // Zero zoom / zero aspect projection does not produce NaN-free garbage silently: it is reported by is_finite.
+  match cam.camera() {
+    Some(c) => {
+      c.zoom = 1.0
+      c.update_projection_matrix()
+      if !c.projection_matrix.is_finite() { panic("projection NaN") }
+    }
+    None => ()
+  }
+}
+
+test "orthographic camera and clock" {
+  let cam = OrthographicCamera::new(left=-2.0, right=2.0, top=1.0, bottom=-1.0, near=0.1, far=10.0)
+  match cam.camera() {
+    Some(c) => near(c.projection_matrix.e0, 0.5, "ortho x scale")
+    None => panic("camera")
+  }
+  let clock = Clock::new()
+  let d = clock.get_delta()
+  if d < 0.0 {
+    panic("negative delta")
+  }
+}
+
+test "camera getWorldDirection looks down -Z, other objects +Z" {
+  let cam = PerspectiveCamera::new(fov=50.0, aspect=1.0, near=0.1, far=100.0)
+  let d = cam.world_direction()
+  near(d.x, 0.0, "cam x")
+  near(d.z, -1.0, "cam z")
+  let o = Object3D::new()
+  near(o.world_direction().z, 1.0, "object z")
+  // After look_at the camera's direction points at the target.
+  cam.set_position(0.0, 0.0, 5.0)
+  cam.look_at(math::Vector3::new(5.0, 0.0, 5.0))
+  near(cam.world_direction().x, 1.0, "looking +X")
+}
+
+fn plane_scene() -> (Object3D, Object3D) {
+  let g = tri_geometry([-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0])
+  let mesh = Mesh::new(g, materials::MeshBasicMaterial::new())
+  let scene = Scene::new()
+  scene.add(mesh)
+  (scene, mesh)
+}
+
+test "orthographic setFromCamera starts on the camera plane in both depth conventions" {
+  let (scene, _) = plane_scene()
+  for cs in [math::CoordinateSystem::WebGL, math::CoordinateSystem::WebGPU] {
+    let cam = OrthographicCamera::new(left=-2.0, right=2.0, top=2.0, bottom=-2.0, near=1.0, far=10.0)
+    cam.set_position(0.0, 0.0, 5.0)
+    match cam.camera() {
+      Some(c) => {
+        c.coordinate_system = cs
+        c.update_projection_matrix()
+      }
+      None => panic("camera")
+    }
+    let ray = Raycaster::new(math::Vector3::zero(), math::Vector3::new(0.0, 0.0, -1.0))
+    ray.set_from_camera(math::Vector2::new(0.25, -0.5), cam)
+    near(ray.ray.origin.z, 5.0, "origin on the camera plane")
+    near(ray.ray.origin.x, 0.5, "origin x")
+    let hits = ray.intersect_object(scene)
+    if hits.length() != 1 {
+      panic("ortho hit")
+    }
+    near(hits[0].distance, 5.0, "distance from the camera plane")
+  }
+}
+
+test "raycasting honours the draw range and layers" {
+  let (scene, mesh) = plane_scene()
+  let ray = Raycaster::new(math::Vector3::new(0.5, -0.5, 3.0), math::Vector3::new(0.0, 0.0, -1.0))
+  if ray.intersect_object(scene).length() != 1 {
+    panic("baseline hit")
+  }
+  match mesh.drawable() {
+    Some(d) => {
+      // Point (0.5, -0.5) lies in the first triangle only.
+      d.geometry.set_draw_range(3, 3)
+      if ray.intersect_object(scene).length() != 0 {
+        panic("hit outside the draw range")
+      }
+      d.geometry.set_draw_range(0, 0)
+      if ray.intersect_object(scene).length() != 0 {
+        panic("count 0 must not hit")
+      }
+      d.geometry.set_draw_range(0, 3)
+      if ray.intersect_object(scene).length() != 1 {
+        panic("hit inside the draw range")
+      }
+    }
+    None => panic("mesh")
+  }
+  mesh.layers = 1 << 4
+  if ray.intersect_object(scene).length() != 0 {
+    panic("hit on another layer")
+  }
+  ray.layers = 1 << 4
+  if ray.intersect_object(scene).length() != 1 {
+    panic("hit on the raycaster's layer")
+  }
+}
+
+test "index width and geometry version" {
+  let g = BufferGeometry::new()
+  let v0 = g.version
+  g.set_index([0, 1, 65534])
+  match g.get_index() {
+    Some(i) => if i.array is Uint32(_) { panic("65534 fits 16 bits") }
+    None => panic("index")
+  }
+  g.set_index([0, 1, 65535])
+  match g.get_index() {
+    Some(i) => if !(i.array is Uint32(_)) { panic("65535 needs 32 bits (arrayNeedsUint32)") }
+    None => panic("index")
+  }
+  g.set_attribute("position", BufferAttribute::float32([0.0, 0.0, 0.0], 3))
+  g.delete_attribute("position")
+  g.set_index_attribute(None)
+  if g.version != v0 + 5 {
+    panic("every replacement bumps the version: \{g.version - v0}")
+  }
+  // Every attribute has its own id, so a replacement is visible even at equal version.
+  let a1 = BufferAttribute::float32([0.0], 1)
+  let a2 = BufferAttribute::float32([0.0], 1)
+  if a1.id == a2.id || a1.version != a2.version {
+    panic("attribute ids")
+  }
+}

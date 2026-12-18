@@ -1,0 +1,411 @@
+///| Vectors (Three.js r187 `Vector2`, `Vector3`, `Vector4`) as immutable values:
+///| every operation returns a new vector instead of mutating the receiver.
+
+///|
+pub val struct Vector2 {
+  x : Double
+  y : Double
+}
+
+///|
+pub fn Vector2::new(x : Double, y : Double) -> Vector2 {
+  Vector2::{ x, y }
+}
+
+///|
+pub fn Vector2::zero() -> Vector2 {
+  Vector2::{ x: 0.0, y: 0.0 }
+}
+
+///|
+pub fn Vector2::add(self : Vector2, v : Vector2) -> Vector2 {
+  Vector2::{ x: self.x + v.x, y: self.y + v.y }
+}
+
+///|
+pub fn Vector2::sub(self : Vector2, v : Vector2) -> Vector2 {
+  Vector2::{ x: self.x - v.x, y: self.y - v.y }
+}
+
+///|
+pub fn Vector2::multiply(self : Vector2, v : Vector2) -> Vector2 {
+  Vector2::{ x: self.x * v.x, y: self.y * v.y }
+}
+
+///|
+pub fn Vector2::multiply_scalar(self : Vector2, s : Double) -> Vector2 {
+  Vector2::{ x: self.x * s, y: self.y * s }
+}
+
+///|
+pub fn Vector2::dot(self : Vector2, v : Vector2) -> Double {
+  self.x * v.x + self.y * v.y
+}
+
+///|
+pub fn Vector2::cross(self : Vector2, v : Vector2) -> Double {
+  self.x * v.y - self.y * v.x
+}
+
+///|
+pub fn Vector2::length_sq(self : Vector2) -> Double {
+  self.x * self.x + self.y * self.y
+}
+
+///|
+pub fn Vector2::length(self : Vector2) -> Double {
+  (self.x * self.x + self.y * self.y).sqrt()
+}
+
+///|
+pub fn Vector2::normalize(self : Vector2) -> Vector2 {
+  let l = self.length()
+  self.multiply_scalar(1.0 / (if l == 0.0 { 1.0 } else { l }))
+}
+
+///|
+pub fn Vector2::lerp(self : Vector2, v : Vector2, alpha : Double) -> Vector2 {
+  Vector2::{ x: self.x + (v.x - self.x) * alpha, y: self.y + (v.y - self.y) * alpha }
+}
+
+///| `Vector2.applyMatrix3`.
+pub fn Vector2::apply_matrix3(self : Vector2, m : Matrix3) -> Vector2 {
+  let x = self.x
+  let y = self.y
+  Vector2::{ x: m.e0 * x + m.e3 * y + m.e6, y: m.e1 * x + m.e4 * y + m.e7 }
+}
+
+///|
+pub fn Vector2::equals(self : Vector2, v : Vector2) -> Bool {
+  self.x == v.x && self.y == v.y
+}
+
+///|
+pub val struct Vector3 {
+  x : Double
+  y : Double
+  z : Double
+}
+
+///|
+pub fn Vector3::new(x : Double, y : Double, z : Double) -> Vector3 {
+  Vector3::{ x, y, z }
+}
+
+///|
+pub fn Vector3::zero() -> Vector3 {
+  Vector3::{ x: 0.0, y: 0.0, z: 0.0 }
+}
+
+///|
+pub fn Vector3::one() -> Vector3 {
+  Vector3::{ x: 1.0, y: 1.0, z: 1.0 }
+}
+
+///|
+pub fn Vector3::splat(s : Double) -> Vector3 {
+  Vector3::{ x: s, y: s, z: s }
+}
+
+///|
+pub fn Vector3::with_x(self : Vector3, x : Double) -> Vector3 {
+  Vector3::{ ..self, x, }
+}
+
+///|
+pub fn Vector3::with_y(self : Vector3, y : Double) -> Vector3 {
+  Vector3::{ ..self, y, }
+}
+
+///|
+pub fn Vector3::with_z(self : Vector3, z : Double) -> Vector3 {
+  Vector3::{ ..self, z, }
+}
+
+///|
+pub fn Vector3::add(self : Vector3, v : Vector3) -> Vector3 {
+  Vector3::{ x: self.x + v.x, y: self.y + v.y, z: self.z + v.z }
+}
+
+///|
+pub fn Vector3::add_scalar(self : Vector3, s : Double) -> Vector3 {
+  Vector3::{ x: self.x + s, y: self.y + s, z: self.z + s }
+}
+
+///|
+pub fn Vector3::add_scaled(self : Vector3, v : Vector3, s : Double) -> Vector3 {
+  Vector3::{ x: self.x + v.x * s, y: self.y + v.y * s, z: self.z + v.z * s }
+}
+
+///|
+pub fn Vector3::sub(self : Vector3, v : Vector3) -> Vector3 {
+  Vector3::{ x: self.x - v.x, y: self.y - v.y, z: self.z - v.z }
+}
+
+///|
+pub fn Vector3::multiply(self : Vector3, v : Vector3) -> Vector3 {
+  Vector3::{ x: self.x * v.x, y: self.y * v.y, z: self.z * v.z }
+}
+
+///|
+pub fn Vector3::multiply_scalar(self : Vector3, s : Double) -> Vector3 {
+  Vector3::{ x: self.x * s, y: self.y * s, z: self.z * s }
+}
+
+///| `divideScalar(s)` is `multiplyScalar(1 / s)` in Three.js.
+pub fn Vector3::divide_scalar(self : Vector3, s : Double) -> Vector3 {
+  self.multiply_scalar(1.0 / s)
+}
+
+///|
+pub fn Vector3::negate(self : Vector3) -> Vector3 {
+  Vector3::{ x: -self.x, y: -self.y, z: -self.z }
+}
+
+///|
+pub fn Vector3::dot(self : Vector3, v : Vector3) -> Double {
+  self.x * v.x + self.y * v.y + self.z * v.z
+}
+
+///|
+pub fn Vector3::cross(self : Vector3, b : Vector3) -> Vector3 {
+  let ax = self.x
+  let ay = self.y
+  let az = self.z
+  Vector3::{
+    x: ay * b.z - az * b.y,
+    y: az * b.x - ax * b.z,
+    z: ax * b.y - ay * b.x,
+  }
+}
+
+///|
+pub fn Vector3::length_sq(self : Vector3) -> Double {
+  self.x * self.x + self.y * self.y + self.z * self.z
+}
+
+///|
+pub fn Vector3::length(self : Vector3) -> Double {
+  (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
+}
+
+///|
+pub fn Vector3::manhattan_length(self : Vector3) -> Double {
+  self.x.abs() + self.y.abs() + self.z.abs()
+}
+
+///| Zero-length vectors stay zero (Three.js divides by `length() || 1`).
+pub fn Vector3::normalize(self : Vector3) -> Vector3 {
+  let l = self.length()
+  self.divide_scalar(if l == 0.0 || l.is_nan() { 1.0 } else { l })
+}
+
+///|
+pub fn Vector3::set_length(self : Vector3, length : Double) -> Vector3 {
+  self.normalize().multiply_scalar(length)
+}
+
+///|
+pub fn Vector3::distance_to_squared(self : Vector3, v : Vector3) -> Double {
+  let dx = self.x - v.x
+  let dy = self.y - v.y
+  let dz = self.z - v.z
+  dx * dx + dy * dy + dz * dz
+}
+
+///|
+pub fn Vector3::distance_to(self : Vector3, v : Vector3) -> Double {
+  self.distance_to_squared(v).sqrt()
+}
+
+///|
+pub fn Vector3::min(self : Vector3, v : Vector3) -> Vector3 {
+  Vector3::{ x: self.x.min(v.x), y: self.y.min(v.y), z: self.z.min(v.z) }
+}
+
+///|
+pub fn Vector3::max(self : Vector3, v : Vector3) -> Vector3 {
+  Vector3::{ x: self.x.max(v.x), y: self.y.max(v.y), z: self.z.max(v.z) }
+}
+
+///|
+pub fn Vector3::lerp(self : Vector3, v : Vector3, alpha : Double) -> Vector3 {
+  Vector3::{
+    x: self.x + (v.x - self.x) * alpha,
+    y: self.y + (v.y - self.y) * alpha,
+    z: self.z + (v.z - self.z) * alpha,
+  }
+}
+
+///|
+pub fn Vector3::apply_matrix3(self : Vector3, m : Matrix3) -> Vector3 {
+  let x = self.x
+  let y = self.y
+  let z = self.z
+  Vector3::{
+    x: m.e0 * x + m.e3 * y + m.e6 * z,
+    y: m.e1 * x + m.e4 * y + m.e7 * z,
+    z: m.e2 * x + m.e5 * y + m.e8 * z,
+  }
+}
+
+///|
+pub fn Vector3::apply_normal_matrix(self : Vector3, m : Matrix3) -> Vector3 {
+  self.apply_matrix3(m).normalize()
+}
+
+///| Point transform with perspective divide (`Vector3.applyMatrix4`).
+pub fn Vector3::apply_matrix4(self : Vector3, e : Matrix4) -> Vector3 {
+  let x = self.x
+  let y = self.y
+  let z = self.z
+  let w = 1.0 / (e.e3 * x + e.e7 * y + e.e11 * z + e.e15)
+  Vector3::{
+    x: (e.e0 * x + e.e4 * y + e.e8 * z + e.e12) * w,
+    y: (e.e1 * x + e.e5 * y + e.e9 * z + e.e13) * w,
+    z: (e.e2 * x + e.e6 * y + e.e10 * z + e.e14) * w,
+  }
+}
+
+///| Direction transform, normalized (`Vector3.transformDirection`).
+pub fn Vector3::transform_direction(self : Vector3, e : Matrix4) -> Vector3 {
+  let x = self.x
+  let y = self.y
+  let z = self.z
+  Vector3::{
+    x: e.e0 * x + e.e4 * y + e.e8 * z,
+    y: e.e1 * x + e.e5 * y + e.e9 * z,
+    z: e.e2 * x + e.e6 * y + e.e10 * z,
+  }.normalize()
+}
+
+///|
+pub fn Vector3::apply_quaternion(self : Vector3, q : Quaternion) -> Vector3 {
+  let vx = self.x
+  let vy = self.y
+  let vz = self.z
+  let tx = 2.0 * (q.y * vz - q.z * vy)
+  let ty = 2.0 * (q.z * vx - q.x * vz)
+  let tz = 2.0 * (q.x * vy - q.y * vx)
+  Vector3::{
+    x: vx + q.w * tx + q.y * tz - q.z * ty,
+    y: vy + q.w * ty + q.z * tx - q.x * tz,
+    z: vz + q.w * tz + q.x * ty - q.y * tx,
+  }
+}
+
+///|
+pub fn Vector3::apply_euler(self : Vector3, e : Euler) -> Vector3 {
+  self.apply_quaternion(Quaternion::from_euler(e))
+}
+
+///|
+pub fn Vector3::apply_axis_angle(self : Vector3, axis : Vector3, angle : Double) -> Vector3 {
+  self.apply_quaternion(Quaternion::from_axis_angle(axis, angle))
+}
+
+///| `Vector3.setFromMatrixPosition`.
+pub fn Vector3::from_matrix_position(m : Matrix4) -> Vector3 {
+  Vector3::{ x: m.e12, y: m.e13, z: m.e14 }
+}
+
+///| `Vector3.setFromMatrixColumn`.
+pub fn Vector3::from_matrix_column(m : Matrix4, index : Int) -> Vector3 {
+  match index {
+    0 => Vector3::{ x: m.e0, y: m.e1, z: m.e2 }
+    1 => Vector3::{ x: m.e4, y: m.e5, z: m.e6 }
+    2 => Vector3::{ x: m.e8, y: m.e9, z: m.e10 }
+    _ => Vector3::{ x: m.e12, y: m.e13, z: m.e14 }
+  }
+}
+
+///| `Vector3.setFromMatrixScale`.
+pub fn Vector3::from_matrix_scale(m : Matrix4) -> Vector3 {
+  Vector3::{
+    x: Vector3::from_matrix_column(m, 0).length(),
+    y: Vector3::from_matrix_column(m, 1).length(),
+    z: Vector3::from_matrix_column(m, 2).length(),
+  }
+}
+
+///|
+pub fn Vector3::equals(self : Vector3, v : Vector3) -> Bool {
+  self.x == v.x && self.y == v.y && self.z == v.z
+}
+
+///|
+pub fn Vector3::is_finite(self : Vector3) -> Bool {
+  self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+}
+
+///|
+pub fn Vector3::to_string(self : Vector3) -> String {
+  "(\{self.x}, \{self.y}, \{self.z})"
+}
+
+///|
+pub val struct Vector4 {
+  x : Double
+  y : Double
+  z : Double
+  w : Double
+}
+
+///|
+pub fn Vector4::new(x : Double, y : Double, z : Double, w : Double) -> Vector4 {
+  Vector4::{ x, y, z, w }
+}
+
+///|
+pub fn Vector4::from_vector3(v : Vector3, w : Double) -> Vector4 {
+  Vector4::{ x: v.x, y: v.y, z: v.z, w }
+}
+
+///|
+pub fn Vector4::add(self : Vector4, v : Vector4) -> Vector4 {
+  Vector4::{ x: self.x + v.x, y: self.y + v.y, z: self.z + v.z, w: self.w + v.w }
+}
+
+///|
+pub fn Vector4::sub(self : Vector4, v : Vector4) -> Vector4 {
+  Vector4::{ x: self.x - v.x, y: self.y - v.y, z: self.z - v.z, w: self.w - v.w }
+}
+
+///|
+pub fn Vector4::multiply_scalar(self : Vector4, s : Double) -> Vector4 {
+  Vector4::{ x: self.x * s, y: self.y * s, z: self.z * s, w: self.w * s }
+}
+
+///|
+pub fn Vector4::dot(self : Vector4, v : Vector4) -> Double {
+  self.x * v.x + self.y * v.y + self.z * v.z + self.w * v.w
+}
+
+///|
+pub fn Vector4::length(self : Vector4) -> Double {
+  self.dot(self).sqrt()
+}
+
+///| Homogeneous transform without divide (`Vector4.applyMatrix4`).
+pub fn Vector4::apply_matrix4(self : Vector4, e : Matrix4) -> Vector4 {
+  let x = self.x
+  let y = self.y
+  let z = self.z
+  let w = self.w
+  Vector4::{
+    x: e.e0 * x + e.e4 * y + e.e8 * z + e.e12 * w,
+    y: e.e1 * x + e.e5 * y + e.e9 * z + e.e13 * w,
+    z: e.e2 * x + e.e6 * y + e.e10 * z + e.e14 * w,
+    w: e.e3 * x + e.e7 * y + e.e11 * z + e.e15 * w,
+  }
+}
+
+///|
+pub fn Vector4::xyz(self : Vector4) -> Vector3 {
+  Vector3::{ x: self.x, y: self.y, z: self.z }
+}
+
+///|
+pub fn Vector4::equals(self : Vector4, v : Vector4) -> Bool {
+  self.x == v.x && self.y == v.y && self.z == v.z && self.w == v.w
+}

@@ -1,0 +1,219 @@
+///| Translation of generated WGSL to GLSL ES 3.00 and MSL 2.x (`wgsl` package),
+///| and std140 / MSL-identical uniform block packing.
+
+import "math"
+import "materials"
+import "wgsl"
+
+///| A program in every target language.
+pub struct CompiledProgram {
+  key : ProgramKey
+  wgsl_source : String
+  glsl_vertex : String
+  glsl_fragment : String
+  msl_source : String
+  msl_vertex_entry : String
+  msl_fragment_entry : String
+}
+
+///| Generates and translates `key`; errors carry `line:col` from `wgsl`.
+pub fn compile(key : ProgramKey) -> Result[CompiledProgram, String] {
+  let src = generate_wgsl(key)
+  let vs = match wgsl::compile_to_glsl(src, wgsl::CompileOptions::with_entry_point("vs_main")) {
+    Ok(m) => m.source
+    Err(e) => return Err("glsl vs \{e.line}:\{e.col}: \{e.message}")
+  }
+  let fs = match wgsl::compile_to_glsl(src, wgsl::CompileOptions::with_entry_point("fs_main")) {
+    Ok(m) => m.source
+    Err(e) => return Err("glsl fs \{e.line}:\{e.col}: \{e.message}")
+  }
+  let msl = match wgsl::compile_to_msl(src, wgsl::CompileOptions::default()) {
+    Ok(m) => m.source
+    Err(e) => return Err("msl \{e.line}:\{e.col}: \{e.message}")
+  }
+  Ok(CompiledProgram::{
+    key,
+    wgsl_source: src,
+    glsl_vertex: vs,
+    glsl_fragment: fs,
+    msl_source: msl,
+    msl_vertex_entry: "vs_main",
+    msl_fragment_entry: "fs_main",
+  })
+}
+
+fn put_mat4(buf : FixedArray[Float], off : Int, m : math::Matrix4) -> Unit {
+  let e = m.elements()
+  for i in 0..16 {
+    buf[off + i] = e[i].to_float()
+  }
+}
+
+fn put_mat3_as_mat4(buf : FixedArray[Float], off : Int, m : math::Matrix3) -> Unit {
+  // Columns as vec4f with w = 0.
+  buf[off] = m.e0.to_float()
+  buf[off + 1] = m.e1.to_float()
+  buf[off + 2] = m.e2.to_float()
+  buf[off + 4] = m.e3.to_float()
+  buf[off + 5] = m.e4.to_float()
+  buf[off + 6] = m.e5.to_float()
+  buf[off + 8] = m.e6.to_float()
+  buf[off + 9] = m.e7.to_float()
+  buf[off + 10] = m.e8.to_float()
+}
+
+fn put4(buf : FixedArray[Float], off : Int, x : Double, y : Double, z : Double, w : Double) -> Unit {
+  buf[off] = x.to_float()
+  buf[off + 1] = y.to_float()
+  buf[off + 2] = z.to_float()
+  buf[off + 3] = w.to_float()
+}
+
+///| A directional light uniform in view space.
+pub val struct PackedDirectional {
+  direction : math::Vector3
+  color : math::Color
+}
+
+///| A point light uniform in view space.
+pub val struct PackedPoint {
+  position : math::Vector3
+  color : math::Color
+  distance : Double
+  decay : Double
+}
+
+///| A spot light uniform in view space.
+pub val struct PackedSpot {
+  position : math::Vector3
+  direction : math::Vector3
+  color : math::Color
+  distance : Double
+  decay : Double
+  cone_cos : Double
+  penumbra_cos : Double
+}
+
+///| A hemisphere light uniform in view space.
+pub val struct PackedHemi {
+  direction : math::Vector3
+  sky : math::Color
+  ground : math::Color
+}
+
+///| Per-frame values (`Frame` block).
+pub struct FrameValues {
+  projection : math::Matrix4
+  view : math::Matrix4
+  is_orthographic : Bool
+  tone_mapping_exposure : Double
+  ///| Clip depth is `[0, 1]` (WebGPU / Metal convention).
+  depth_zero_to_one : Bool
+  ///| Fog color in the output (sRGB) space, like Three.js `fogColor`.
+  fog_color : (Double, Double, Double)
+  fog_near : Double
+  fog_far : Double
+  fog_density : Double
+  ambient : math::Color
+  directional : Array[PackedDirectional]
+  point : Array[PackedPoint]
+  spot : Array[PackedSpot]
+  hemi : Array[PackedHemi]
+  ///| Drawing buffer (or render target) size in pixels, for point sprites.
+  viewport_width : Int
+  viewport_height : Int
+  ///| `scale` of `refreshUniformsPoints`: half the canvas height in CSS pixels.
+  point_scale : Double
+}
+
+///| Packs the `Frame` block (`FRAME_FLOATS` floats); light slots follow the
+///| generator's order (directional, point, spot, hemisphere); only the lights
+///| `fit_lights` keeps are packed, exactly the ones the generated program reads.
+pub fn pack_frame(v : FrameValues) -> FixedArray[Float] {
+  let buf : FixedArray[Float] = FixedArray::make(FRAME_FLOATS, 0.0)
+  put_mat4(buf, 0, v.projection)
+  put_mat4(buf, 16, v.view)
+  put4(
+    buf,
+    32,
+    if v.is_orthographic { 1.0 } else { 0.0 },
+    v.tone_mapping_exposure,
+    if v.depth_zero_to_one { 1.0 } else { 0.0 },
+    0.0,
+  )
+  put4(buf, 36, v.fog_color.0, v.fog_color.1, v.fog_color.2, 0.0)
+  put4(buf, 40, v.fog_near, v.fog_far, v.fog_density, 0.0)
+  put4(buf, 44, v.ambient.r, v.ambient.g, v.ambient.b, 0.0)
+  put4(buf, 48, v.viewport_width.max(1).to_double(), v.viewport_height.max(1).to_double(), v.point_scale, 0.0)
+  let (nd, np, ns, nh) = fit_lights(v.directional.length(), v.point.length(), v.spot.length(), v.hemi.length())
+  let mut slot = 0
+  let emit = fn(s : Int, x : Double, y : Double, z : Double, w : Double) {
+    put4(buf, FRAME_LIGHTS_OFFSET + s * 4, x, y, z, w)
+  }
+  for i in 0..nd {
+    let d = v.directional[i]
+    emit(slot, d.direction.x, d.direction.y, d.direction.z, 0.0)
+    emit(slot + 1, d.color.r, d.color.g, d.color.b, 0.0)
+    slot += DIR_VEC4
+  }
+  for i in 0..np {
+    let p = v.point[i]
+    emit(slot, p.position.x, p.position.y, p.position.z, p.distance)
+    emit(slot + 1, p.color.r, p.color.g, p.color.b, p.decay)
+    slot += POINT_VEC4
+  }
+  for i in 0..ns {
+    let s = v.spot[i]
+    emit(slot, s.position.x, s.position.y, s.position.z, s.distance)
+    emit(slot + 1, s.direction.x, s.direction.y, s.direction.z, s.decay)
+    emit(slot + 2, s.color.r, s.color.g, s.color.b, s.cone_cos)
+    emit(slot + 3, s.penumbra_cos, 0.0, 0.0, 0.0)
+    slot += SPOT_VEC4
+  }
+  for i in 0..nh {
+    let h = v.hemi[i]
+    emit(slot, h.direction.x, h.direction.y, h.direction.z, 0.0)
+    emit(slot + 1, h.sky.r, h.sky.g, h.sky.b, 0.0)
+    emit(slot + 2, h.ground.r, h.ground.g, h.ground.b, 0.0)
+    slot += HEMI_VEC4
+  }
+  buf
+}
+
+///| Packs the `Object` block (`OBJECT_FLOATS` floats) for one draw, with the
+///| uniform values Three.js `refreshUniforms*` would set.
+pub fn pack_object(
+  model_view : math::Matrix4,
+  normal_matrix : math::Matrix3,
+  material : materials::Material,
+  pixel_ratio~ : Double = 1.0,
+) -> FixedArray[Float] {
+  let buf : FixedArray[Float] = FixedArray::make(OBJECT_FLOATS, 0.0)
+  put_mat4(buf, 0, model_view)
+  put_mat3_as_mat4(buf, 16, normal_matrix)
+  let uv = match material.map {
+    Some(t) => {
+      if t.matrix_auto_update {
+        t.update_matrix()
+      }
+      t.matrix
+    }
+    None => math::Matrix3::identity()
+  }
+  put_mat3_as_mat4(buf, 32, uv)
+  let c = material.color
+  put4(buf, 48, c.r, c.g, c.b, material.opacity)
+  let e = material.emissive.multiply_scalar(material.emissive_intensity)
+  // Sprite size: PointsMaterial.size * pixelRatio with its sizeAttenuation; any
+  // other material on a Points object draws 1-pixel points.
+  let is_points = material.kind.to_int() == materials::MaterialKind::Points.to_int()
+  let (point_size, attenuate) = if is_points { (material.size * pixel_ratio, material.size_attenuation) } else { (1.0, false) }
+  // emissive.w: sizeAttenuation.
+  put4(buf, 52, e.r, e.g, e.b, if attenuate { 1.0 } else { 0.0 })
+  let s = material.specular
+  // refreshUniformsPhong: shininess = max(shininess, 1e-4) to prevent pow(0, 0).
+  put4(buf, 56, s.r, s.g, s.b, material.shininess.max(1.0e-4))
+  // params.w: refreshUniformsPoints size = material.size * pixelRatio.
+  put4(buf, 60, material.roughness, material.metalness, material.alpha_test, point_size)
+  buf
+}

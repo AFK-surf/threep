@@ -1,0 +1,177 @@
+///| Lights (Three.js r187, physically based units, `useLegacyLights = false`)
+///| and the per-frame light uniform state that `WebGLLights` computes.
+
+import "math"
+import "core"
+
+///| Namespace for `AmbientLight::new`.
+pub struct AmbientLight {}
+
+///| `new AmbientLight(color, intensity)`.
+pub fn AmbientLight::new(into color~ : math::Color = math::Color::white(), intensity~ : Double = 1.0) -> core::Object3D {
+  core::Light::node(.Ambient, color, intensity)
+}
+
+///| Namespace for `HemisphereLight::new`.
+pub struct HemisphereLight {}
+
+///| `new HemisphereLight(skyColor, groundColor, intensity)`; sky direction is the node position.
+pub fn HemisphereLight::new(
+  into sky_color~ : math::Color = math::Color::white(),
+  into ground_color~ : math::Color = math::Color::white(),
+  intensity~ : Double = 1.0,
+) -> core::Object3D {
+  let o = core::Light::node(.Hemisphere, sky_color, intensity)
+  if o.light() is Some(l) {
+    l.ground_color = ground_color
+  }
+  o.position = core::DEFAULT_UP
+  o.update_matrix()
+  o
+}
+
+///| Namespace for `DirectionalLight::new`.
+pub struct DirectionalLight {}
+
+///| `new DirectionalLight(color, intensity)`: shines from its position toward `target`.
+pub fn DirectionalLight::new(into color~ : math::Color = math::Color::white(), intensity~ : Double = 1.0) -> core::Object3D {
+  let o = core::Light::node(.Directional, color, intensity)
+  o.position = core::DEFAULT_UP
+  o.update_matrix()
+  o
+}
+
+///| Namespace for `PointLight::new`.
+pub struct PointLight {}
+
+///| `new PointLight(color, intensity, distance, decay)` (intensity in candela).
+pub fn PointLight::new(
+  into color~ : math::Color = math::Color::white(),
+  intensity~ : Double = 1.0,
+  distance~ : Double = 0.0,
+  decay~ : Double = 2.0,
+) -> core::Object3D {
+  let o = core::Light::node(.Point, color, intensity)
+  if o.light() is Some(l) {
+    l.distance = distance
+    l.decay = decay
+  }
+  o
+}
+
+///| Namespace for `SpotLight::new`.
+pub struct SpotLight {}
+
+///| `new SpotLight(color, intensity, distance, angle, penumbra, decay)`.
+pub fn SpotLight::new(
+  into color~ : math::Color = math::Color::white(),
+  intensity~ : Double = 1.0,
+  distance~ : Double = 0.0,
+  angle~ : Double = math::PI / 3.0,
+  penumbra~ : Double = 0.0,
+  decay~ : Double = 2.0,
+) -> core::Object3D {
+  let o = core::Light::node(.Spot, color, intensity)
+  if o.light() is Some(l) {
+    l.distance = distance
+    l.angle = angle
+    l.penumbra = penumbra
+    l.decay = decay
+  }
+  o.position = core::DEFAULT_UP
+  o.update_matrix()
+  o
+}
+
+///| View-space directional light uniform.
+pub val struct DirectionalUniform {
+  direction : math::Vector3
+  color : math::Color
+}
+
+///| View-space point light uniform.
+pub val struct PointUniform {
+  position : math::Vector3
+  color : math::Color
+  distance : Double
+  decay : Double
+}
+
+///| View-space spot light uniform.
+pub val struct SpotUniform {
+  position : math::Vector3
+  direction : math::Vector3
+  color : math::Color
+  distance : Double
+  decay : Double
+  cone_cos : Double
+  penumbra_cos : Double
+}
+
+///| View-space hemisphere light uniform.
+pub val struct HemisphereUniform {
+  direction : math::Vector3
+  sky_color : math::Color
+  ground_color : math::Color
+}
+
+///| All light uniforms of a frame (`WebGLLights.state`).
+pub struct LightState {
+  ambient : math::Color
+  directional : Array[DirectionalUniform]
+  point : Array[PointUniform]
+  spot : Array[SpotUniform]
+  hemi : Array[HemisphereUniform]
+}
+
+///|
+pub fn LightState::count(self : LightState) -> Int {
+  self.directional.length() + self.point.length() + self.spot.length() + self.hemi.length()
+}
+
+///| `WebGLLights.setup` + `setupView`: colors times intensity, positions and
+///| directions in view space (`view` = camera `matrixWorldInverse`). Light nodes
+///| must have current world matrices; `target`s are used as they are, like Three.js.
+pub fn setup_lights(lights : Array[core::Object3D], view : math::Matrix4) -> LightState {
+  let mut ambient = math::Color::black()
+  let directional : Array[DirectionalUniform] = []
+  let point : Array[PointUniform] = []
+  let spot : Array[SpotUniform] = []
+  let hemi : Array[HemisphereUniform] = []
+  for node in lights {
+    let l = match node.light() {
+      Some(l) => l
+      None => continue
+    }
+    let color = l.color.multiply_scalar(l.intensity)
+    let pos = math::Vector3::from_matrix_position(node.matrix_world)
+    match l.kind {
+      Ambient => ambient = ambient.add(color)
+      Directional => {
+        let target = math::Vector3::from_matrix_position(l.target.matrix_world)
+        directional.push(DirectionalUniform::{ direction: pos.sub(target).transform_direction(view), color })
+      }
+      Spot => {
+        let target = math::Vector3::from_matrix_position(l.target.matrix_world)
+        spot.push(SpotUniform::{
+          position: pos.apply_matrix4(view),
+          direction: pos.sub(target).transform_direction(view),
+          color,
+          distance: l.distance,
+          decay: l.decay,
+          cone_cos: l.angle.cos(),
+          penumbra_cos: (l.angle * (1.0 - l.penumbra)).cos(),
+        })
+      }
+      Point =>
+      point.push(PointUniform::{ position: pos.apply_matrix4(view), color, distance: l.distance, decay: l.decay })
+      Hemisphere =>
+      hemi.push(HemisphereUniform::{
+        direction: pos.transform_direction(view),
+        sky_color: color,
+        ground_color: l.ground_color.multiply_scalar(l.intensity),
+      })
+    }
+  }
+  LightState::{ ambient, directional, point, spot, hemi }
+}

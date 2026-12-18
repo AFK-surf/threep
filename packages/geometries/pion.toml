@@ -1,0 +1,8 @@
+[package]
+name = "geometries"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+math = { workspace = true }
+core = { workspace = true }

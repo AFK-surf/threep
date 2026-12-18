@@ -1,0 +1,24 @@
+{
+	"three": "r187",
+	"angle": "gl-egl",
+	"browser": "Chrome/156.0.8078.149",
+	"gl_renderer": "ANGLE (Mesa, llvmpipe (LLVM 19.1.7 256 bits), OpenGL ES 3.2)",
+	"gl_version": "WebGL 2.0 (OpenGL ES 3.0 Chromium)",
+	"size": [
+		512,
+		512
+	],
+	"antialias": false,
+	"scenes": [
+		"00_cal_rgb_ramp",
+		"00_cal_single_light",
+		"01_basic_box",
+		"02_transforms_geometries",
+		"03_normal_material",
+		"04_textured_srgb",
+		"05_lambert_multilight",
+		"06_phong_specular",
+		"07_alpha_fog",
+		"08_pbr_direct_tonemap"
+	]
+}

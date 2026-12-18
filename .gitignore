@@ -3,3 +3,4 @@ tools/oracle/out/
 /out/
 *.tmp.png
 .DS_Store
+__pycache__/

@@ -1,0 +1,40 @@
+# ThreeP workspace.
+[workspace]
+members = [
+  "packages/math",
+  "packages/textures",
+  "packages/materials",
+  "packages/core",
+  "packages/geometries",
+  "packages/lights",
+  "packages/shaders",
+  "packages/renderer",
+  "packages/threep",
+  "packages/threep/consumer",
+  "tools/oracle/scenes",
+  "tools/oracle/render",
+]
+
+[workspace.dependencies]
+math = { path = "packages/math" }
+textures = { path = "packages/textures" }
+materials = { path = "packages/materials" }
+core = { path = "packages/core" }
+geometries = { path = "packages/geometries" }
+lights = { path = "packages/lights" }
+shaders = { path = "packages/shaders" }
+renderer = { path = "packages/renderer" }
+oracle_scenes = { path = "tools/oracle/scenes" }
+threep = { path = "packages/threep" }
+
+# pion-packages, pinned to one revision.
+css_color = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "81404d66d938ba12a9de4162551b79c3c70327a0", subdir = "packages/css_color" }
+wgsl = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "81404d66d938ba12a9de4162551b79c3c70327a0", subdir = "packages/wgsl" }
+png = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "81404d66d938ba12a9de4162551b79c3c70327a0", subdir = "packages/png" }
+jpeg = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "81404d66d938ba12a9de4162551b79c3c70327a0", subdir = "packages/jpeg" }
+webp = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "81404d66d938ba12a9de4162551b79c3c70327a0", subdir = "packages/webp" }
+bmp = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "81404d66d938ba12a9de4162551b79c3c70327a0", subdir = "packages/bmp" }
+gif = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "81404d66d938ba12a9de4162551b79c3c70327a0", subdir = "packages/gif" }
+
+# pion-native (native GPU device).
+gpu = { git = "https://github.com/AFK-surf/pion-native.git", rev = "15d9013b626af93c6c32a49fa8315628fad3f47a", subdir = "packages/gpu" }

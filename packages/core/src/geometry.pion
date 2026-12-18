@@ -1,0 +1,442 @@
+///| `BufferAttribute` and `BufferGeometry` (Three.js r187).
+
+import "math"
+
+///| Typed storage of an attribute.
+pub enum AttributeArray {
+  Float32(FixedArray[Float])
+  Uint16(FixedArray[Int])
+  Uint32(FixedArray[Int])
+}
+
+let NEXT_ATTRIBUTE_ID : AtomicInt = AtomicInt::new(0)
+
+///| A typed vertex / index attribute (`BufferAttribute`).
+pub struct BufferAttribute {
+  ///| Unique per attribute (renderers key their uploads on `(id, version)`).
+  id : Int
+  mut array : AttributeArray
+  item_size : Int
+  mut normalized : Bool
+  ///| Bumped by `needs_update()`; renderers re-upload when it changes.
+  mut version : Int
+}
+
+///| `Float32BufferAttribute`: values are rounded to 32-bit floats like a `Float32Array`.
+pub fn BufferAttribute::float32(values : Array[Double], item_size : Int) -> BufferAttribute {
+  let a : FixedArray[Float] = FixedArray::make(values.length(), 0.0)
+  for i, v in values {
+    a[i] = v.to_float()
+  }
+  BufferAttribute::{ id: NEXT_ATTRIBUTE_ID.fetch_add(1), array: Float32(a), item_size, normalized: false, version: 0 }
+}
+
+///| `Float32BufferAttribute` from already rounded floats.
+pub fn BufferAttribute::from_floats(values : FixedArray[Float], item_size : Int) -> BufferAttribute {
+  BufferAttribute::{ id: NEXT_ATTRIBUTE_ID.fetch_add(1), array: Float32(values), item_size, normalized: false, version: 0 }
+}
+
+///| `Uint16BufferAttribute`.
+pub fn BufferAttribute::uint16(values : Array[Int], item_size : Int) -> BufferAttribute {
+  BufferAttribute::{
+    id: NEXT_ATTRIBUTE_ID.fetch_add(1),
+    array: Uint16(FixedArray::from_array(values)),
+    item_size,
+    normalized: false,
+    version: 0,
+  }
+}
+
+///| `Uint32BufferAttribute`.
+pub fn BufferAttribute::uint32(values : Array[Int], item_size : Int) -> BufferAttribute {
+  BufferAttribute::{
+    id: NEXT_ATTRIBUTE_ID.fetch_add(1),
+    array: Uint32(FixedArray::from_array(values)),
+    item_size,
+    normalized: false,
+    version: 0,
+  }
+}
+
+///| Index attribute for `values` (`setIndex` with an array): `Uint32` when any index is
+///| `>= 65535` (`arrayNeedsUint32`, r187 `utils.js`), else `Uint16`.
+pub fn BufferAttribute::index(values : Array[Int]) -> BufferAttribute {
+  let mut max = 0
+  for v in values {
+    if v > max {
+      max = v
+    }
+  }
+  if max >= 65535 {
+    BufferAttribute::uint32(values, 1)
+  } else {
+    BufferAttribute::uint16(values, 1)
+  }
+}
+
+///| Number of scalar components.
+pub fn BufferAttribute::length(self : BufferAttribute) -> Int {
+  match self.array {
+    Float32(a) => a.length()
+    Uint16(a) => a.length()
+    Uint32(a) => a.length()
+  }
+}
+
+///| Number of items (`array.length / itemSize`).
+pub fn BufferAttribute::count(self : BufferAttribute) -> Int {
+  self.length() / self.item_size
+}
+
+///| Component `k` of item `i`.
+pub fn BufferAttribute::get(self : BufferAttribute, i : Int, k : Int) -> Double {
+  let j = i * self.item_size + k
+  match self.array {
+    Float32(a) => a[j].to_double()
+    Uint16(a) => a[j].to_double()
+    Uint32(a) => a[j].to_double()
+  }
+}
+
+///|
+pub fn BufferAttribute::get_x(self : BufferAttribute, i : Int) -> Double {
+  self.get(i, 0)
+}
+
+///|
+pub fn BufferAttribute::get_y(self : BufferAttribute, i : Int) -> Double {
+  self.get(i, 1)
+}
+
+///|
+pub fn BufferAttribute::get_z(self : BufferAttribute, i : Int) -> Double {
+  self.get(i, 2)
+}
+
+///|
+pub fn BufferAttribute::get_w(self : BufferAttribute, i : Int) -> Double {
+  self.get(i, 3)
+}
+
+///| Integer value of item `i` (index attributes).
+pub fn BufferAttribute::get_index(self : BufferAttribute, i : Int) -> Int {
+  match self.array {
+    Float32(a) => a[i].to_int()
+    Uint16(a) => a[i]
+    Uint32(a) => a[i]
+  }
+}
+
+///|
+pub fn BufferAttribute::set(self : BufferAttribute, i : Int, k : Int, v : Double) -> Unit {
+  let j = i * self.item_size + k
+  match self.array {
+    Float32(a) => a[j] = v.to_float()
+    Uint16(a) => a[j] = v.to_int() & 0xFFFF
+    Uint32(a) => a[j] = v.to_int()
+  }
+}
+
+///|
+pub fn BufferAttribute::set_xyz(self : BufferAttribute, i : Int, x : Double, y : Double, z : Double) -> Unit {
+  self.set(i, 0, x)
+  self.set(i, 1, y)
+  self.set(i, 2, z)
+}
+
+///| Item `i` as a vector (`Vector3.fromBufferAttribute`).
+pub fn BufferAttribute::get_vector3(self : BufferAttribute, i : Int) -> math::Vector3 {
+  math::Vector3::new(self.get(i, 0), self.get(i, 1), self.get(i, 2))
+}
+
+///|
+pub fn BufferAttribute::needs_update(self : BufferAttribute) -> Unit {
+  self.version = self.version + 1
+}
+
+///| Float view of a `Float32` attribute (for upload).
+pub fn BufferAttribute::floats(self : BufferAttribute) -> Option[FixedArray[Float]] {
+  match self.array {
+    Float32(a) => Some(a)
+    _ => None
+  }
+}
+
+///| A draw range of the index (or vertex) buffer rendered with one material.
+pub val struct GeometryGroup {
+  start : Int
+  count : Int
+  material_index : Int
+}
+
+let NEXT_GEOMETRY_ID : AtomicInt = AtomicInt::new(0)
+
+///| `BufferGeometry`: named attributes, optional index, groups and bounds.
+pub struct BufferGeometry {
+  id : Int
+  mut name : String
+  ///| Private: replaced only through `set_attribute` / `delete_attribute` /
+  ///| `set_index*`, which bump `version`.
+  priv attributes : Map[String, BufferAttribute]
+  priv mut index_ : Option[BufferAttribute]
+  mut groups : Array[GeometryGroup]
+  mut bounding_box : Option[math::Box3]
+  mut bounding_sphere : Option[math::Sphere]
+  mut draw_start : Int
+  mut draw_count : Int
+  ///| Bumped whenever an attribute or the index is set, replaced or deleted, so a
+  ///| renderer rebuilds its buffers even when the new data has the same length.
+  mut version : Int
+}
+
+///|
+pub fn BufferGeometry::new() -> BufferGeometry {
+  BufferGeometry::{
+    id: NEXT_GEOMETRY_ID.fetch_add(1),
+    name: "",
+    attributes: Map::new(),
+    index_: None,
+    groups: [],
+    bounding_box: None,
+    bounding_sphere: None,
+    draw_start: 0,
+    draw_count: 2147483647,
+    version: 0,
+  }
+}
+
+///|
+pub fn BufferGeometry::set_attribute(self : BufferGeometry, name : String, a : BufferAttribute) -> Unit {
+  self.attributes.set(name, a)
+  self.version = self.version + 1
+}
+
+///|
+pub fn BufferGeometry::get_attribute(self : BufferGeometry, name : String) -> Option[BufferAttribute] {
+  self.attributes.get(name)
+}
+
+///|
+pub fn BufferGeometry::delete_attribute(self : BufferGeometry, name : String) -> Unit {
+  let _ = self.attributes.remove(name)
+  self.version = self.version + 1
+}
+
+///|
+pub fn BufferGeometry::has_attribute(self : BufferGeometry, name : String) -> Bool {
+  self.attributes.contains(name)
+}
+
+///|
+pub fn BufferGeometry::set_index(self : BufferGeometry, indices : Array[Int]) -> Unit {
+  self.index_ = Some(BufferAttribute::index(indices))
+  self.version = self.version + 1
+}
+
+///| `getIndex()`.
+pub fn BufferGeometry::get_index(self : BufferGeometry) -> Option[BufferAttribute] {
+  self.index_
+}
+
+///| `setIndex(attribute)` with a ready index attribute (`Uint16` / `Uint32`).
+pub fn BufferGeometry::set_index_attribute(self : BufferGeometry, index : Option[BufferAttribute]) -> Unit {
+  self.index_ = index
+  self.version = self.version + 1
+}
+
+///|
+pub fn BufferGeometry::add_group(self : BufferGeometry, start : Int, count : Int, material_index~ : Int = 0) -> Unit {
+  self.groups.push(GeometryGroup::{ start, count, material_index })
+}
+
+///|
+pub fn BufferGeometry::clear_groups(self : BufferGeometry) -> Unit {
+  self.groups.clear()
+}
+
+///|
+pub fn BufferGeometry::set_draw_range(self : BufferGeometry, start : Int, count : Int) -> Unit {
+  self.draw_start = start
+  self.draw_count = count
+}
+
+///| The draw range clamped to `[0, n)` as `(start, end)` (`renderBufferDirect`,
+///| `Mesh.raycast`), without overflowing for the default `count = Infinity`.
+pub fn BufferGeometry::draw_range_in(self : BufferGeometry, n : Int) -> (Int, Int) {
+  let start = self.draw_start.max(0)
+  let end = if self.draw_count >= n - self.draw_start.min(n) {
+    n
+  } else {
+    n.min(self.draw_start + self.draw_count)
+  }
+  (start, end.max(start))
+}
+
+///| Number of vertices.
+pub fn BufferGeometry::vertex_count(self : BufferGeometry) -> Int {
+  match self.attributes.get("position") {
+    Some(p) => p.count()
+    None => 0
+  }
+}
+
+///| Number of drawn elements (indices if indexed, else vertices).
+pub fn BufferGeometry::element_count(self : BufferGeometry) -> Int {
+  match self.index_ {
+    Some(i) => i.count()
+    None => self.vertex_count()
+  }
+}
+
+///| `computeBoundingBox`; non-finite positions are skipped.
+pub fn BufferGeometry::compute_bounding_box(self : BufferGeometry) -> Unit {
+  let mut b = math::Box3::empty()
+  if self.attributes.get("position") is Some(p) {
+    for i in 0..p.count() {
+      b = b.expand_by_point(p.get_vector3(i))
+    }
+  }
+  self.bounding_box = Some(b)
+}
+
+///| `computeBoundingSphere`: box center, radius to the farthest position.
+pub fn BufferGeometry::compute_bounding_sphere(self : BufferGeometry) -> Unit {
+  match self.attributes.get("position") {
+    Some(p) => {
+      let mut b = math::Box3::empty()
+      for i in 0..p.count() {
+        b = b.expand_by_point(p.get_vector3(i))
+      }
+      let center = b.center()
+      let mut max_sq = 0.0
+      for i in 0..p.count() {
+        let v = p.get_vector3(i)
+        if v.is_finite() {
+          max_sq = max_sq.max(center.distance_to_squared(v))
+        }
+      }
+      self.bounding_sphere = Some(math::Sphere::new(center, max_sq.sqrt()))
+    }
+    None => self.bounding_sphere = Some(math::Sphere::new(math::Vector3::zero(), 0.0))
+  }
+}
+
+///| `computeVertexNormals`: area-weighted face normals summed per vertex
+///| (accumulated through the float32 normal attribute, like Three.js).
+///| Degenerate triangles add nothing; isolated vertices keep a zero normal.
+pub fn BufferGeometry::compute_vertex_normals(self : BufferGeometry) -> Unit {
+  let pos = match self.attributes.get("position") {
+    Some(p) => p
+    None => return
+  }
+  let n = pos.count()
+  let normal = match self.attributes.get("normal") {
+    Some(a) if a.count() == n => {
+      for i in 0..n {
+        a.set_xyz(i, 0.0, 0.0, 0.0)
+      }
+      a
+    }
+    _ => {
+      let a = BufferAttribute::from_floats(FixedArray::make(n * 3, 0.0), 3)
+      self.set_attribute("normal", a)
+      a
+    }
+  }
+  let face = fn(a : Int, b : Int, c : Int) -> math::Vector3 {
+    let pa = pos.get_vector3(a)
+    let pb = pos.get_vector3(b)
+    let pc = pos.get_vector3(c)
+    pc.sub(pb).cross(pa.sub(pb))
+  }
+  match self.index_ {
+    Some(index) => {
+      let mut i = 0
+      while i + 2 < index.count() {
+        let va = index.get_index(i)
+        let vb = index.get_index(i + 1)
+        let vc = index.get_index(i + 2)
+        let cb = face(va, vb, vc)
+        let na = normal.get_vector3(va).add(cb)
+        let nb = normal.get_vector3(vb).add(cb)
+        let nc = normal.get_vector3(vc).add(cb)
+        normal.set_xyz(va, na.x, na.y, na.z)
+        normal.set_xyz(vb, nb.x, nb.y, nb.z)
+        normal.set_xyz(vc, nc.x, nc.y, nc.z)
+        i += 3
+      }
+    }
+    None => {
+      let mut i = 0
+      while i + 2 < n {
+        let cb = face(i, i + 1, i + 2)
+        normal.set_xyz(i, cb.x, cb.y, cb.z)
+        normal.set_xyz(i + 1, cb.x, cb.y, cb.z)
+        normal.set_xyz(i + 2, cb.x, cb.y, cb.z)
+        i += 3
+      }
+    }
+  }
+  self.normalize_normals()
+  normal.needs_update()
+}
+
+///| `normalizeNormals`; zero (and NaN) normals stay finite.
+pub fn BufferGeometry::normalize_normals(self : BufferGeometry) -> Unit {
+  if self.attributes.get("normal") is Some(normals) {
+    for i in 0..normals.count() {
+      let v = normals.get_vector3(i).normalize()
+      normals.set_xyz(i, v.x, v.y, v.z)
+    }
+  }
+}
+
+///| Applies `m` to positions and its normal matrix to normals (`applyMatrix4`).
+pub fn BufferGeometry::apply_matrix4(self : BufferGeometry, m : math::Matrix4) -> Unit {
+  if self.attributes.get("position") is Some(p) {
+    for i in 0..p.count() {
+      let v = p.get_vector3(i).apply_matrix4(m)
+      p.set_xyz(i, v.x, v.y, v.z)
+    }
+    p.needs_update()
+  }
+  if self.attributes.get("normal") is Some(nrm) {
+    let nm = math::Matrix3::normal_matrix(m)
+    for i in 0..nrm.count() {
+      let v = nrm.get_vector3(i).apply_normal_matrix(nm)
+      nrm.set_xyz(i, v.x, v.y, v.z)
+    }
+    nrm.needs_update()
+  }
+  if self.bounding_box is Some(_) {
+    self.compute_bounding_box()
+  }
+  if self.bounding_sphere is Some(_) {
+    self.compute_bounding_sphere()
+  }
+}
+
+///| `translate`.
+pub fn BufferGeometry::translate(self : BufferGeometry, x : Double, y : Double, z : Double) -> Unit {
+  self.apply_matrix4(math::Matrix4::make_translation(x, y, z))
+}
+
+///| `rotateX`.
+pub fn BufferGeometry::rotate_x(self : BufferGeometry, angle : Double) -> Unit {
+  self.apply_matrix4(math::Matrix4::make_rotation_x(angle))
+}
+
+///| `rotateY`.
+pub fn BufferGeometry::rotate_y(self : BufferGeometry, angle : Double) -> Unit {
+  self.apply_matrix4(math::Matrix4::make_rotation_y(angle))
+}
+
+///| `rotateZ`.
+pub fn BufferGeometry::rotate_z(self : BufferGeometry, angle : Double) -> Unit {
+  self.apply_matrix4(math::Matrix4::make_rotation_z(angle))
+}
+
+///| `scale`.
+pub fn BufferGeometry::scale(self : BufferGeometry, x : Double, y : Double, z : Double) -> Unit {
+  self.apply_matrix4(math::Matrix4::make_scale(x, y, z))
+}

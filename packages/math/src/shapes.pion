@@ -1,0 +1,486 @@
+///| `MathUtils` (Three.js r187) and bounding / intersection primitives:
+///| `Box3`, `Sphere`, `Plane`, `Frustum`, `Ray`.
+
+///|
+pub let PI : Double = 3.141592653589793
+
+///|
+pub let DEG2RAD : Double = 3.141592653589793 / 180.0
+
+///|
+pub let RAD2DEG : Double = 180.0 / 3.141592653589793
+
+///|
+pub fn deg_to_rad(degrees : Double) -> Double {
+  degrees * DEG2RAD
+}
+
+///|
+pub fn rad_to_deg(radians : Double) -> Double {
+  radians * RAD2DEG
+}
+
+///|
+pub fn clamp(value : Double, min : Double, max : Double) -> Double {
+  min.max(max.min(value))
+}
+
+///| `((n % m) + m) % m`.
+pub fn euclidean_modulo(n : Double, m : Double) -> Double {
+  let r = n - (n / m).trunc() * m
+  let s = r + m
+  s - (s / m).trunc() * m
+}
+
+///|
+pub fn lerp(x : Double, y : Double, t : Double) -> Double {
+  (1.0 - t) * x + t * y
+}
+
+///|
+pub fn inverse_lerp(x : Double, y : Double, value : Double) -> Double {
+  if x != y {
+    (value - x) / (y - x)
+  } else {
+    0.0
+  }
+}
+
+///|
+pub fn smoothstep(x : Double, min : Double, max : Double) -> Double {
+  if x <= min {
+    return 0.0
+  }
+  if x >= max {
+    return 1.0
+  }
+  let t = (x - min) / (max - min)
+  t * t * (3.0 - 2.0 * t)
+}
+
+///|
+pub fn smootherstep(x : Double, min : Double, max : Double) -> Double {
+  if x <= min {
+    return 0.0
+  }
+  if x >= max {
+    return 1.0
+  }
+  let t = (x - min) / (max - min)
+  t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+///|
+pub fn is_power_of_two(value : Int) -> Bool {
+  value > 0 && (value & (value - 1)) == 0
+}
+
+///| Axis-aligned bounding box. Empty boxes have `min = +inf`, `max = -inf`.
+pub val struct Box3 {
+  min : Vector3
+  max : Vector3
+}
+
+///|
+pub fn Box3::new(min : Vector3, max : Vector3) -> Box3 {
+  Box3::{ min, max }
+}
+
+///|
+pub fn Box3::empty() -> Box3 {
+  let inf = 1.0 / 0.0
+  Box3::{ min: Vector3::splat(inf), max: Vector3::splat(-inf) }
+}
+
+///|
+pub fn Box3::is_empty(self : Box3) -> Bool {
+  self.max.x < self.min.x || self.max.y < self.min.y || self.max.z < self.min.z
+}
+
+///| NaN points are ignored so one bad vertex cannot poison the box.
+pub fn Box3::expand_by_point(self : Box3, p : Vector3) -> Box3 {
+  if !p.is_finite() {
+    return self
+  }
+  Box3::{ min: self.min.min(p), max: self.max.max(p) }
+}
+
+///|
+pub fn Box3::from_points(points : Array[Vector3]) -> Box3 {
+  let mut b = Box3::empty()
+  for p in points {
+    b = b.expand_by_point(p)
+  }
+  b
+}
+
+///|
+pub fn Box3::center(self : Box3) -> Vector3 {
+  if self.is_empty() {
+    Vector3::zero()
+  } else {
+    self.min.add(self.max).multiply_scalar(0.5)
+  }
+}
+
+///|
+pub fn Box3::size(self : Box3) -> Vector3 {
+  if self.is_empty() {
+    Vector3::zero()
+  } else {
+    self.max.sub(self.min)
+  }
+}
+
+///|
+pub fn Box3::union(self : Box3, b : Box3) -> Box3 {
+  Box3::{ min: self.min.min(b.min), max: self.max.max(b.max) }
+}
+
+///|
+pub fn Box3::contains_point(self : Box3, p : Vector3) -> Bool {
+  p.x >= self.min.x && p.x <= self.max.x && p.y >= self.min.y && p.y <= self.max.y &&
+  p.z >= self.min.z && p.z <= self.max.z
+}
+
+///|
+pub fn Box3::intersects_box(self : Box3, b : Box3) -> Bool {
+  b.max.x >= self.min.x && b.min.x <= self.max.x && b.max.y >= self.min.y &&
+  b.min.y <= self.max.y && b.max.z >= self.min.z && b.min.z <= self.max.z
+}
+
+///| Transforms all 8 corners (`Box3.applyMatrix4`).
+pub fn Box3::apply_matrix4(self : Box3, m : Matrix4) -> Box3 {
+  if self.is_empty() {
+    return self
+  }
+  let mut b = Box3::empty()
+  for i in 0..8 {
+    let x = if (i & 4) != 0 { self.max.x } else { self.min.x }
+    let y = if (i & 2) != 0 { self.max.y } else { self.min.y }
+    let z = if (i & 1) != 0 { self.max.z } else { self.min.z }
+    b = b.expand_by_point(Vector3::new(x, y, z).apply_matrix4(m))
+  }
+  b
+}
+
+///| Bounding sphere. A negative radius marks an empty sphere.
+pub val struct Sphere {
+  center : Vector3
+  radius : Double
+}
+
+///|
+pub fn Sphere::new(center : Vector3, radius : Double) -> Sphere {
+  Sphere::{ center, radius }
+}
+
+///|
+pub fn Sphere::empty() -> Sphere {
+  Sphere::{ center: Vector3::zero(), radius: -1.0 }
+}
+
+///|
+pub fn Sphere::is_empty(self : Sphere) -> Bool {
+  self.radius < 0.0
+}
+
+///| `Sphere.setFromPoints`: center of the bounding box, radius to the farthest point.
+pub fn Sphere::from_points(points : Array[Vector3]) -> Sphere {
+  let center = Box3::from_points(points).center()
+  let mut max_sq = 0.0
+  for p in points {
+    if p.is_finite() {
+      max_sq = max_sq.max(center.distance_to_squared(p))
+    }
+  }
+  Sphere::{ center, radius: max_sq.sqrt() }
+}
+
+///|
+pub fn Sphere::contains_point(self : Sphere, p : Vector3) -> Bool {
+  p.distance_to_squared(self.center) <= self.radius * self.radius
+}
+
+///|
+pub fn Sphere::apply_matrix4(self : Sphere, m : Matrix4) -> Sphere {
+  Sphere::{ center: self.center.apply_matrix4(m), radius: self.radius * m.max_scale_on_axis() }
+}
+
+///|
+pub fn Sphere::intersects_sphere(self : Sphere, s : Sphere) -> Bool {
+  let r = self.radius + s.radius
+  s.center.distance_to_squared(self.center) <= r * r
+}
+
+///| Plane `normal · p + constant = 0`.
+pub val struct Plane {
+  normal : Vector3
+  constant : Double
+}
+
+///|
+pub fn Plane::new(normal : Vector3, constant : Double) -> Plane {
+  Plane::{ normal, constant }
+}
+
+///|
+pub fn Plane::from_normal_and_coplanar_point(normal : Vector3, point : Vector3) -> Plane {
+  Plane::{ normal, constant: -point.dot(normal) }
+}
+
+///|
+pub fn Plane::from_coplanar_points(a : Vector3, b : Vector3, c : Vector3) -> Plane {
+  let normal = c.sub(b).cross(a.sub(b)).normalize()
+  Plane::from_normal_and_coplanar_point(normal, a)
+}
+
+///| A zero normal is left as is (no division by zero).
+pub fn Plane::normalize(self : Plane) -> Plane {
+  let l = self.normal.length()
+  if l == 0.0 {
+    return self
+  }
+  let inv = 1.0 / l
+  Plane::{ normal: self.normal.multiply_scalar(inv), constant: self.constant * inv }
+}
+
+///|
+pub fn Plane::distance_to_point(self : Plane, p : Vector3) -> Double {
+  self.normal.dot(p) + self.constant
+}
+
+///|
+pub fn Plane::project_point(self : Plane, p : Vector3) -> Vector3 {
+  p.add_scaled(self.normal, -self.distance_to_point(p))
+}
+
+///| Six clipping planes.
+pub struct Frustum {
+  planes : FixedArray[Plane]
+}
+
+///| `Frustum.setFromProjectionMatrix` (`m` is `projection * view`).
+pub fn Frustum::from_projection_matrix(m : Matrix4, coordinate_system~ : CoordinateSystem = WebGL) -> Frustum {
+  let p = fn(a : Double, b : Double, c : Double, d : Double) -> Plane {
+    Plane::{ normal: Vector3::new(a, b, c), constant: d }.normalize()
+  }
+  let near = match coordinate_system {
+    WebGL => p(m.e3 + m.e2, m.e7 + m.e6, m.e11 + m.e10, m.e15 + m.e14)
+    WebGPU => p(m.e2, m.e6, m.e10, m.e14)
+  }
+  Frustum::{
+    planes: [
+      p(m.e3 - m.e0, m.e7 - m.e4, m.e11 - m.e8, m.e15 - m.e12),
+      p(m.e3 + m.e0, m.e7 + m.e4, m.e11 + m.e8, m.e15 + m.e12),
+      p(m.e3 + m.e1, m.e7 + m.e5, m.e11 + m.e9, m.e15 + m.e13),
+      p(m.e3 - m.e1, m.e7 - m.e5, m.e11 - m.e9, m.e15 - m.e13),
+      p(m.e3 - m.e2, m.e7 - m.e6, m.e11 - m.e10, m.e15 - m.e14),
+      near,
+    ],
+  }
+}
+
+///|
+pub fn Frustum::intersects_sphere(self : Frustum, s : Sphere) -> Bool {
+  for plane in self.planes {
+    if plane.distance_to_point(s.center) < -s.radius {
+      return false
+    }
+  }
+  true
+}
+
+///|
+pub fn Frustum::contains_point(self : Frustum, p : Vector3) -> Bool {
+  for plane in self.planes {
+    if plane.distance_to_point(p) < 0.0 {
+      return false
+    }
+  }
+  true
+}
+
+///|
+pub fn Frustum::intersects_box(self : Frustum, b : Box3) -> Bool {
+  for plane in self.planes {
+    let v = Vector3::new(
+      if plane.normal.x > 0.0 { b.max.x } else { b.min.x },
+      if plane.normal.y > 0.0 { b.max.y } else { b.min.y },
+      if plane.normal.z > 0.0 { b.max.z } else { b.min.z },
+    )
+    if plane.distance_to_point(v) < 0.0 {
+      return false
+    }
+  }
+  true
+}
+
+///| Ray `origin + t * direction` (`direction` normalized).
+pub val struct Ray {
+  origin : Vector3
+  direction : Vector3
+}
+
+///|
+pub fn Ray::new(origin : Vector3, direction : Vector3) -> Ray {
+  Ray::{ origin, direction }
+}
+
+///|
+pub fn Ray::at(self : Ray, t : Double) -> Vector3 {
+  self.origin.add_scaled(self.direction, t)
+}
+
+///|
+pub fn Ray::apply_matrix4(self : Ray, m : Matrix4) -> Ray {
+  Ray::{ origin: self.origin.apply_matrix4(m), direction: self.direction.transform_direction(m) }
+}
+
+///|
+pub fn Ray::distance_sq_to_point(self : Ray, p : Vector3) -> Double {
+  let t = p.sub(self.origin).dot(self.direction)
+  if t < 0.0 {
+    self.origin.distance_to_squared(p)
+  } else {
+    self.at(t).distance_to_squared(p)
+  }
+}
+
+///|
+pub fn Ray::distance_to_plane(self : Ray, plane : Plane) -> Option[Double] {
+  let denominator = plane.normal.dot(self.direction)
+  if denominator == 0.0 {
+    if plane.distance_to_point(self.origin) == 0.0 {
+      return Some(0.0)
+    }
+    return None
+  }
+  let t = -(self.origin.dot(plane.normal) + plane.constant) / denominator
+  if t >= 0.0 {
+    Some(t)
+  } else {
+    None
+  }
+}
+
+///|
+pub fn Ray::intersect_plane(self : Ray, plane : Plane) -> Option[Vector3] {
+  match self.distance_to_plane(plane) {
+    Some(t) => Some(self.at(t))
+    None => None
+  }
+}
+
+///| `Ray.intersectSphere`: nearest hit at or in front of the origin.
+pub fn Ray::intersect_sphere(self : Ray, s : Sphere) -> Option[Vector3] {
+  let v = s.center.sub(self.origin)
+  let tca = v.dot(self.direction)
+  let d2 = v.dot(v) - tca * tca
+  let radius2 = s.radius * s.radius
+  if d2 > radius2 {
+    return None
+  }
+  let thc = (radius2 - d2).sqrt()
+  let t0 = tca - thc
+  let t1 = tca + thc
+  if t1 < 0.0 {
+    return None
+  }
+  if t0 < 0.0 {
+    Some(self.at(t1))
+  } else {
+    Some(self.at(t0))
+  }
+}
+
+///| `Ray.intersectBox` (slab method).
+pub fn Ray::intersect_box(self : Ray, b : Box3) -> Option[Vector3] {
+  let o = self.origin
+  let d = self.direction
+  let invx = 1.0 / d.x
+  let invy = 1.0 / d.y
+  let invz = 1.0 / d.z
+  let (tx0, tx1) = if invx >= 0.0 {
+    ((b.min.x - o.x) * invx, (b.max.x - o.x) * invx)
+  } else {
+    ((b.max.x - o.x) * invx, (b.min.x - o.x) * invx)
+  }
+  let mut tmin = tx0
+  let mut tmax = tx1
+  let (tymin, tymax) = if invy >= 0.0 {
+    ((b.min.y - o.y) * invy, (b.max.y - o.y) * invy)
+  } else {
+    ((b.max.y - o.y) * invy, (b.min.y - o.y) * invy)
+  }
+  if tmin > tymax || tymin > tmax {
+    return None
+  }
+  if tymin > tmin || tmin.is_nan() {
+    tmin = tymin
+  }
+  if tymax < tmax || tmax.is_nan() {
+    tmax = tymax
+  }
+  let (tzmin, tzmax) = if invz >= 0.0 {
+    ((b.min.z - o.z) * invz, (b.max.z - o.z) * invz)
+  } else {
+    ((b.max.z - o.z) * invz, (b.min.z - o.z) * invz)
+  }
+  if tmin > tzmax || tzmin > tmax {
+    return None
+  }
+  if tzmin > tmin || tmin != tmin {
+    tmin = tzmin
+  }
+  if tzmax < tmax || tmax != tmax {
+    tmax = tzmax
+  }
+  if tmax < 0.0 {
+    return None
+  }
+  Some(self.at(if tmin >= 0.0 { tmin } else { tmax }))
+}
+
+///| `Ray.intersectTriangle`: distance along the ray, `None` on miss or degenerate triangles.
+pub fn Ray::intersect_triangle(
+  self : Ray,
+  a : Vector3,
+  b : Vector3,
+  c : Vector3,
+  backface_culling~ : Bool = false,
+) -> Option[Double] {
+  let edge1 = b.sub(a)
+  let edge2 = c.sub(a)
+  let normal = edge1.cross(edge2)
+  let mut ddn = self.direction.dot(normal)
+  let mut sign = 1.0
+  if ddn > 0.0 {
+    if backface_culling {
+      return None
+    }
+    sign = 1.0
+  } else if ddn < 0.0 {
+    sign = -1.0
+    ddn = -ddn
+  } else {
+    return None
+  }
+  let diff = self.origin.sub(a)
+  let ddqxe2 = sign * self.direction.dot(diff.cross(edge2))
+  if ddqxe2 < 0.0 {
+    return None
+  }
+  let dde1xq = sign * self.direction.dot(edge1.cross(diff))
+  if dde1xq < 0.0 {
+    return None
+  }
+  if ddqxe2 + dde1xq > ddn {
+    return None
+  }
+  let qdn = -sign * diff.dot(normal)
+  if qdn < 0.0 {
+    return None
+  }
+  Some(qdn / ddn)
+}

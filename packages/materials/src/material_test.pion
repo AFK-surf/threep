@@ -1,0 +1,54 @@
+import "math"
+
+test "material defaults follow three r187" {
+  let b = MeshBasicMaterial::new()
+  if !b.fog || b.transparent || b.opacity != 1.0 || !b.depth_write || !b.color.equals(math::Color::white()) {
+    panic("basic")
+  }
+  let p = MeshPhongMaterial::new()
+  if p.shininess != 30.0 || p.specular.get_hex() != 0x111111 {
+    panic("phong")
+  }
+  let s = MeshStandardMaterial::new()
+  if s.roughness != 1.0 || s.metalness != 0.0 || !s.kind.is_lit() {
+    panic("standard")
+  }
+  let n = MeshNormalMaterial::new()
+  if n.fog || n.kind.is_lit() {
+    panic("normal")
+  }
+  let d = MeshDepthMaterial::new(depth_packing=RGBADepthPacking)
+  match d.depth_packing {
+    RGBADepthPacking => ()
+    _ => panic("depth packing")
+  }
+  let pts = PointsMaterial::new(size=4.0)
+  if pts.size != 4.0 || !pts.size_attenuation {
+    panic("points")
+  }
+}
+
+test "hex and Color arguments both work, ids increase" {
+  let a = MeshLambertMaterial::new(color=0xff8844, emissive=0x110000)
+  let b = MeshLambertMaterial::new(color=math::Color::new(0.5, 0.25, 1.0))
+  if a.color.get_hex() != 0xff8844 || b.color.g != 0.25 || b.id <= a.id {
+    panic("args")
+  }
+  let t = MeshBasicMaterial::new(transparent=true, opacity=0.4, side=DoubleSide, blending=AdditiveBlending)
+  if !t.is_transparent() || !t.side.eq(DoubleSide) || t.blending.to_int() != 2 {
+    panic("common")
+  }
+  let v = t.version
+  t.needs_update()
+  if t.version != v + 1 {
+    panic("needs_update")
+  }
+}
+
+test "nan poisoning: extreme material values are kept finite by the caller contract" {
+  // roughness = 0 is valid input; the shader clamps it to 0.045 (lights_physical_fragment).
+  let m = MeshStandardMaterial::new(roughness=0.0, metalness=1.0)
+  if m.roughness != 0.0 || m.metalness != 1.0 {
+    panic("stored as given")
+  }
+}
