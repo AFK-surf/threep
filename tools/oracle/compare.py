@@ -59,6 +59,8 @@ SCENES = [
     "16_lines_sprites",
     "17_gltf_pbr",
     "18_gltf_skinned_anim",
+    "19_obj_mtl",
+    "20_stl_binary",
 ]
 
 # Largest neighbour difference (levels) a pixel may have and still be interior.

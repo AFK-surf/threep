@@ -1,0 +1,141 @@
+import "threep_math" as math
+
+fn write_f32_le(buf : Bytes, off : Int, v : Double) -> Unit {
+  let bits = v.to_float().to_bits()
+  buf[off] = (bits & 0xFF).to_byte()
+  buf[off + 1] = ((bits >> 8) & 0xFF).to_byte()
+  buf[off + 2] = ((bits >> 16) & 0xFF).to_byte()
+  buf[off + 3] = ((bits >> 24) & 0xFF).to_byte()
+}
+
+fn write_u32_le(buf : Bytes, off : Int, v : Int) -> Unit {
+  buf[off] = (v & 0xFF).to_byte()
+  buf[off + 1] = ((v >> 8) & 0xFF).to_byte()
+  buf[off + 2] = ((v >> 16) & 0xFF).to_byte()
+  buf[off + 3] = ((v >> 24) & 0xFF).to_byte()
+}
+
+fn make_binary_stl(header_prefix : String, tris : Array[(Array[Double], Array[Double], Int)]) -> Bytes {
+  let n = tris.length()
+  let buf = Bytes::new(84 + n * 50)
+  let hb = header_prefix.to_bytes()
+  for i in 0..hb.length() {
+    if i < 80 {
+      buf[i] = hb[i]
+    }
+  }
+  write_u32_le(buf, 80, n)
+  for t, tri in tris {
+    let (norm, verts, attr) = tri
+    let base = 84 + t * 50
+    for k in 0..3 {
+      write_f32_le(buf, base + k * 4, norm[k])
+    }
+    for k in 0..9 {
+      write_f32_le(buf, base + 12 + k * 4, verts[k])
+    }
+    buf[base + 48] = (attr & 0xFF).to_byte()
+    buf[base + 49] = ((attr >> 8) & 0xFF).to_byte()
+  }
+  buf
+}
+
+test "STLLoader parses binary STL with solid header and computes missing normals" {
+  let data = make_binary_stl("solid fake_ascii_header", [
+    ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], 0),
+    ([0.0, 0.0, -1.0], [0.0, 0.0, -1.0, 0.0, 1.0, -1.0, 1.0, 0.0, -1.0], 0),
+  ])
+  let g = match STLLoader::new().parse(data) {
+    Ok(geom) => geom
+    Err(e) => panic(e)
+  }
+  if g.vertex_count() != 6 {
+    panic("expected 6 vertices, got \{g.vertex_count()}")
+  }
+  let norm = expect_attr(g, "normal")
+  // Triangle 0 had zero stored normal -> computed +Z.
+  near(norm.get_z(0), 1.0, 1.0e-5, "computed normal +Z")
+  // Triangle 1 kept stored normal -Z.
+  near(norm.get_z(3), -1.0, 1.0e-5, "stored normal -Z")
+}
+
+test "STLLoader parses binary STL Magics COLOR header" {
+  let buf = Bytes::new(84 + 50)
+  for i in 0..80 {
+    buf[i] = b' '
+  }
+  let tag = "COLOR=".to_bytes()
+  for i in 0..6 {
+    buf[i] = tag[i]
+  }
+  buf[6] = (0x80).to_byte()
+  buf[7] = (0x40).to_byte()
+  buf[8] = (0xFF).to_byte()
+  buf[9] = (0xFF).to_byte()
+  write_u32_le(buf, 80, 1)
+  write_f32_le(buf, 84 + 8, 1.0)
+  write_f32_le(buf, 84 + 24, 1.0)
+  write_f32_le(buf, 84 + 40, 1.0)
+  // Bit 15 = 0 -> per-facet 5-bit RGB (r=31, g=0, b=0).
+  buf[84 + 48] = (31).to_byte()
+  buf[84 + 49] = (0).to_byte()
+  let g = match STLLoader::new().parse(buf) {
+    Ok(geom) => geom
+    Err(e) => panic(e)
+  }
+  let col = expect_attr(g, "color")
+  near(col.get_x(0), math::srgb_to_linear(1.0), 1.0e-5, "Magics facet color r")
+  near(col.get_y(0), 0.0, 1.0e-5, "Magics facet color g")
+}
+
+test "STLLoader parses ASCII STL with multiple solids into groups" {
+  let ascii =
+  #|solid first
+  #|  facet normal 0 0 1
+  #|    outer loop
+  #|      vertex 0 0 0
+  #|      vertex 1 0 0
+  #|      vertex 0 1 0
+  #|    endloop
+  #|  endfacet
+  #|endsolid first
+  #|solid second
+  #|  facet normal 0 1 0
+  #|    outer loop
+  #|      vertex 0 0 0
+  #|      vertex 0 0 1
+  #|      vertex 1 0 0
+  #|    endloop
+  #|  endfacet
+  #|endsolid second
+  let g = match STLLoader::new().parse(ascii.to_bytes()) {
+    Ok(geom) => geom
+    Err(e) => panic(e)
+  }
+  if g.vertex_count() != 6 {
+    panic("expected 6 vertices")
+  }
+  if g.groups.length() != 2 {
+    panic("expected 2 groups, got \{g.groups.length()}")
+  }
+  if g.groups[0].start != 0 || g.groups[0].count != 3 || g.groups[1].start != 3 || g.groups[1].count != 3 {
+    panic("unexpected group ranges")
+  }
+}
+
+test "STLLoader degenerate triangle and truncated input produce no NaN or panic" {
+  let deg = make_binary_stl("solid deg", [([0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], 0)])
+  let g = match STLLoader::new().parse(deg) {
+    Ok(geom) => geom
+    Err(e) => panic(e)
+  }
+  let norm = expect_attr(g, "normal")
+  for i in 0..norm.count() {
+    if !norm.get_x(i).is_finite() || !norm.get_y(i).is_finite() || !norm.get_z(i).is_finite() {
+      panic("NaN/Inf normal on degenerate STL triangle")
+    }
+  }
+  if STLLoader::new().parse(Bytes::new(10)) is Ok(_) {
+    panic("truncated binary STL should fail")
+  }
+}

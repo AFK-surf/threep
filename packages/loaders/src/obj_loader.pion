@@ -1,0 +1,156 @@
+///| `OBJLoader` (Three.js r187 `examples/jsm/loaders/OBJLoader.js`): builds a
+///| ThreeP `Group` of `Mesh`, `LineSegments` and `Points` objects from a
+///| Wavefront `.obj` asset parsed by `pion-packages` `obj`.
+
+import "threep_math" as math
+import "threep_core" as core
+import "threep_materials" as materials
+import "obj"
+
+///| `new OBJLoader()`. Reading files is the caller's job (`World`-free library).
+pub struct OBJLoader {
+  mut materials : Option[MaterialCreator]
+}
+
+///|
+pub fn OBJLoader::new() -> OBJLoader {
+  OBJLoader::{ materials: None }
+}
+
+///| `loader.setMaterials(materials)`: attach an `MTLLoader` `MaterialCreator`.
+pub fn OBJLoader::set_materials(self : OBJLoader, materials : MaterialCreator) -> OBJLoader {
+  self.materials = Some(materials)
+  self
+}
+
+///| `loader.parse(text)`: parse an OBJ text string via `obj::parse_obj`.
+pub fn OBJLoader::parse(self : OBJLoader, text : String) -> Result[core::Object3D, String] {
+  let scene = match obj::parse_obj(text) {
+    Ok(s) => s
+    Err(e) => return Err("OBJLoader: " + e.to_string())
+  }
+  Ok(self.build_group(scene))
+}
+
+///| Parse an OBJ byte buffer via `obj::parse_obj_bytes`.
+pub fn OBJLoader::parse_bytes(self : OBJLoader, bytes : Bytes) -> Result[core::Object3D, String] {
+  let scene = match obj::parse_obj_bytes(bytes) {
+    Ok(s) => s
+    Err(e) => return Err("OBJLoader: " + e.to_string())
+  }
+  Ok(self.build_group(scene))
+}
+
+fn to_fixed_floats(src : Array[Float]) -> FixedArray[Float] {
+  let out : FixedArray[Float] = FixedArray::make(src.length(), (0.0).to_float())
+  for i, v in src {
+    out[i] = if v.is_finite() { v } else { (0.0).to_float() }
+  }
+  out
+}
+
+///| Convert sRGB vertex colors to Linear-sRGB working space (r187 `OBJLoader.js`
+///| `_color.setRGB(r, g, b, SRGBColorSpace)`).
+fn to_linear_vertex_colors(src : Array[Float]) -> FixedArray[Float] {
+  let out : FixedArray[Float] = FixedArray::make(src.length(), (0.0).to_float())
+  for i, v in src {
+    let d = if v.is_finite() { v.to_double() } else { 0.0 }
+    out[i] = math::srgb_to_linear(d).to_float()
+  }
+  out
+}
+
+fn OBJLoader::resolve_mtl_material(self : OBJLoader, name : String) -> Option[materials::Material] {
+  match self.materials {
+    Some(mc) => mc.create(name)
+    None => None
+  }
+}
+
+fn OBJLoader::build_group(self : OBJLoader, scene : obj::ObjScene) -> core::Object3D {
+  let container = core::Group::new()
+  let meshes = scene.to_meshes()
+  if meshes.length() == 0 {
+    // r187 OBJLoader.js: if there are vertices but no faces/lines, interpret as a point cloud.
+    if scene.positions.length() > 0 {
+      let g = core::BufferGeometry::new()
+      g.set_attribute("position", core::BufferAttribute::from_floats(to_fixed_floats(scene.positions), 3))
+      let has_colors = scene.colors.length() == scene.positions.length()
+      if has_colors {
+        g.set_attribute("color", core::BufferAttribute::from_floats(to_linear_vertex_colors(scene.colors), 3))
+      }
+      let mat = materials::PointsMaterial::new(size=1.0, size_attenuation=false, vertex_colors=has_colors)
+      container.add(core::Points::new(g, mat))
+    }
+    return container
+  }
+  for om in meshes {
+    let mat_name = om.material.unwrap_or("")
+    let mtl_mat = self.resolve_mtl_material(mat_name)
+    let node_name = if om.object.length() > 0 { om.object } else { om.group }
+    if om.positions.length() > 0 {
+      let g = core::BufferGeometry::new()
+      g.set_attribute("position", core::BufferAttribute::from_floats(to_fixed_floats(om.positions), 3))
+      if om.normals.length() == om.positions.length() {
+        g.set_attribute("normal", core::BufferAttribute::from_floats(to_fixed_floats(om.normals), 3))
+      } else {
+        // r187 OBJLoader.js addFaceNormal: when a face lacks vn indices, compute
+        // per-face unit normals `(vC - vB) x (vA - vB)`. On non-indexed triangle
+        // buffers, `compute_vertex_normals` computes the exact same face normals.
+        g.compute_vertex_normals()
+      }
+      if om.uvs.length() > 0 {
+        g.set_attribute("uv", core::BufferAttribute::from_floats(to_fixed_floats(om.uvs), 2))
+      }
+      let has_vertex_colors = om.colors.length() == om.positions.length()
+      if has_vertex_colors {
+        g.set_attribute("color", core::BufferAttribute::from_floats(to_linear_vertex_colors(om.colors), 3))
+      }
+      let mat = match mtl_mat {
+        Some(m) =>
+        if has_vertex_colors && !m.vertex_colors {
+          let c = m.clone()
+          c.vertex_colors = true
+          c
+        } else {
+          m
+        }
+        None => {
+          let m = materials::MeshPhongMaterial::new(color=math::Color::white(), vertex_colors=has_vertex_colors)
+          m.name = mat_name
+          m
+        }
+      }
+      let mesh = core::Mesh::new(g, mat)
+      mesh.name = node_name
+      container.add(mesh)
+    }
+    if om.line_positions.length() > 0 {
+      let lg = core::BufferGeometry::new()
+      lg.set_attribute("position", core::BufferAttribute::from_floats(to_fixed_floats(om.line_positions), 3))
+      let has_line_colors = om.line_colors.length() == om.line_positions.length()
+      if has_line_colors {
+        lg.set_attribute("color", core::BufferAttribute::from_floats(to_linear_vertex_colors(om.line_colors), 3))
+      }
+      let lmat = match mtl_mat {
+        Some(m) => {
+          let lm = materials::LineBasicMaterial::new(color=m.color, vertex_colors=has_line_colors)
+          lm.copy_common(m)
+          if has_line_colors {
+            lm.vertex_colors = true
+          }
+          lm
+        }
+        None => {
+          let lm = materials::LineBasicMaterial::new(vertex_colors=has_line_colors)
+          lm.name = mat_name
+          lm
+        }
+      }
+      let lines = core::LineSegments::new(lg, lmat)
+      lines.name = node_name
+      container.add(lines)
+    }
+  }
+  container
+}

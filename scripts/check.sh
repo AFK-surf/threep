@@ -1,8 +1,9 @@
 #!/bin/sh
-# The ThreeP gate, locally and in CI: format, check, unit tests (they render on the
-# real GPU device), the eighteen oracle scenes rendered by ThreeP and compared with
-# Three.js r187 (tools/oracle/compare.py and its self-test), repository hygiene and
-# a clean worktree. Every step must exit 0 and, for pionc --json, report ok.
+# The ThreeP gate, locally and in CI: format, check (native + wasm32 for pure-Pion
+# subpackages), unit tests (they render on the real GPU device), the twenty-two
+# oracle scenes rendered by ThreeP and compared with Three.js r187
+# (tools/oracle/compare.py and its self-test), repository hygiene and a clean
+# worktree. Every step must exit 0 and, for pionc --json, report ok.
 #
 #   sh scripts/check.sh [out_dir]
 #
@@ -80,7 +81,7 @@ PY
 step "toolchain"
 "$PIONC" --version
 
-step "fmt, check, hygiene"
+step "fmt, check (native + wasm32), hygiene"
 rc=0
 run_json "pionc fmt --check" 0 fmt --check --json . &
 p1=$!
@@ -88,11 +89,20 @@ run_json "invar_viewer fmt --check" 0 fmt --check --json examples/invar_viewer &
 p1b=$!
 run_json "pionc check" 0 check --include-tests --json . &
 p2=$!
+(
+	wrc=0
+	for pkg in packages/math packages/core packages/geometries packages/textures packages/materials packages/lights packages/shaders packages/animation packages/controls packages/loaders; do
+		run_json "wasm32:$pkg" 0 check --target wasm32 --json "$pkg" || wrc=1
+	done
+	exit "$wrc"
+) &
+p2w=$!
 python3 scripts/check_hygiene.py &
 p3=$!
 wait $p1 || rc=1
 wait $p1b || rc=1
 wait $p2 || rc=1
+wait $p2w || rc=1
 wait $p3 || rc=1
 [ "$rc" -eq 0 ] || exit 1
 echo "ok"
