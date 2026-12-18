@@ -241,6 +241,26 @@ test "pointer events: left rotate, right pan, shift+left pan, middle dolly, limi
   c.on_pointer_move(100.0, 100.0, 400.0, 400.0)
   c.on_wheel(-120.0)
   approx_vec3(cam.position, p_before.x, p_before.y, p_before.z, 1.0e-12, "disabled ignores input")
+
+  // Disabled sub-action resets stale drag state to Idle.
+  c.enabled = true
+  c.on_pointer_down(0, 10.0, 10.0)
+  c.enable_pan = false
+  c.on_pointer_down(2, 10.0, 10.0)
+  if !(c.state() is OrbitState::Idle) {
+    panic("disabled action must reset state to Idle")
+  }
+}
+
+test "azimuth wrap-around clamping across +-PI" {
+  let cam = core::PerspectiveCamera::new(fov=50.0, aspect=1.0, near=0.1, far=100.0)
+  cam.set_position(0.0, 0.0, -5.0)
+  let c = OrbitControls::new(cam)
+  c.min_azimuth_angle = 3.0
+  c.max_azimuth_angle = -3.0
+  c.rotate_left(0.5)
+  let _ = c.update()
+  approx(c.get_azimuthal_angle(), 3.0, 1.0e-9, "azimuth wrap-around clamp to min_azimuth_angle")
 }
 
 test "NaN poisoning: degenerate target, zero viewport, zero dt, extreme angles, negative zoom" {

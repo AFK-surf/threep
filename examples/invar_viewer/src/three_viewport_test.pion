@@ -109,18 +109,19 @@ test "ThreeViewport: Invar Tester interactive orbit, shift-pan, right-pan, wheel
     panic("expected at least 1 upload_rgba call on mount")
   }
   let frame0 = vp.last_rgba
+  let uploaded0 = last_uploaded[0]
   if frame0.length() != 128 * 128 * 4 {
     panic("unexpected RGBA length: \{frame0.length()}")
   }
-  if count_non_black(frame0) < 1000 {
+  if count_non_black(frame0) < 1000 || count_non_black(uploaded0) < 1000 {
     panic("first frame should not be black")
   }
-  if last_uploaded[0].length() != frame0.length() {
+  if uploaded0.length() != frame0.length() {
     panic("ShaderTarget upload hook did not receive rendered frame")
   }
   assert_finite_camera(vp, "initial")
 
-  // 2. Left-drag rotates camera and changes rendered pixel buffer.
+  // 2. Left-drag rotates camera and changes uploaded ShaderTarget pixel buffer.
   let az0 = vp.controls.get_azimuthal_angle()
   let uploads_before_drag = upload_count[0]
   t.drag(40.0, 64.0, 100.0, 48.0, steps=4)
@@ -133,11 +134,13 @@ test "ThreeViewport: Invar Tester interactive orbit, shift-pan, right-pan, wheel
     panic("orbit drag did not upload updated frame")
   }
   let frame_after_orbit = vp.last_rgba
-  if count_diff_pixels(frame0, frame_after_orbit) < 200 {
-    panic("orbit drag did not visibly change framebuffer")
+  let uploaded_after_orbit = last_uploaded[0]
+  if count_diff_pixels(frame0, frame_after_orbit) < 200 ||
+  count_diff_pixels(uploaded0, uploaded_after_orbit) < 200 {
+    panic("orbit drag did not visibly change uploaded framebuffer")
   }
 
-  // 3. Wheel zooms camera in and changes rendered pixel buffer.
+  // 3. Wheel zooms camera in and changes uploaded ShaderTarget pixel buffer.
   let dist_before_wheel = vp.controls.get_distance()
   t.wheel(64.0, 64.0, -240.0)
   t.frame()
@@ -146,11 +149,13 @@ test "ThreeViewport: Invar Tester interactive orbit, shift-pan, right-pan, wheel
     panic("negative wheel dy should zoom camera closer")
   }
   let frame_after_wheel = vp.last_rgba
-  if count_diff_pixels(frame_after_orbit, frame_after_wheel) < 100 {
-    panic("wheel zoom did not visibly change framebuffer")
+  let uploaded_after_wheel = last_uploaded[0]
+  if count_diff_pixels(frame_after_orbit, frame_after_wheel) < 100 ||
+  count_diff_pixels(uploaded_after_orbit, uploaded_after_wheel) < 100 {
+    panic("wheel zoom did not visibly change uploaded framebuffer")
   }
 
-  // 4. Right-button drag pans target.
+  // 4. Right-button drag pans target and changes uploaded ShaderTarget pixel buffer.
   let tgt_before_pan = vp.controls.target
   t.button_down(64.0, 64.0, 2)
   t.move_to(96.0, 80.0)
@@ -160,8 +165,12 @@ test "ThreeViewport: Invar Tester interactive orbit, shift-pan, right-pan, wheel
   if vp.controls.target.distance_to(tgt_before_pan) < 0.05 {
     panic("right-button drag did not pan target")
   }
+  let uploaded_after_right_pan = last_uploaded[0]
+  if count_diff_pixels(uploaded_after_wheel, uploaded_after_right_pan) < 100 {
+    panic("right-button pan did not visibly change uploaded framebuffer")
+  }
 
-  // 5. Shift + left drag also pans target.
+  // 5. Shift + left drag also pans target and changes uploaded ShaderTarget pixel buffer.
   let tgt_before_shift = vp.controls.target
   t.hold_mods(ui::mod_shift_key)
   t.drag(64.0, 64.0, 32.0, 48.0, steps=2)
@@ -171,6 +180,10 @@ test "ThreeViewport: Invar Tester interactive orbit, shift-pan, right-pan, wheel
   if vp.controls.target.distance_to(tgt_before_shift) < 0.05 {
     panic("shift+left drag did not pan target")
   }
+  let uploaded_after_shift_pan = last_uploaded[0]
+  if count_diff_pixels(uploaded_after_right_pan, uploaded_after_shift_pan) < 100 {
+    panic("shift+left pan did not visibly change uploaded framebuffer")
+  }
 
   // 6. Zero-size resize is safely ignored (no panic / no NaN).
   vp.resize(0, 0)
@@ -178,4 +191,7 @@ test "ThreeViewport: Invar Tester interactive orbit, shift-pan, right-pan, wheel
   assert_finite_camera(vp, "after zero/negative resize")
 
   t.dispose()
+  hostapi::set_layer_upload_hook(fn(_lid : Int, _w : Int, _h : Int, _rgba : Bytes) -> Bool {
+    false
+  })
 }

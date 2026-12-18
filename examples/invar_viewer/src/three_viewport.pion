@@ -202,8 +202,10 @@ pub fn ThreeViewport::mount(self : ThreeViewport, v : view::View) -> view::View 
           self.controls.on_pointer_down(0, d.x, d.y, shift=shift)
         }
         Moved => {
-          self.controls.on_pointer_move(d.x, d.y, vw, vh)
-          let _ = self.render_and_upload()
+          if !(self.controls.state() is threep::OrbitState::Idle) {
+            self.controls.on_pointer_move(d.x, d.y, vw, vh)
+            let _ = self.render_and_upload()
+          }
         }
         Up | Off => self.controls.on_pointer_up()
       }
@@ -228,17 +230,24 @@ pub fn ThreeViewport::mount(self : ThreeViewport, v : view::View) -> view::View 
         }
       }
       ButtonMoved => {
-        self.controls.on_pointer_move(b.x, b.y, vw, vh)
-        let _ = self.render_and_upload()
+        if !(self.controls.state() is threep::OrbitState::Idle) {
+          self.controls.on_pointer_move(b.x, b.y, vw, vh)
+          let _ = self.render_and_upload()
+        }
       }
       ButtonUp => self.controls.on_pointer_up()
     }
   })
 
-  // Mouse wheel: dolly in/out.
+  // Mouse wheel / trackpad pinch: dolly in/out (r187 scales ctrl/pinch wheel by 10x).
   let _ = v.on_wheel(fn(w : view::Wheel) {
     if w.dy != 0.0 {
-      self.controls.on_wheel(w.dy)
+      let dy = if (w.mods & (ui::wheel_mod_ctrl | ui::wheel_mod_pinch)) != 0 {
+        w.dy * 10.0
+      } else {
+        w.dy
+      }
+      self.controls.on_wheel(dy)
       let _ = self.render_and_upload()
     }
   })
