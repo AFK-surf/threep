@@ -138,7 +138,7 @@ pub fn EffectComposer::render(self : EffectComposer, delta_time? : Double) -> Re
 ///| Creates every pipeline `render` will need, for all passes at once (one compile batch:
 ///| Metal compiles the whole chain concurrently instead of pass after pass), drawing
 ///| nothing and leaving the composer's buffers and the renderer's render target as they
-///| were.
+///| were. When a pass is refused no pipeline is created (like `compile_passes`).
 pub fn EffectComposer::compile(self : EffectComposer) -> Result[Unit, String] {
   let r = self.renderer
   let current = r.get_render_target()
@@ -161,7 +161,14 @@ pub fn EffectComposer::compile(self : EffectComposer) -> Result[Unit, String] {
       write = tmp
     }
   }
-  let end = r.end_compile_batch()
+  // A refused pass creates nothing, as `compile_passes` does: the batch is dropped.
+  let end = match result {
+    Ok(_) => r.end_compile_batch()
+    Err(_) => {
+      r.cancel_compile_batch()
+      Ok(())
+    }
+  }
   r.set_render_target(target?=current)
   match result {
     Ok(_) => end

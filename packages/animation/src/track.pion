@@ -1,0 +1,446 @@
+///| Keyframe tracks, interpolants and clips (Three.js r187 `KeyframeTrack`,
+///| `NumberKeyframeTrack`, `VectorKeyframeTrack`, `QuaternionKeyframeTrack`,
+///| `LinearInterpolant`, `DiscreteInterpolant`, `CubicInterpolant`,
+///| `QuaternionLinearInterpolant`, glTF `GLTFCubicSplineInterpolant` and
+///| `AnimationClip`).
+
+///| `InterpolateDiscrete` / `InterpolateLinear` / `InterpolateSmooth`, and the glTF
+///| `CUBICSPLINE` interpolant `GLTFLoader` installs on its tracks (values laid out as
+///| in-tangent, value, out-tangent per keyframe).
+pub enum Interpolation {
+  InterpolateDiscrete
+  InterpolateLinear
+  InterpolateSmooth
+  InterpolateCubicSpline
+}
+
+///|
+pub fn Interpolation::to_int(self : Interpolation) -> Int {
+  match self {
+    InterpolateDiscrete => 2300
+    InterpolateLinear => 2301
+    InterpolateSmooth => 2302
+    InterpolateCubicSpline => 2304
+  }
+}
+
+///| `ValueTypeName` of a track: how its values mix (`lerp` or `slerp`).
+pub enum TrackType {
+  NumberTrack
+  VectorTrack
+  QuaternionTrack
+}
+
+///| `ZeroCurvatureEnding` / `ZeroSlopeEnding` / `WrapAroundEnding` of `CubicInterpolant`.
+pub enum Ending {
+  ZeroCurvatureEnding
+  ZeroSlopeEnding
+  WrapAroundEnding
+}
+
+///| A keyframe track. `times` and `values` are rounded to 32-bit floats like the
+///| `Float32Array`s r187 converts them to.
+pub struct KeyframeTrack {
+  mut name : String
+  track_type : TrackType
+  times : FixedArray[Double]
+  values : FixedArray[Double]
+  mut interpolation : Interpolation
+}
+
+fn f32(v : Double) -> Double {
+  v.to_float().to_double()
+}
+
+///| `new KeyframeTrack(name, times, values, interpolation)`. Errors on an empty track
+///| or values that do not fill whole keyframes.
+pub fn KeyframeTrack::new(
+  name : String,
+  track_type : TrackType,
+  times : Array[Double],
+  values : Array[Double],
+  interpolation~ : Interpolation = InterpolateLinear,
+) -> Result[KeyframeTrack, String] {
+  if times.length() == 0 {
+    return Err("KeyframeTrack: no keyframes in track named " + name)
+  }
+  let interp = interpolation
+  // QuaternionKeyframeTrack has no smooth interpolant (r187 falls back to linear).
+  let interp = match (track_type, interp) {
+    (QuaternionTrack, InterpolateSmooth) => InterpolateLinear
+    _ => interp
+  }
+  let per = match interp {
+    InterpolateCubicSpline => 3
+    _ => 1
+  }
+  if values.length() == 0 || values.length() % (times.length() * per) != 0 {
+    return Err("KeyframeTrack: \{values.length()} values do not fill \{times.length()} keyframes of \{name}")
+  }
+  if track_type is QuaternionTrack && values.length() / (times.length() * per) % 4 != 0 {
+    return Err("KeyframeTrack: quaternion values of \{name} are not groups of 4")
+  }
+  let t : FixedArray[Double] = FixedArray::make(times.length(), 0.0)
+  for i, v in times {
+    t[i] = f32(v)
+  }
+  let v : FixedArray[Double] = FixedArray::make(values.length(), 0.0)
+  for i, x in values {
+    v[i] = f32(x)
+  }
+  Ok(KeyframeTrack::{ name, track_type, times: t, values: v, interpolation: interp })
+}
+
+///| Namespace for `NumberKeyframeTrack::new`.
+pub struct NumberKeyframeTrack {}
+
+///| `new NumberKeyframeTrack(name, times, values, interpolation)`.
+pub fn NumberKeyframeTrack::new(
+  name : String,
+  times : Array[Double],
+  values : Array[Double],
+  interpolation~ : Interpolation = InterpolateLinear,
+) -> Result[KeyframeTrack, String] {
+  KeyframeTrack::new(name, NumberTrack, times, values, interpolation~)
+}
+
+///| Namespace for `VectorKeyframeTrack::new`.
+pub struct VectorKeyframeTrack {}
+
+///| `new VectorKeyframeTrack(name, times, values, interpolation)`.
+pub fn VectorKeyframeTrack::new(
+  name : String,
+  times : Array[Double],
+  values : Array[Double],
+  interpolation~ : Interpolation = InterpolateLinear,
+) -> Result[KeyframeTrack, String] {
+  KeyframeTrack::new(name, VectorTrack, times, values, interpolation~)
+}
+
+///| Namespace for `QuaternionKeyframeTrack::new`.
+pub struct QuaternionKeyframeTrack {}
+
+///| `new QuaternionKeyframeTrack(name, times, values, interpolation)`: linear
+///| interpolation is a spherical one (`QuaternionLinearInterpolant`).
+pub fn QuaternionKeyframeTrack::new(
+  name : String,
+  times : Array[Double],
+  values : Array[Double],
+  interpolation~ : Interpolation = InterpolateLinear,
+) -> Result[KeyframeTrack, String] {
+  KeyframeTrack::new(name, QuaternionTrack, times, values, interpolation~)
+}
+
+///| `getValueSize()`: values per keyframe (a cubic spline keyframe holds three such
+///| groups; its interpolant reads `value_size() / 3`).
+pub fn KeyframeTrack::value_size(self : KeyframeTrack) -> Int {
+  self.values.length() / self.times.length()
+}
+
+///| Values one evaluation yields.
+pub fn KeyframeTrack::sample_size(self : KeyframeTrack) -> Int {
+  match self.interpolation {
+    InterpolateCubicSpline => self.value_size() / 3
+    _ => self.value_size()
+  }
+}
+
+///| `setInterpolation(interpolation)`.
+pub fn KeyframeTrack::set_interpolation(self : KeyframeTrack, interpolation : Interpolation) -> Unit {
+  self.interpolation = match (self.track_type, interpolation) {
+    (QuaternionTrack, InterpolateSmooth) => InterpolateLinear
+    _ => interpolation
+  }
+}
+
+///| `shift(timeOffset)`, `scale(timeScale)` and `trim` would rebuild the arrays; the
+///| last key time (`times[times.length - 1]`).
+pub fn KeyframeTrack::last_time(self : KeyframeTrack) -> Double {
+  self.times[self.times.length() - 1]
+}
+
+///| `Quaternion.slerpFlat(dst, dstOffset, src0, srcOffset0, src1, srcOffset1, t)`.
+pub fn slerp_flat(
+  dst : FixedArray[Double],
+  dst_offset : Int,
+  src0 : FixedArray[Double],
+  src_offset0 : Int,
+  src1 : FixedArray[Double],
+  src_offset1 : Int,
+  t_in : Double,
+) -> Unit {
+  let mut x0 = src0[src_offset0]
+  let mut y0 = src0[src_offset0 + 1]
+  let mut z0 = src0[src_offset0 + 2]
+  let mut w0 = src0[src_offset0 + 3]
+  let mut x1 = src1[src_offset1]
+  let mut y1 = src1[src_offset1 + 1]
+  let mut z1 = src1[src_offset1 + 2]
+  let mut w1 = src1[src_offset1 + 3]
+  if w0 != w1 || x0 != x1 || y0 != y1 || z0 != z1 {
+    let mut dot = x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1
+    if dot < 0.0 {
+      x1 = -x1
+      y1 = -y1
+      z1 = -z1
+      w1 = -w1
+      dot = -dot
+    }
+    let mut s = 1.0 - t_in
+    let mut t = t_in
+    if dot < 0.9995 {
+      let theta = dot.acos()
+      let sin = theta.sin()
+      s = (s * theta).sin() / sin
+      t = (t * theta).sin() / sin
+      x0 = x0 * s + x1 * t
+      y0 = y0 * s + y1 * t
+      z0 = z0 * s + z1 * t
+      w0 = w0 * s + w1 * t
+    } else {
+      x0 = x0 * s + x1 * t
+      y0 = y0 * s + y1 * t
+      z0 = z0 * s + z1 * t
+      w0 = w0 * s + w1 * t
+      let f = 1.0 / (x0 * x0 + y0 * y0 + z0 * z0 + w0 * w0).sqrt()
+      x0 *= f
+      y0 *= f
+      z0 *= f
+      w0 *= f
+    }
+  }
+  dst[dst_offset] = x0
+  dst[dst_offset + 1] = y0
+  dst[dst_offset + 2] = z0
+  dst[dst_offset + 3] = w0
+}
+
+///| `Interpolant.evaluate(t)` of this track into `result[0 .. sample_size())`.
+///| Before the first key the first value is copied, at or after the last key the last
+///| one; in between the interval `times[i1 - 1] <= t < times[i1]` is interpolated
+///| (r187's cached-index scan finds the same interval). `ending_start` /
+///| `ending_end` are the `CubicInterpolant` settings `AnimationAction` keeps.
+pub fn KeyframeTrack::evaluate_into(
+  self : KeyframeTrack,
+  t : Double,
+  result : FixedArray[Double],
+  ending_start~ : Ending = ZeroCurvatureEnding,
+  ending_end~ : Ending = ZeroCurvatureEnding,
+) -> Unit {
+  let pp = self.times
+  let n = pp.length()
+  let stride = self.sample_size()
+  // Upper bound: the first key time greater than t.
+  let mut lo = 0
+  let mut hi = n
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if t < pp[mid] {
+      hi = mid
+    } else {
+      lo = mid + 1
+    }
+  }
+  let i1 = lo
+  if i1 == 0 {
+    self.copy_sample(0, result, stride)
+    return
+  }
+  if i1 >= n {
+    self.copy_sample(n - 1, result, stride)
+    return
+  }
+  let t0 = pp[i1 - 1]
+  let t1 = pp[i1]
+  let values = self.values
+  match self.interpolation {
+    InterpolateDiscrete => self.copy_sample(i1 - 1, result, stride)
+    InterpolateLinear =>
+    match self.track_type {
+      QuaternionTrack => {
+        // QuaternionLinearInterpolant
+        let alpha = (t - t0) / (t1 - t0)
+        let mut offset = i1 * stride
+        let end = offset + stride
+        let mut r = 0
+        while offset != end {
+          let tmp : FixedArray[Double] = FixedArray::make(4, 0.0)
+          slerp_flat(tmp, 0, values, offset - stride, values, offset, alpha)
+          for k in 0..4 {
+            result[r + k] = tmp[k]
+          }
+          r += 4
+          offset += 4
+        }
+      }
+      _ => {
+        // LinearInterpolant
+        let offset1 = i1 * stride
+        let offset0 = offset1 - stride
+        let weight1 = (t - t0) / (t1 - t0)
+        let weight0 = 1.0 - weight1
+        for i in 0..stride {
+          result[i] = values[offset0 + i] * weight0 + values[offset1 + i] * weight1
+        }
+      }
+    }
+    InterpolateSmooth => {
+      // CubicInterpolant.intervalChanged_ + interpolate_
+      let mut i_prev = i1 - 2
+      let mut i_next = i1 + 1
+      let mut t_prev = 0.0
+      let mut t_next = 0.0
+      if i_prev < 0 {
+        match ending_start {
+          ZeroSlopeEnding => {
+            i_prev = i1
+            t_prev = 2.0 * t0 - t1
+          }
+          WrapAroundEnding => {
+            i_prev = n - 2
+            t_prev = t0 + pp[i_prev] - pp[i_prev + 1]
+          }
+          ZeroCurvatureEnding => {
+            i_prev = i1
+            t_prev = t1
+          }
+        }
+      } else {
+        t_prev = pp[i_prev]
+      }
+      if i_next >= n {
+        match ending_end {
+          ZeroSlopeEnding => {
+            i_next = i1
+            t_next = 2.0 * t1 - t0
+          }
+          WrapAroundEnding => {
+            i_next = 1
+            t_next = t1 + pp[1] - pp[0]
+          }
+          ZeroCurvatureEnding => {
+            i_next = i1 - 1
+            t_next = t0
+          }
+        }
+      } else {
+        t_next = pp[i_next]
+      }
+      let half_dt = (t1 - t0) * 0.5
+      let w_p = half_dt / (t0 - t_prev)
+      let w_n = half_dt / (t_next - t1)
+      let o_p = i_prev * stride
+      let o_n = i_next * stride
+      let o1 = i1 * stride
+      let o0 = o1 - stride
+      let p = (t - t0) / (t1 - t0)
+      let pp2 = p * p
+      let ppp = pp2 * p
+      let s_p = -w_p * ppp + 2.0 * w_p * pp2 - w_p * p
+      let s0 = (1.0 + w_p) * ppp + (-1.5 - 2.0 * w_p) * pp2 + (-0.5 + w_p) * p + 1.0
+      let s1 = (-1.0 - w_n) * ppp + (1.5 + w_n) * pp2 + 0.5 * p
+      let s_n = w_n * ppp - w_n * pp2
+      for i in 0..stride {
+        result[i] = s_p * values[o_p + i] + s0 * values[o0 + i] + s1 * values[o1 + i] + s_n * values[o_n + i]
+      }
+    }
+    InterpolateCubicSpline => {
+      // GLTFCubicSplineInterpolant.interpolate_ (+ normalize for quaternions).
+      let stride2 = stride * 2
+      let stride3 = stride * 3
+      let td = t1 - t0
+      let p = (t - t0) / td
+      let pp2 = p * p
+      let ppp = pp2 * p
+      let offset1 = i1 * stride3
+      let offset0 = offset1 - stride3
+      let s2 = -2.0 * ppp + 3.0 * pp2
+      let s3 = ppp - pp2
+      let s0 = 1.0 - s2
+      let s1 = s3 - pp2 + p
+      for i in 0..stride {
+        let p0 = values[offset0 + i + stride]
+        let m0 = values[offset0 + i + stride2] * td
+        let p1 = values[offset1 + i + stride]
+        let m1 = values[offset1 + i] * td
+        result[i] = s0 * p0 + s1 * m0 + s2 * p1 + s3 * m1
+      }
+      if self.track_type is QuaternionTrack {
+        // Quaternion.fromArray(result).normalize().toArray(result)
+        let mut k = 0
+        while k + 3 < stride {
+          let l = (result[k] * result[k] + result[k + 1] * result[k + 1] + result[k + 2] * result[k + 2] + result[k + 3] * result[k + 3]).sqrt()
+          if l == 0.0 {
+            result[k] = 0.0
+            result[k + 1] = 0.0
+            result[k + 2] = 0.0
+            result[k + 3] = 1.0
+          } else {
+            let inv = 1.0 / l
+            for j in 0..4 {
+              result[k + j] = result[k + j] * inv
+            }
+          }
+          k += 4
+        }
+      }
+    }
+  }
+}
+
+///| `copySampleValue_(index)` (the spline vertex of a cubic spline keyframe).
+fn KeyframeTrack::copy_sample(self : KeyframeTrack, index : Int, result : FixedArray[Double], stride : Int) -> Unit {
+  let offset = match self.interpolation {
+    InterpolateCubicSpline => index * stride * 3 + stride
+    _ => index * stride
+  }
+  for i in 0..stride {
+    result[i] = self.values[offset + i]
+  }
+}
+
+///| The track evaluated at `t` (a new array of `sample_size()` values).
+pub fn KeyframeTrack::evaluate(self : KeyframeTrack, t : Double) -> FixedArray[Double] {
+  let r : FixedArray[Double] = FixedArray::make(self.sample_size(), 0.0)
+  self.evaluate_into(t, r)
+  r
+}
+
+let NEXT_CLIP_ID : AtomicInt = AtomicInt::new(0)
+
+///| `AnimationClip`: named tracks played together.
+pub struct AnimationClip {
+  id : Int
+  mut name : String
+  mut duration : Double
+  mut tracks : Array[KeyframeTrack]
+}
+
+///| `new AnimationClip(name, duration, tracks)`: a negative duration (the default)
+///| becomes the last key time of the tracks (`resetDuration`).
+pub fn AnimationClip::new(name : String, duration~ : Double = -1.0, tracks : Array[KeyframeTrack]) -> AnimationClip {
+  let c = AnimationClip::{ id: NEXT_CLIP_ID.fetch_add(1), name, duration, tracks }
+  if c.duration < 0.0 {
+    c.reset_duration()
+  }
+  c
+}
+
+///| `resetDuration()`.
+pub fn AnimationClip::reset_duration(self : AnimationClip) -> Unit {
+  let mut d = 0.0
+  for t in self.tracks {
+    d = d.max(t.last_time())
+  }
+  self.duration = d
+}
+
+///| `AnimationClip.findByName(clips, name)`.
+pub fn AnimationClip::find_by_name(clips : Array[AnimationClip], name : String) -> Option[AnimationClip] {
+  for c in clips {
+    if c.name == name {
+      return Some(c)
+    }
+  }
+  None
+}

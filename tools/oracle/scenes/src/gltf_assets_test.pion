@@ -1,0 +1,149 @@
+import "threep_math" as math
+import "threep_core" as core
+import "threep_textures" as textures
+import "threep_animation" as animation
+import "threep_loaders" as loaders
+
+// Expected values are what Three.js r187 `GLTFLoader.parseAsync` builds from the
+// same files (the Khronos glTF-Sample-Assets the oracle scenes draw), with the
+// skinned positions read by `SkinnedMesh.applyBoneTransform` after
+// `AnimationMixer.setTime(1.25)`.
+
+fn near(got : Double, want : Double, tol : Double, what : String) -> Unit {
+  if got.is_nan() || (got - want).abs() > tol {
+    panic("\{what}: got \{got}, want \{want}")
+  }
+}
+
+fn load(data : ImmBytes) -> loaders::GltfResult {
+  match loaders::GLTFLoader::new().parse(data.to_bytes()) {
+    Ok(r) => r
+    Err(e) => panic(e)
+  }
+}
+
+fn kind_name(o : core::Object3D) -> String {
+  match o.kind {
+    Group => "Group"
+    Mesh(_) => "Mesh"
+    SkinnedMesh(_, _) => "SkinnedMesh"
+    Bone => "Bone"
+    Plain => "Object3D"
+    _ => "other"
+  }
+}
+
+fn nodes(root : core::Object3D) -> Array[core::Object3D] {
+  let out : Array[core::Object3D] = []
+  root.traverse(fn(o) { out.push(o) })
+  out
+}
+
+fn trs(o : core::Object3D, want : Array[Double], what : String) -> Unit {
+  let q = o.quaternion()
+  let got = [o.position.x, o.position.y, o.position.z, q.x, q.y, q.z, q.w, o.scale.x, o.scale.y, o.scale.z]
+  for i, w in want {
+    near(got[i], w, 1.0e-8, "\{what} trs[\{i}]")
+  }
+}
+
+test "RiggedSimple: hierarchy, skeleton, clip and skinned pose match r187" {
+  let r = load(RIGGED_SIMPLE_GLB)
+  let all = nodes(r.scene)
+  let want = [
+    ("Group", "", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+    ("Object3D", "Z_UP", [0.0, 0.0, 0.0, -0.707106781, 0.0, 0.0, 0.707106781, 1.0, 1.0, 1.0]),
+    ("Object3D", "Armature", [0.0, 0.0, 0.0, 0.0, 0.0, -0.707106797, 0.707106766, 1.0, 1.0, 1.0]),
+    ("Bone", "Bone", [0.0, -1.36e-7, -4.1803298, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+    ("Bone", "Bone001", [0.0, 0.02797747, 4.187077045, 0.0, 0.000289923, 0.0, -0.99999994, 1.0, 1.0, 1.0]),
+    ("SkinnedMesh", "Cylinder", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+  ]
+  if all.length() != want.length() {
+    panic("\{all.length()} nodes")
+  }
+  for i, w in want {
+    if kind_name(all[i]) != w.0 || all[i].name != w.1 {
+      panic("node \{i}: \{kind_name(all[i])} \{all[i].name}, want \{w.0} \{w.1}")
+    }
+    trs(all[i], w.2, w.1)
+  }
+  let mesh = all[5]
+  guard mesh.drawable() is Some(d) else { panic("no drawable") }
+  let names = d.geometry.attribute_names()
+  names.sort()
+  if names.length() != 4 || names[0] != "normal" || names[1] != "position" || names[2] != "skinIndex" ||
+  names[3] != "skinWeight" {
+    panic("attributes")
+  }
+  if d.material.name != "Material_001-effect" || d.material.color.get_hex() != 0x90d17f {
+    panic("material \{d.material.name} \{d.material.color.get_hex_string()}")
+  }
+  near(d.material.metalness, 0.0, 0.0, "metalness")
+  near(d.material.roughness, 1.0, 0.0, "roughness")
+  guard mesh.skin() is Some(skin) else { panic("no skin") }
+  guard skin.skeleton is Some(sk) else { panic("no skeleton") }
+  if sk.bones.length() != 2 || sk.bones[0].name != "Bone" || sk.bones[1].name != "Bone001" {
+    panic("bones")
+  }
+  let inv1 = [
+    0.0, 1.0, 0.0, 0.0, -0.999999821, 0.0, 0.000579845, 0.0, 0.000579845, 0.0, 0.999999821, 0.0, -0.000003912,
+    -0.02797728, -0.006746709, 1.0,
+  ]
+  let e = sk.bone_inverses[1].elements()
+  for i, w in inv1 {
+    near(e[i], w, 1.0e-8, "boneInverses[1][\{i}]")
+  }
+  // One clip with three LINEAR channels, 2.0833330154418945 s long.
+  if r.animations.length() != 1 || r.animations[0].name != "animation_0" || r.animations[0].tracks.length() != 3 {
+    panic("animations")
+  }
+  near(r.animations[0].duration, 2.0833330154418945, 0.0, "duration")
+  let mixer = animation::AnimationMixer::new(r.scene)
+  mixer.clip_action(r.animations[0]).play() |> ignore
+  mixer.set_time(1.25)
+  r.scene.update_matrix_world()
+  sk.update()
+  let skinned = [
+    (0, [0.999999583, 0.0, -4.575077057]),
+    (5, [0.831469238, 0.555570304, -4.575077057]),
+    (17, [-0.195090607, 0.98078531, -4.575077057]),
+    (40, [-0.346047097, -0.33578894, 0.045396661]),
+  ]
+  for s in skinned {
+    let v = mesh.skinned_vertex_position(s.0)
+    near(v.x, s.1[0], 1.0e-6, "vertex \{s.0} x")
+    near(v.y, s.1[1], 1.0e-6, "vertex \{s.0} y")
+    near(v.z, s.1[2], 1.0e-6, "vertex \{s.0} z")
+  }
+}
+
+test "BoxTextured: PBR material and embedded sRGB texture match r187" {
+  let r = load(BOX_TEXTURED_GLB)
+  let all = nodes(r.scene)
+  if all.length() != 3 || kind_name(all[2]) != "Mesh" || all[2].name != "Mesh" {
+    panic("nodes")
+  }
+  trs(all[1], [0.0, 0.0, 0.0, -0.707106781, 0.0, 0.0, 0.707106781, 1.0, 1.0, 1.0], "root node")
+  guard all[2].drawable() is Some(d) else { panic("no drawable") }
+  if d.geometry.get_attribute("position") is Some(p) {
+    if p.count() != 24 {
+      panic("count \{p.count()}")
+    }
+  }
+  let m = d.material
+  if m.name != "Texture" || m.color.get_hex() != 0xffffff {
+    panic("material")
+  }
+  near(m.metalness, 0.0, 0.0, "metalness")
+  near(m.roughness, 1.0, 0.0, "roughness")
+  guard m.map is Some(t) else { panic("no map") }
+  // sRGB, flipY false, NEAREST_MIPMAP_LINEAR / LINEAR, REPEAT; 256x256 PNG.
+  if t.color_space != math::ColorSpace::SRGB || t.flip_y || t.min_filter != textures::Filter::NearestMipmapLinear ||
+  t.mag_filter != textures::Filter::Linear ||
+  t.wrap_s != textures::Wrapping::Repeat {
+    panic("texture state")
+  }
+  if t.image.width != 256 || t.image.height != 256 {
+    panic("image \{t.image.width}x\{t.image.height}")
+  }
+}

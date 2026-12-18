@@ -356,7 +356,7 @@ pub let SCENE_NAMES : Array[String] = [
   "00_cal_rgb_ramp", "00_cal_single_light", "01_basic_box", "02_transforms_geometries", "03_normal_material",
   "04_textured_srgb", "05_lambert_multilight", "06_phong_specular", "07_alpha_fog", "08_pbr_direct_tonemap",
   "09_pbr_maps_physical", "10_shadows_pcfsoft", "11_ibl_hdr_tonemapping", "12_instanced_geometries", "13_custom_blend_polygon_offset", "14_shader_material_glsl",
-  "15_unreal_bloom", "16_lines_sprites",
+  "15_unreal_bloom", "16_lines_sprites", "17_gltf_pbr", "18_gltf_skinned_anim",
 ]
 
 fn camera(fov : Double, x : Double, y : Double, z : Double) -> threep::Object3D {
@@ -1066,6 +1066,45 @@ fn lines_sprites() -> OracleScene {
   scene_of(scene, cam, 0x101418, .NoToneMapping)
 }
 
+///| Khronos glTF 2.0 sample assets (see `THIRD_PARTY_NOTICES.md`).
+let BOX_TEXTURED_GLB : ImmBytes = include_bytes("../assets/BoxTextured.glb")
+
+let RIGGED_SIMPLE_GLB : ImmBytes = include_bytes("../assets/RiggedSimple.glb")
+
+fn load_glb(data : ImmBytes) -> threep::GltfResult {
+  match threep::GLTFLoader::new().parse(data.to_bytes()) {
+    Ok(r) => r
+    Err(e) => panic(e)
+  }
+}
+
+fn gltf_pbr() -> OracleScene {
+  let scene = threep::Scene::new()
+  let gltf = load_glb(BOX_TEXTURED_GLB)
+  gltf.scene.set_rotation_xyz(0.4, 0.7, 0.0)
+  gltf.scene.set_scale(1.6, 1.6, 1.6)
+  scene.add(gltf.scene)
+  let dir = threep::DirectionalLight::new(color=0xffffff, intensity=2.0)
+  dir.set_position(2.0, 4.0, 3.0)
+  scene.add(dir)
+  scene.add(threep::HemisphereLight::new(sky_color=0xddeeff, ground_color=0x302820, intensity=0.8))
+  scene_of(scene, camera(40.0, 0.0, 0.4, 4.5), 0x1a1d22, .NoToneMapping)
+}
+
+fn gltf_skinned_anim() -> OracleScene {
+  let scene = threep::Scene::new()
+  let gltf = load_glb(RIGGED_SIMPLE_GLB)
+  let mixer = threep::AnimationMixer::new(gltf.scene)
+  mixer.clip_action(gltf.animations[0]).play() |> ignore
+  mixer.set_time(1.25)
+  scene.add(gltf.scene)
+  let dir = threep::DirectionalLight::new(color=0xffffff, intensity=2.5)
+  dir.set_position(3.0, 5.0, 8.0)
+  scene.add(dir)
+  scene.add(threep::HemisphereLight::new(sky_color=0xffffff, ground_color=0x404040, intensity=0.6))
+  scene_of(scene, camera(40.0, 6.0, 2.0, 14.0), 0x22252a, .NoToneMapping)
+}
+
 ///| Builds the scene called `name`.
 pub fn build(name : String) -> Option[OracleScene] {
   match name {
@@ -1087,6 +1126,8 @@ pub fn build(name : String) -> Option[OracleScene] {
     "14_shader_material_glsl" => Some(shader_material_glsl())
     "15_unreal_bloom" => Some(unreal_bloom())
     "16_lines_sprites" => Some(lines_sprites())
+    "17_gltf_pbr" => Some(gltf_pbr())
+    "18_gltf_skinned_anim" => Some(gltf_skinned_anim())
     _ => None
   }
 }

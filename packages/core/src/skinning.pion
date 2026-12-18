@@ -1,0 +1,267 @@
+///| Skeletal animation nodes (Three.js r187 `Bone`, `Skeleton`, `SkinnedMesh`).
+
+import "threep_math" as math
+import "threep_materials" as materials
+
+///| `SkinnedMesh.bindMode`.
+pub enum BindMode {
+  ///| `AttachedBindMode`: the skeleton moves with the mesh (`bindMatrixInverse` is the
+  ///| inverse of the mesh's world matrix).
+  AttachedBindMode
+  ///| `DetachedBindMode`: the skeleton is placed by `bind_matrix` alone.
+  DetachedBindMode
+}
+
+let NEXT_SKELETON_ID : AtomicInt = AtomicInt::new(0)
+
+///| `Skeleton`: the bones of a skinned mesh, their inverse bind matrices and the
+///| per-frame bone matrices (`boneMatrices`, 16 floats per bone).
+pub struct Skeleton {
+  id : Int
+  mut bones : Array[Object3D]
+  mut bone_inverses : Array[math::Matrix4]
+  ///| `bone.matrixWorld * boneInverse` per bone, column-major, rounded to `Float` like
+  ///| the `Float32Array` r187 keeps them in.
+  mut bone_matrices : FixedArray[Float]
+}
+
+///| `new Skeleton(bones, boneInverses)`. With no inverses they are computed from the
+///| bones' current world matrices; a count that does not match the bones becomes
+///| identities (r187 `Skeleton.init`).
+pub fn Skeleton::new(bones : Array[Object3D], bone_inverses~ : Array[math::Matrix4] = []) -> Skeleton {
+  let s = Skeleton::{
+    id: NEXT_SKELETON_ID.fetch_add(1),
+    bones: bones.copy(),
+    bone_inverses: bone_inverses.copy(),
+    bone_matrices: FixedArray::make(bones.length() * 16, 0.0),
+  }
+  if s.bone_inverses.length() == 0 {
+    s.calculate_inverses()
+  } else if s.bone_inverses.length() != s.bones.length() {
+    s.bone_inverses = Array::make(s.bones.length(), math::Matrix4::identity())
+  }
+  s
+}
+
+///| `calculateInverses()`: the inverse of every bone's current world matrix.
+pub fn Skeleton::calculate_inverses(self : Skeleton) -> Unit {
+  let inv : Array[math::Matrix4] = []
+  for b in self.bones {
+    inv.push(b.matrix_world.invert())
+  }
+  self.bone_inverses = inv
+}
+
+///| `pose()`: puts the bones back in their bind pose (world matrices from the
+///| inverses, then local transforms relative to a parent bone).
+pub fn Skeleton::pose(self : Skeleton) -> Unit {
+  for i, bone in self.bones {
+    bone.matrix_world = self.bone_inverses[i].invert()
+  }
+  for bone in self.bones {
+    bone.matrix = match bone.parent {
+      Some(p) if p.kind is Bone => p.matrix_world.invert().multiply(bone.matrix_world)
+      _ => bone.matrix_world
+    }
+    let d = bone.matrix.decompose()
+    bone.position = d.position
+    bone.set_quaternion(d.quaternion)
+    bone.scale = d.scale
+  }
+}
+
+///| `update()`: `boneMatrices[i] = bones[i].matrixWorld * boneInverses[i]`.
+pub fn Skeleton::update(self : Skeleton) -> Unit {
+  if self.bone_matrices.length() != self.bones.length() * 16 {
+    self.bone_matrices = FixedArray::make(self.bones.length() * 16, 0.0)
+  }
+  for i, bone in self.bones {
+    let e = bone.matrix_world.multiply(self.bone_inverses[i]).elements()
+    for k in 0..16 {
+      self.bone_matrices[i * 16 + k] = e[k].to_float()
+    }
+  }
+}
+
+///| `getBoneByName(name)`.
+pub fn Skeleton::get_bone_by_name(self : Skeleton, name : String) -> Option[Object3D] {
+  for b in self.bones {
+    if b.name == name {
+      return Some(b)
+    }
+  }
+  None
+}
+
+///| `clone()`: the same bones and inverses in a new skeleton.
+pub fn Skeleton::clone(self : Skeleton) -> Skeleton {
+  Skeleton::new(self.bones, bone_inverses=self.bone_inverses)
+}
+
+///| The skinning state of a `SkinnedMesh` node.
+pub struct Skin {
+  mut skeleton : Option[Skeleton]
+  mut bind_mode : BindMode
+  mut bind_matrix : math::Matrix4
+  mut bind_matrix_inverse : math::Matrix4
+  ///| `boundingBox` / `boundingSphere` of the posed vertices (computed on first use).
+  mut bounding_box : Option[math::Box3]
+  mut bounding_sphere : Option[math::Sphere]
+}
+
+///| Namespace for `Bone::new`.
+pub struct Bone {}
+
+///| `new Bone()`.
+pub fn Bone::new() -> Object3D {
+  Object3D::with_kind(Bone)
+}
+
+///| Namespace for `SkinnedMesh::new`.
+pub struct SkinnedMesh {}
+
+///| `new SkinnedMesh(geometry, material)`: attached bind mode, identity bind matrix,
+///| no skeleton until `bind`.
+pub fn SkinnedMesh::new(geometry : BufferGeometry, material : materials::Material) -> Object3D {
+  Object3D::with_kind(
+    SkinnedMesh(Drawable::{ geometry, material }, Skin::{
+      skeleton: None,
+      bind_mode: AttachedBindMode,
+      bind_matrix: math::Matrix4::identity(),
+      bind_matrix_inverse: math::Matrix4::identity(),
+      bounding_box: None,
+      bounding_sphere: None,
+    }),
+  )
+}
+
+///| The skin of a `SkinnedMesh` node.
+pub fn Object3D::skin(self : Object3D) -> Option[Skin] {
+  match self.kind {
+    SkinnedMesh(_, s) => Some(s)
+    _ => None
+  }
+}
+
+///| Whether the node is a `Bone`.
+pub fn Object3D::is_bone(self : Object3D) -> Bool {
+  self.kind is Bone
+}
+
+///| `skinnedMesh.bind(skeleton, bindMatrix)`. Without a bind matrix the mesh's world
+///| matrix is used and the skeleton's inverses are recomputed from the current pose.
+pub fn Object3D::bind(self : Object3D, skeleton : Skeleton, bind_matrix? : math::Matrix4) -> Unit {
+  guard self.kind is SkinnedMesh(_, skin) else { return }
+  skin.skeleton = Some(skeleton)
+  let bm = match bind_matrix {
+    Some(m) => m
+    None => {
+      self.update_matrix_world()
+      skeleton.calculate_inverses()
+      self.matrix_world
+    }
+  }
+  skin.bind_matrix = bm
+  skin.bind_matrix_inverse = bm.invert()
+}
+
+///| `normalizeSkinWeights()`: every vertex's weights sum to 1 (all-zero weights
+///| become `(1, 0, 0, 0)`).
+pub fn Object3D::normalize_skin_weights(self : Object3D) -> Unit {
+  guard self.kind is SkinnedMesh(d, _) else { return }
+  guard d.geometry.get_attribute("skinWeight") is Some(w) else { return }
+  for i in 0..w.count() {
+    let v = math::Vector4::new(w.get(i, 0), w.get(i, 1), w.get(i, 2), w.get(i, 3))
+    let manhattan = v.x.abs() + v.y.abs() + v.z.abs() + v.w.abs()
+    let scale = 1.0 / manhattan
+    let n = if scale < 1.0 / 0.0 {
+      v.multiply_scalar(scale)
+    } else {
+      math::Vector4::new(1.0, 0.0, 0.0, 0.0)
+    }
+    w.set(i, 0, n.x)
+    w.set(i, 1, n.y)
+    w.set(i, 2, n.z)
+    w.set(i, 3, n.w)
+  }
+  w.needs_update()
+}
+
+///| `applyBoneTransform(index, vector)`: a bind-space point moved by the bones of
+///| vertex `index` (the current bone world matrices, not `bone_matrices`).
+pub fn Object3D::apply_bone_transform(self : Object3D, index : Int, v : math::Vector3) -> math::Vector3 {
+  guard self.kind is SkinnedMesh(d, skin) else { return v }
+  guard skin.skeleton is Some(skeleton) else { return v }
+  guard d.geometry.get_attribute("skinIndex") is Some(si) else { return v }
+  guard d.geometry.get_attribute("skinWeight") is Some(sw) else { return v }
+  // `Vector3` points throughout (w = 1 after every step), unlike the GPU path whose
+  // vec4 carries w = sum of the weights into `bindMatrixInverse`.
+  let base = v.apply_matrix4(skin.bind_matrix)
+  let mut acc = math::Vector3::zero()
+  for k in 0..4 {
+    let weight = sw.get(index, k)
+    if weight != 0.0 {
+      let bi = si.get(index, k).to_int()
+      if bi >= 0 && bi < skeleton.bones.length() {
+        let m = skeleton.bones[bi].matrix_world.multiply(skeleton.bone_inverses[bi])
+        acc = acc.add(base.apply_matrix4(m).multiply_scalar(weight))
+      }
+    }
+  }
+  acc.apply_matrix4(skin.bind_matrix_inverse)
+}
+
+///| `getVertexPosition(index)` of a skinned mesh: the posed vertex.
+pub fn Object3D::skinned_vertex_position(self : Object3D, index : Int) -> math::Vector3 {
+  guard self.drawable() is Some(d) else { return math::Vector3::zero() }
+  guard d.geometry.get_attribute("position") is Some(p) else { return math::Vector3::zero() }
+  self.apply_bone_transform(index, p.get_vector3(index))
+}
+
+///| `SkinnedMesh.computeBoundingBox()`: the box of the posed vertices.
+pub fn Object3D::compute_skinned_bounding_box(self : Object3D) -> Unit {
+  guard self.kind is SkinnedMesh(d, skin) else { return }
+  let mut b = math::Box3::empty()
+  if d.geometry.get_attribute("position") is Some(p) {
+    for i in 0..p.count() {
+      b = b.expand_by_point(self.skinned_vertex_position(i))
+    }
+  }
+  skin.bounding_box = Some(b)
+}
+
+///| `SkinnedMesh.computeBoundingSphere()`: the sphere of the posed vertices, grown
+///| point by point from an empty sphere (`Sphere.expandByPoint`).
+pub fn Object3D::compute_skinned_bounding_sphere(self : Object3D) -> Unit {
+  guard self.kind is SkinnedMesh(d, skin) else { return }
+  let mut s = math::Sphere::empty()
+  if d.geometry.get_attribute("position") is Some(p) {
+    for i in 0..p.count() {
+      s = s.expand_by_point(self.skinned_vertex_position(i))
+    }
+  }
+  skin.bounding_sphere = Some(s)
+}
+
+///| The bounding sphere culling and sorting use for a skinned mesh (computed once, on
+///| first use, like r187 `Frustum.intersectsObject`).
+pub fn Object3D::skinned_bounding_sphere(self : Object3D) -> Option[math::Sphere] {
+  guard self.kind is SkinnedMesh(_, skin) else { return None }
+  if skin.bounding_sphere is None {
+    self.compute_skinned_bounding_sphere()
+  }
+  skin.bounding_sphere
+}
+
+///| `applyMatrix4(matrix)`: premultiplies the local transform by `m` and decomposes it
+///| into position, quaternion and scale.
+pub fn Object3D::apply_matrix4(self : Object3D, m : math::Matrix4) -> Unit {
+  if self.matrix_auto_update {
+    self.update_matrix()
+  }
+  self.matrix = self.matrix.premultiply(m)
+  let d = self.matrix.decompose()
+  self.position = d.position
+  self.set_quaternion(d.quaternion)
+  self.scale = d.scale
+}

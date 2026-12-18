@@ -1,0 +1,982 @@
+///| `GLTFLoader` (Three.js r187 `examples/jsm/loaders/GLTFLoader.js`): builds a ThreeP
+///| scene graph, materials, textures, skins, cameras and animation clips from a
+///| glTF 2.0 / GLB asset decoded by `pion-packages` `gltf`.
+///|
+///| Covered: node hierarchy (TRS or matrix), multi-primitive meshes (triangles,
+///| strips and fans as triangle lists, lines, line strips / loops, points),
+///| `MeshStandardMaterial` metallic-roughness parameters and maps, `alphaMode`,
+///| `doubleSided`, `KHR_materials_unlit`, `KHR_texture_transform`,
+///| `KHR_mesh_quantization`, embedded images (PNG, JPEG, WebP, BMP, GIF), skins
+///| (`Bone`, `Skeleton`, `SkinnedMesh`), animations (`LINEAR`, `STEP`,
+///| `CUBICSPLINE`) and cameras. Not covered: morph targets, a second uv set
+///| (`texCoord > 0` samples `uv`), external `.bin` / image URIs (pass a GLB or
+///| a `.gltf` with `data:` URIs), lights and the material extensions r187 maps
+///| to `MeshPhysicalMaterial`.
+
+import "threep_math" as math
+import "threep_core" as core
+import "threep_textures" as textures
+import "threep_materials" as materials
+import "threep_animation" as animation
+import "gltf"
+
+///| What `GLTFLoader.parse` hands back: the default scene (a `Group`), every scene,
+///| the animation clips and the cameras.
+pub struct GltfResult {
+  scene : core::Object3D
+  scenes : Array[core::Object3D]
+  animations : Array[animation::AnimationClip]
+  cameras : Array[core::Object3D]
+  asset : gltf::AssetInfo
+}
+
+///| `new GLTFLoader()`. Reading files is the caller's job (`World`-free library).
+pub struct GLTFLoader {}
+
+///|
+pub fn GLTFLoader::new() -> GLTFLoader {
+  GLTFLoader::{ }
+}
+
+///| `loader.parse(data)`: a `.glb` or a `.gltf` (JSON with embedded `data:` URIs).
+pub fn GLTFLoader::parse(self : GLTFLoader, data : Bytes) -> Result[GltfResult, String] {
+  ignore(self)
+  let asset = match gltf::parse(data) {
+    Ok(a) => a
+    Err(e) => return Err("GLTFLoader: " + e.to_string())
+  }
+  let p = Parser::new(asset)
+  p.parse()
+}
+
+///| `GLTFParser` state: per-index caches and the unique node names.
+struct Parser {
+  asset : gltf::GltfAsset
+  doc : gltf::GltfDocument
+  names_used : Map[String, Int]
+  is_bone : Map[Int, Bool]
+  skinned_mesh : Map[Int, Bool]
+  mesh_refs : Map[Int, Int]
+  mesh_uses : Map[Int, Int]
+  camera_refs : Map[Int, Int]
+  camera_uses : Map[Int, Int]
+  node_cache : Map[Int, core::Object3D]
+  node_done : Map[Int, Bool]
+  mesh_cache : Map[Int, core::Object3D]
+  camera_cache : Map[Int, core::Object3D]
+  skin_cache : Map[Int, core::Skeleton]
+  material_cache : Map[Int, materials::Material]
+  derived_cache : Map[String, materials::Material]
+  default_material : Array[materials::Material]
+  texture_cache : Map[String, Option[textures::Texture]]
+  image_cache : Map[Int, Option[textures::TextureImage]]
+  geometry_cache : Map[String, core::BufferGeometry]
+  accessor_cache : Map[Int, Array[Float]]
+  texture_transform : Bool
+  ///| Work r187 does once a node's dependencies resolve (mesh names, clone names,
+  ///| node names), after every name reserved while walking the graph.
+  deferred : Array[() -> Unit]
+}
+
+fn Parser::new(asset : gltf::GltfAsset) -> Parser {
+  Parser::{
+    asset,
+    doc: asset.document,
+    names_used: Map::new(),
+    is_bone: Map::new(),
+    skinned_mesh: Map::new(),
+    mesh_refs: Map::new(),
+    mesh_uses: Map::new(),
+    camera_refs: Map::new(),
+    camera_uses: Map::new(),
+    node_cache: Map::new(),
+    node_done: Map::new(),
+    mesh_cache: Map::new(),
+    camera_cache: Map::new(),
+    skin_cache: Map::new(),
+    material_cache: Map::new(),
+    derived_cache: Map::new(),
+    default_material: [],
+    texture_cache: Map::new(),
+    image_cache: Map::new(),
+    geometry_cache: Map::new(),
+    accessor_cache: Map::new(),
+    texture_transform: asset.document.extensions_used.contains("KHR_texture_transform"),
+    deferred: [],
+  }
+}
+
+fn err(e : gltf::GltfError) -> String {
+  "GLTFLoader: " + e.to_string()
+}
+
+fn Parser::flush(self : Parser) -> Unit {
+  while self.deferred.length() > 0 {
+    let work = self.deferred.copy()
+    self.deferred.clear()
+    for f in work {
+      f()
+    }
+  }
+}
+
+fn bump(m : Map[Int, Int], k : Int) -> Unit {
+  m.set(k, m.get(k).unwrap_or(0) + 1)
+}
+
+///| `GLTFParser.parse`: scenes, then animations, then cameras.
+fn Parser::parse(self : Parser) -> Result[GltfResult, String] {
+  self.mark_defs()
+  let scenes : Array[core::Object3D] = []
+  for i in 0..self.doc.scenes.length() {
+    scenes.push(self.load_scene(i)?)
+  }
+  self.flush()
+  let clips : Array[animation::AnimationClip] = []
+  for i in 0..self.doc.animations.length() {
+    clips.push(self.load_animation(i)?)
+  }
+  let cameras : Array[core::Object3D] = []
+  for i in 0..self.doc.cameras.length() {
+    cameras.push(self.load_camera(i))
+  }
+  self.flush()
+  let scene = match self.doc.scene {
+    Some(s) if s >= 0 && s < scenes.length() => scenes[s]
+    _ => if scenes.length() > 0 { scenes[0] } else { core::Group::new() }
+  }
+  Ok(GltfResult::{ scene, scenes, animations: clips, cameras, asset: self.doc.asset })
+}
+
+///| `_markDefs`: joints are bones, meshes of skinned nodes are skinned meshes, and
+///| meshes / cameras referenced more than once are cloned per use.
+fn Parser::mark_defs(self : Parser) -> Unit {
+  for skin in self.doc.skins {
+    for j in skin.joints {
+      self.is_bone.set(j, true)
+    }
+  }
+  for node in self.doc.nodes {
+    match node.mesh {
+      Some(m) => {
+        bump(self.mesh_refs, m)
+        if node.skin is Some(_) {
+          self.skinned_mesh.set(m, true)
+        }
+      }
+      None => ()
+    }
+    match node.camera {
+      Some(c) => bump(self.camera_refs, c)
+      None => ()
+    }
+  }
+}
+
+///| `createUniqueName(originalName)`.
+fn Parser::unique_name(self : Parser, original : String) -> String {
+  let s = animation::sanitize_node_name(original)
+  match self.names_used.get(s) {
+    Some(n) => {
+      self.names_used.set(s, n + 1)
+      s + "_" + (n + 1).to_string()
+    }
+    None => {
+      self.names_used.set(s, 0)
+      s
+    }
+  }
+}
+
+///| `loadScene`: a `Group` holding the scene's root nodes.
+fn Parser::load_scene(self : Parser, index : Int) -> Result[core::Object3D, String] {
+  let def = self.doc.scenes[index]
+  let scene = core::Group::new()
+  match def.name {
+    Some(n) => scene.name = self.unique_name(n)
+    None => ()
+  }
+  for n in def.nodes {
+    let node = self.load_node(n)?
+    scene.add(node)
+  }
+  Ok(scene)
+}
+
+///| `loadNode`: the node with its children and, for a skinned node, its meshes bound
+///| to the skeleton with an identity bind matrix.
+fn Parser::load_node(self : Parser, index : Int) -> Result[core::Object3D, String] {
+  let node = self.load_node_shallow(index)?
+  if self.node_done.contains(index) {
+    return Ok(node)
+  }
+  self.node_done.set(index, true)
+  let def = self.doc.nodes[index]
+  let children : Array[core::Object3D] = []
+  for c in def.children {
+    children.push(self.load_node(c)?)
+  }
+  match def.skin {
+    Some(s) => {
+      let skeleton = self.load_skin(s)?
+      node.traverse(fn(o) { if o.skin() is Some(_) { o.bind(skeleton, bind_matrix=math::Matrix4::identity()) } })
+    }
+    None => ()
+  }
+  for c in children {
+    node.add(c)
+  }
+  Ok(node)
+}
+
+///| `_loadNodeShallow`: the node object (bone, mesh, camera, group or plain node)
+///| with its name and transform, without children.
+fn Parser::load_node_shallow(self : Parser, index : Int) -> Result[core::Object3D, String] {
+  match self.node_cache.get(index) {
+    Some(n) => return Ok(n)
+    None => ()
+  }
+  let def = self.doc.nodes[index]
+  // The node's name is reserved before its dependencies are named.
+  let node_name = match def.name {
+    Some(n) => self.unique_name(n)
+    None => ""
+  }
+  let objects : Array[core::Object3D] = []
+  match def.mesh {
+    Some(m) => {
+      let mesh = self.load_mesh(m)?
+      objects.push(self.node_ref_mesh(m, mesh))
+    }
+    None => ()
+  }
+  match def.camera {
+    Some(c) => objects.push(self.node_ref_camera(c, self.load_camera(c)))
+    None => ()
+  }
+  let node = if self.is_bone.contains(index) {
+    core::Bone::new()
+  } else if objects.length() > 1 {
+    core::Group::new()
+  } else if objects.length() == 1 {
+    objects[0]
+  } else {
+    core::Object3D::new()
+  }
+  if objects.length() == 0 || !physical_equal(node, objects[0]) {
+    for o in objects {
+      node.add(o)
+    }
+  }
+  if def.name is Some(_) {
+    self.deferred.push(fn() { node.name = node_name })
+  }
+  match def.matrix {
+    Some(m) => {
+      let a : FixedArray[Double] = FixedArray::make(16, 0.0)
+      for k in 0..16 {
+        a[k] = if k < m.length() { m[k] } else { 0.0 }
+      }
+      node.apply_matrix4(math::Matrix4::from_array(a))
+    }
+    None => {
+      if def.translation.length() == 3 {
+        node.position = math::Vector3::new(def.translation[0], def.translation[1], def.translation[2])
+      }
+      if def.rotation.length() == 4 {
+        node.set_quaternion(math::Quaternion::new(def.rotation[0], def.rotation[1], def.rotation[2], def.rotation[3]))
+      }
+      if def.scale.length() == 3 {
+        node.scale = math::Vector3::new(def.scale[0], def.scale[1], def.scale[2])
+      }
+    }
+  }
+  self.node_cache.set(index, node)
+  Ok(node)
+}
+
+///| `_getNodeRef` for meshes: a mesh used by several nodes is cloned per use, the
+///| clones named `<name>_instance_<n>`.
+fn Parser::node_ref_mesh(self : Parser, index : Int, mesh : core::Object3D) -> core::Object3D {
+  if self.mesh_refs.get(index).unwrap_or(0) <= 1 {
+    return mesh
+  }
+  let r = clone_node(mesh)
+  let n = self.mesh_uses.get(index).unwrap_or(0)
+  self.mesh_uses.set(index, n + 1)
+  self.deferred.push(fn() { r.name = mesh.name + "_instance_" + n.to_string() })
+  r
+}
+
+///| `_getNodeRef` for cameras.
+fn Parser::node_ref_camera(self : Parser, index : Int, camera : core::Object3D) -> core::Object3D {
+  if self.camera_refs.get(index).unwrap_or(0) <= 1 {
+    return camera
+  }
+  let r = clone_node(camera)
+  let n = self.camera_uses.get(index).unwrap_or(0)
+  self.camera_uses.set(index, n + 1)
+  r.name = r.name + "_instance_" + n.to_string()
+  r
+}
+
+///| `object.clone()` of a freshly built mesh, group of meshes or camera: a new node
+///| of the same kind sharing geometry and material, with cloned children.
+fn clone_node(o : core::Object3D) -> core::Object3D {
+  let kind : core::Kind = match o.kind {
+    Mesh(d) => core::Kind::Mesh(core::Drawable::{ geometry: d.geometry, material: d.material })
+    Line(d, m) => core::Kind::Line(core::Drawable::{ geometry: d.geometry, material: d.material }, m)
+    Points(d) => core::Kind::Points(core::Drawable::{ geometry: d.geometry, material: d.material })
+    SkinnedMesh(d, s) =>
+    core::Kind::SkinnedMesh(core::Drawable::{ geometry: d.geometry, material: d.material }, core::Skin::{
+      skeleton: s.skeleton,
+      bind_mode: s.bind_mode,
+      bind_matrix: s.bind_matrix,
+      bind_matrix_inverse: s.bind_matrix_inverse,
+      bounding_box: None,
+      bounding_sphere: None,
+    })
+    CameraNode(c) => core::Kind::CameraNode(core::Camera::{ ..c, })
+    k => k
+  }
+  let r = core::Object3D::with_kind(kind)
+  r.name = o.name
+  r.position = o.position
+  r.set_quaternion(o.quaternion())
+  r.scale = o.scale
+  for c in o.children {
+    r.add(clone_node(c))
+  }
+  r
+}
+
+///| `loadCamera`.
+fn Parser::load_camera(self : Parser, index : Int) -> core::Object3D {
+  match self.camera_cache.get(index) {
+    Some(c) => return c
+    None => ()
+  }
+  let def = self.doc.cameras[index]
+  let cam = match def.projection {
+    PerspectiveCamera(p) => {
+      let aspect = match p.aspect_ratio {
+        Some(a) if a != 0.0 => a
+        _ => 1.0
+      }
+      let near = if p.znear != 0.0 { p.znear } else { 1.0 }
+      let far = match p.zfar {
+        Some(f) if f != 0.0 => f
+        _ => 2.0e6
+      }
+      core::PerspectiveCamera::new(fov=math::rad_to_deg(p.yfov), aspect~, near~, far~)
+    }
+    OrthographicCamera(o) =>
+    core::OrthographicCamera::new(left=-o.xmag, right=o.xmag, top=o.ymag, bottom=-o.ymag, near=o.znear, far=o.zfar)
+  }
+  match def.name {
+    Some(n) => cam.name = self.unique_name(n)
+    None => ()
+  }
+  self.camera_cache.set(index, cam)
+  cam
+}
+
+///| `loadSkin`: the joints (shallow nodes) and their inverse bind matrices.
+fn Parser::load_skin(self : Parser, index : Int) -> Result[core::Skeleton, String] {
+  match self.skin_cache.get(index) {
+    Some(s) => return Ok(s)
+    None => ()
+  }
+  let def = self.doc.skins[index]
+  let bones : Array[core::Object3D] = []
+  for j in def.joints {
+    bones.push(self.load_node_shallow(j)?)
+  }
+  let ibm = match def.inverse_bind_matrices {
+    Some(a) => Some(self.accessor_f32(a)?)
+    None => None
+  }
+  let inverses : Array[math::Matrix4] = []
+  for i in 0..bones.length() {
+    match ibm {
+      Some(arr) => {
+        let e : FixedArray[Double] = FixedArray::make(16, 0.0)
+        for k in 0..16 {
+          let at = i * 16 + k
+          e[k] = if at < arr.length() { arr[at].to_double() } else { 0.0 }
+        }
+        inverses.push(math::Matrix4::from_array(e))
+      }
+      None => inverses.push(math::Matrix4::identity())
+    }
+  }
+  let sk = core::Skeleton::new(bones, bone_inverses=inverses)
+  self.skin_cache.set(index, sk)
+  Ok(sk)
+}
+
+fn Parser::accessor_f32(self : Parser, index : Int) -> Result[Array[Float], String] {
+  match self.accessor_cache.get(index) {
+    Some(a) => Ok(a)
+    None =>
+    match gltf::read_accessor_f32(self.asset, index) {
+      Ok(a) => {
+        self.accessor_cache.set(index, a)
+        Ok(a)
+      }
+      Err(e) => Err(err(e))
+    }
+  }
+}
+
+///| `ATTRIBUTES`: glTF semantic to ThreeP attribute name.
+fn attribute_name(semantic : String) -> String {
+  match semantic {
+    "POSITION" => "position"
+    "NORMAL" => "normal"
+    "TANGENT" => "tangent"
+    "TEXCOORD_0" => "uv"
+    "TEXCOORD_1" => "uv1"
+    "TEXCOORD_2" => "uv2"
+    "TEXCOORD_3" => "uv3"
+    "COLOR_0" => "color"
+    "WEIGHTS_0" => "skinWeight"
+    "JOINTS_0" => "skinIndex"
+    s => ascii_lower(s)
+  }
+}
+
+///| `String.toLowerCase` for the ASCII letters of a glTF semantic.
+fn ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..s.length() {
+    let c = s.code_unit_at(i)
+    sb.write_byte((if c >= 0x41 && c <= 0x5A { c + 32 } else { c }).to_byte())
+  }
+  sb.to_string()
+}
+
+///| `createPrimitiveKey`: primitives with the same attributes and indices share one
+///| geometry.
+fn primitive_key(p : gltf::Primitive) -> String {
+  let sb = StringBuilder::new()
+  match p.indices {
+    Some(i) => sb.write_string("i\{i}")
+    None => ()
+  }
+  sb.write_string("m\{p.mode.code()}")
+  for a in p.attributes {
+    sb.write_string(":\{a.0},\{a.1}")
+  }
+  sb.to_string()
+}
+
+///| `addPrimitiveAttributes` + `computeBounds` (+ `toTrianglesDrawMode` for strips and
+///| fans).
+fn Parser::load_geometry(self : Parser, p : gltf::Primitive) -> Result[core::BufferGeometry, String] {
+  let key = primitive_key(p)
+  match self.geometry_cache.get(key) {
+    Some(g) => return Ok(g)
+    None => ()
+  }
+  let g = core::BufferGeometry::new()
+  let d = self.doc
+  for a in p.attributes {
+    let (semantic, acc) = a
+    let name = attribute_name(semantic)
+    if g.has_attribute(name) {
+      continue
+    }
+    let values = self.accessor_f32(acc)?
+    let fa : FixedArray[Float] = FixedArray::make(values.length(), (0.0).to_float())
+    for i, v in values {
+      fa[i] = v
+    }
+    let item = d.accessors[acc].accessor_type.components()
+    g.set_attribute(name, core::BufferAttribute::from_floats(fa, item))
+  }
+  match p.indices {
+    Some(i) =>
+    match gltf::read_accessor_u32(self.asset, i) {
+      Ok(idx) => g.set_index(idx)
+      Err(e) => return Err(err(e))
+    }
+    None => ()
+  }
+  // computeBounds: the POSITION accessor's min / max (r187 sizes the sphere from the
+  // box diagonal).
+  match p.attribute("POSITION") {
+    Some(pa) => {
+      let acc = d.accessors[pa]
+      if acc.min.length() == 3 && acc.max.length() == 3 {
+        let scale = if acc.normalized { normalized_scale(acc.component_type) } else { 1.0 }
+        let mn = math::Vector3::new(acc.min[0] * scale, acc.min[1] * scale, acc.min[2] * scale)
+        let mx = math::Vector3::new(acc.max[0] * scale, acc.max[1] * scale, acc.max[2] * scale)
+        let bb = math::Box3::new(mn, mx)
+        g.bounding_box = Some(bb)
+        g.bounding_sphere = Some(math::Sphere::new(bb.center(), mn.distance_to(mx) / 2.0))
+      }
+    }
+    None => ()
+  }
+  match p.mode {
+    TriangleStrip | TriangleFan => to_triangles(g, p.mode is TriangleFan)
+    _ => ()
+  }
+  self.geometry_cache.set(key, g)
+  Ok(g)
+}
+
+///| `getNormalizedComponentScale`.
+fn normalized_scale(ct : gltf::ComponentType) -> Double {
+  match ct {
+    I8 => 1.0 / 127.0
+    U8 => 1.0 / 255.0
+    I16 => 1.0 / 32767.0
+    U16 => 1.0 / 65535.0
+    _ => 1.0
+  }
+}
+
+///| `BufferGeometryUtils.toTrianglesDrawMode`.
+fn to_triangles(g : core::BufferGeometry, fan : Bool) -> Unit {
+  let idx : Array[Int] = []
+  match g.get_index() {
+    Some(ix) => {
+      for i in 0..ix.count() {
+        idx.push(ix.get_index(i))
+      }
+    }
+    None => {
+      for i in 0..g.vertex_count() {
+        idx.push(i)
+      }
+    }
+  }
+  let out : Array[Int] = []
+  if fan {
+    for i in 1..(idx.length() - 1) {
+      out.push(idx[0])
+      out.push(idx[i])
+      out.push(idx[i + 1])
+    }
+  } else {
+    for i in 0..(idx.length() - 2) {
+      if i % 2 == 0 {
+        out.push(idx[i])
+        out.push(idx[i + 1])
+        out.push(idx[i + 2])
+      } else {
+        out.push(idx[i + 2])
+        out.push(idx[i + 1])
+        out.push(idx[i])
+      }
+    }
+  }
+  g.set_index(out)
+}
+
+///| `createDefaultMaterial`: white, metalness 1, roughness 1.
+fn Parser::default_mat(self : Parser) -> materials::Material {
+  if self.default_material.length() == 0 {
+    self.default_material.push(materials::MeshStandardMaterial::new(color=math::Color::new(1.0, 1.0, 1.0), metalness=1.0, roughness=1.0))
+  }
+  self.default_material[0]
+}
+
+///| `loadMesh`: one object per primitive (a `Group` of them for several).
+fn Parser::load_mesh(self : Parser, index : Int) -> Result[core::Object3D, String] {
+  match self.mesh_cache.get(index) {
+    Some(m) => return Ok(m)
+    None => ()
+  }
+  let def = self.doc.meshes[index]
+  let meshes : Array[core::Object3D] = []
+  for p in def.primitives {
+    let material = match p.material {
+      Some(m) => self.load_material(m)?
+      None => self.default_mat()
+    }
+    let g = self.load_geometry(p)?
+    let mesh = match p.mode {
+      Triangles | TriangleStrip | TriangleFan => {
+        let skinned = self.skinned_mesh.contains(index) && g.has_attribute("skinIndex") && g.has_attribute("skinWeight")
+        if skinned {
+          let m = core::SkinnedMesh::new(g, material)
+          m.normalize_skin_weights()
+          m
+        } else {
+          core::Mesh::new(g, material)
+        }
+      }
+      Lines => core::LineSegments::new(g, material)
+      LineStrip => core::Line::new(g, material)
+      LineLoop => core::LineLoop::new(g, material)
+      Points => core::Points::new(g, material)
+    }
+    let base = def.name.unwrap_or("mesh_\{index}")
+    self.deferred.push(fn() { mesh.name = self.unique_name(base) })
+    self.assign_final_material(mesh)
+    meshes.push(mesh)
+  }
+  let result = if meshes.length() == 1 {
+    meshes[0]
+  } else {
+    let group = core::Group::new()
+    for m in meshes {
+      group.add(m)
+    }
+    group
+  }
+  self.mesh_cache.set(index, result)
+  Ok(result)
+}
+
+///| `assignFinalMaterial`: points and lines get a `PointsMaterial` / `LineBasicMaterial`
+///| copy; a geometry without tangents flips `normalScale.y` (derivative tangents), with
+///| vertex colors turns `vertexColors` on, without normals turns `flatShading` on.
+fn Parser::assign_final_material(self : Parser, mesh : core::Object3D) -> Unit {
+  guard mesh.drawable() is Some(d) else { return }
+  let g = d.geometry
+  let mut material = d.material
+  let derivative_tangents = !g.has_attribute("tangent")
+  let vertex_colors = g.has_attribute("color")
+  let flat = !g.has_attribute("normal")
+  match mesh.kind {
+    Points(_) => {
+      let key = "PointsMaterial:\{material.id}"
+      material = match self.derived_cache.get(key) {
+        Some(m) => m
+        None => {
+          let pm = materials::PointsMaterial::new(color=material.color, size_attenuation=false)
+          pm.copy_common(material)
+          pm.map = material.map
+          self.derived_cache.set(key, pm)
+          pm
+        }
+      }
+    }
+    Line(_, _) => {
+      let key = "LineBasicMaterial:\{material.id}"
+      material = match self.derived_cache.get(key) {
+        Some(m) => m
+        None => {
+          let lm = materials::LineBasicMaterial::new(color=material.color)
+          lm.copy_common(material)
+          lm.map = material.map
+          self.derived_cache.set(key, lm)
+          lm
+        }
+      }
+    }
+    _ => ()
+  }
+  if derivative_tangents || vertex_colors || flat {
+    let mut key = "ClonedMaterial:\{material.id}:"
+    if derivative_tangents {
+      key = key + "derivative-tangents:"
+    }
+    if vertex_colors {
+      key = key + "vertex-colors:"
+    }
+    if flat {
+      key = key + "flat-shading:"
+    }
+    material = match self.derived_cache.get(key) {
+      Some(m) => m
+      None => {
+        let c = material.clone()
+        if vertex_colors {
+          c.vertex_colors = true
+        }
+        if flat {
+          c.flat_shading = true
+        }
+        if derivative_tangents && has_normal_scale(c.kind) {
+          c.normal_scale = math::Vector2::new(c.normal_scale.x, -c.normal_scale.y)
+        }
+        self.derived_cache.set(key, c)
+        c
+      }
+    }
+  }
+  d.material = material
+}
+
+///| Materials with a `normalScale` property.
+fn has_normal_scale(k : materials::MaterialKind) -> Bool {
+  match k {
+    Normal | Lambert | Phong | Standard | Physical => true
+    _ => false
+  }
+}
+
+///| `loadMaterial`: `MeshStandardMaterial` (or `MeshBasicMaterial` with
+///| `KHR_materials_unlit`).
+fn Parser::load_material(self : Parser, index : Int) -> Result[materials::Material, String] {
+  match self.material_cache.get(index) {
+    Some(m) => return Ok(m)
+    None => ()
+  }
+  let def = self.doc.materials[index]
+  let pbr = def.pbr
+  let f = pbr.base_color_factor
+  let color = if f.length() >= 3 { math::Color::new(f[0], f[1], f[2]) } else { math::Color::new(1.0, 1.0, 1.0) }
+  let opacity = if f.length() >= 4 { f[3] } else { 1.0 }
+  let m = if def.unlit {
+    materials::MeshBasicMaterial::new(color~, opacity~)
+  } else {
+    materials::MeshStandardMaterial::new(color~, opacity~, metalness=pbr.metallic_factor, roughness=pbr.roughness_factor)
+  }
+  match pbr.base_color_texture {
+    Some(t) => m.map = self.assign_texture(t, Some(math::ColorSpace::SRGB))
+    None => ()
+  }
+  if !def.unlit {
+    match pbr.metallic_roughness_texture {
+      Some(t) => {
+        m.metalness_map = self.assign_texture(t, None)
+        m.roughness_map = self.assign_texture(t, None)
+      }
+      None => ()
+    }
+  }
+  if def.double_sided {
+    m.side = .DoubleSide
+  }
+  match def.alpha_mode {
+    Blend => {
+      m.transparent = true
+      m.depth_write = false
+    }
+    Mask => {
+      m.transparent = false
+      m.alpha_test = def.alpha_cutoff
+    }
+    Opaque => m.transparent = false
+  }
+  if !def.unlit {
+    match def.normal_texture {
+      Some(t) => {
+        m.normal_map = self.assign_texture(t, None)
+        m.normal_scale = math::Vector2::new(t.scale, t.scale)
+      }
+      None => ()
+    }
+    match def.occlusion_texture {
+      Some(t) => {
+        m.ao_map = self.assign_texture(t, None)
+        m.ao_map_intensity = t.scale
+      }
+      None => ()
+    }
+    let e = def.emissive_factor
+    if e.length() >= 3 {
+      m.emissive = math::Color::new(e[0], e[1], e[2])
+    }
+    match def.emissive_texture {
+      Some(t) => m.emissive_map = self.assign_texture(t, Some(math::ColorSpace::SRGB))
+      None => ()
+    }
+  }
+  match def.name {
+    Some(n) => m.name = n
+    None => ()
+  }
+  self.material_cache.set(index, m)
+  Ok(m)
+}
+
+///| `assignTexture`: the texture (shared per image and sampler), cloned for a
+///| `KHR_texture_transform`, with `color_space` set when given.
+fn Parser::assign_texture(self : Parser, info : gltf::TextureInfo, color_space : Option[math::ColorSpace]) -> Option[textures::Texture] {
+  let mut tex = match self.load_texture(info.index) {
+    Some(t) => t
+    None => return None
+  }
+  if self.texture_transform {
+    match info.transform {
+      Some(tr) => {
+        let has_offset = tr.offset.length() == 2
+        let has_scale = tr.scale.length() == 2
+        let has_rotation = tr.rotation != 0.0
+        if has_offset || has_scale || has_rotation {
+          let t = clone_texture(tex)
+          if has_offset {
+            t.offset = math::Vector2::new(tr.offset[0], tr.offset[1])
+          }
+          if has_rotation {
+            t.rotation = tr.rotation
+          }
+          if has_scale {
+            t.repeat = math::Vector2::new(tr.scale[0], tr.scale[1])
+          }
+          if has_rotation {
+            // glTF's transform is T * R * S (three.js: T * S * R): the matrix is set
+            // directly.
+            let c = t.rotation.cos()
+            let s = t.rotation.sin()
+            t.matrix = math::Matrix3::set(t.repeat.x * c, t.repeat.y * s, t.offset.x, -t.repeat.x * s, t.repeat.y * c, t.offset.y, 0.0, 0.0, 1.0)
+            t.matrix_auto_update = false
+          }
+          t.needs_update()
+          tex = t
+        }
+      }
+      None => ()
+    }
+  }
+  match color_space {
+    Some(cs) => tex.color_space = cs
+    None => ()
+  }
+  Some(tex)
+}
+
+///| `texture.clone()`: a new texture of the same image and sampling state.
+fn clone_texture(t : textures::Texture) -> textures::Texture {
+  let c = textures::Texture::new(t.image)
+  c.name = t.name
+  c.wrap_s = t.wrap_s
+  c.wrap_t = t.wrap_t
+  c.mag_filter = t.mag_filter
+  c.min_filter = t.min_filter
+  c.color_space = t.color_space
+  c.flip_y = t.flip_y
+  c.generate_mipmaps = t.generate_mipmaps
+  c.repeat = t.repeat
+  c.offset = t.offset
+  c.rotation = t.rotation
+  c.center = t.center
+  c.matrix_auto_update = t.matrix_auto_update
+  c.matrix = t.matrix
+  c.version = t.version
+  c
+}
+
+fn wrapping(code : Int) -> textures::Wrapping {
+  match code {
+    33071 => .ClampToEdge
+    33648 => .MirroredRepeat
+    _ => .Repeat
+  }
+}
+
+fn filter(code : Option[Int], default : textures::Filter) -> textures::Filter {
+  match code {
+    Some(9728) => .Nearest
+    Some(9729) => .Linear
+    Some(9984) => .NearestMipmapNearest
+    Some(9985) => .LinearMipmapNearest
+    Some(9986) => .NearestMipmapLinear
+    Some(9987) => .LinearMipmapLinear
+    _ => default
+  }
+}
+
+///| `loadTexture` / `loadTextureImage`: the decoded image (shared by every texture of
+///| the same source) with the sampler's filters and wrapping, `flip_y = false`. An
+///| image that does not decode gives no texture (r187 resolves it to `null`).
+fn Parser::load_texture(self : Parser, index : Int) -> Option[textures::Texture] {
+  if index < 0 || index >= self.doc.textures.length() {
+    return None
+  }
+  let def = self.doc.textures[index]
+  guard def.source is Some(source) else { return None }
+  let key = "\{source}:\{def.sampler.unwrap_or(-1)}"
+  match self.texture_cache.get(key) {
+    Some(t) => return t
+    None => ()
+  }
+  let image = match self.image_cache.get(source) {
+    Some(i) => i
+    None => {
+      let i = match gltf::resolve_image_bytes(self.asset, source) {
+        Ok((bytes, _)) =>
+        match textures::decode_image(bytes) {
+          Ok(img) => Some(img)
+          Err(_) => None
+        }
+        Err(_) => None
+      }
+      self.image_cache.set(source, i)
+      i
+    }
+  }
+  let result = match image {
+    None => None
+    Some(img) => {
+      let t = textures::Texture::new(img)
+      t.version = 1
+      t.flip_y = false
+      t.name = match def.name {
+        Some(n) => n
+        None => self.doc.images[source].name.unwrap_or("")
+      }
+      let sampler = match def.sampler {
+        Some(s) if s >= 0 && s < self.doc.samplers.length() => Some(self.doc.samplers[s])
+        _ => None
+      }
+      let (mag, min, ws, wt) = match sampler {
+        Some(s) => (s.mag_filter, s.min_filter, s.wrap_s, s.wrap_t)
+        None => (None, None, 10497, 10497)
+      }
+      t.mag_filter = filter(mag, .Linear)
+      t.min_filter = filter(min, .LinearMipmapLinear)
+      t.wrap_s = wrapping(ws)
+      t.wrap_t = wrapping(wt)
+      t.generate_mipmaps = match t.min_filter {
+        Nearest | Linear => false
+        _ => true
+      }
+      Some(t)
+    }
+  }
+  self.texture_cache.set(key, result)
+  result
+}
+
+///| `loadAnimation`: one track per channel whose target node exists.
+fn Parser::load_animation(self : Parser, index : Int) -> Result[animation::AnimationClip, String] {
+  let def = self.doc.animations[index]
+  let name = def.name.unwrap_or("animation_\{index}")
+  let tracks : Array[animation::KeyframeTrack] = []
+  for ch in def.channels {
+    guard ch.target_node is Some(target) else { continue }
+    if ch.sampler < 0 || ch.sampler >= def.samplers.length() {
+      return Err("GLTFLoader: animation \{index}: sampler \{ch.sampler} out of range")
+    }
+    let s = def.samplers[ch.sampler]
+    let node = self.load_node(target)?
+    self.flush()
+    node.update_matrix()
+    // Morph weights animate `morphTargetInfluences`, which ThreeP meshes do not have
+    // (r187 makes no track for a node without them); extension paths are skipped.
+    let (track_type, prop) : (animation::TrackType, String) = match ch.target_path {
+      Translation => (.VectorTrack, "position")
+      Rotation => (.QuaternionTrack, "quaternion")
+      Scale => (.VectorTrack, "scale")
+      Weights | Other(_) => continue
+    }
+    let times = self.accessor_f32(s.input)?
+    let values = self.accessor_f32(s.output)?
+    let interp : animation::Interpolation = match s.interpolation {
+      Linear => .InterpolateLinear
+      Step => .InterpolateDiscrete
+      CubicSpline => .InterpolateCubicSpline
+    }
+    let t : Array[Double] = []
+    for x in times {
+      t.push(x.to_double())
+    }
+    let v : Array[Double] = []
+    for x in values {
+      v.push(x.to_double())
+    }
+    match animation::KeyframeTrack::new(animation::node_track_name(node) + "." + prop, track_type, t, v, interpolation=interp) {
+      Ok(track) => tracks.push(track)
+      Err(e) => return Err("GLTFLoader: animation \{index}: " + e)
+    }
+  }
+  Ok(animation::AnimationClip::new(name, tracks))
+}

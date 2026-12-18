@@ -5,4 +5,9 @@ license = "MIT"
 
 [dependencies]
 threep = { workspace = true }
+threep_math = { workspace = true }
+threep_core = { workspace = true }
+threep_textures = { workspace = true }
+threep_animation = { workspace = true }
+threep_loaders = { workspace = true }
 rgbe = { workspace = true }

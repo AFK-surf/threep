@@ -10,8 +10,20 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
 export const SIZE = 512;
+
+// Khronos glTF 2.0 sample assets (scenes/assets, see THIRD_PARTY_NOTICES.md), parsed
+// once by `prepare()` before any scene renders (GLTFLoader decodes images
+// asynchronously).
+const GLB = {};
+export async function prepare() {
+	for (const name of ['BoxTextured', 'RiggedSimple']) {
+		const bytes = await (await fetch(`/scenes/assets/${name}.glb`)).arrayBuffer();
+		GLB[name] = await new GLTFLoader().parseAsync(bytes, '');
+	}
+}
 
 function camera(fov, x, y, z, tx = 0, ty = 0, tz = 0) {
 	const cam = new THREE.PerspectiveCamera(fov, 1, 0.1, 100);
@@ -857,6 +869,37 @@ const scenes = {
 		fixed.center.set(0, 0);
 		scene.add(fixed);
 		return { scene, camera: camera(45, 0, 0.5, 5), clear: 0x101418, toneMapping: THREE.NoToneMapping };
+	},
+
+	// glTF 2.0 PBR: BoxTextured.glb (embedded PNG base color, sampler with mipmaps,
+	// node matrix) through GLTFLoader, lit by a directional and a hemisphere light.
+	'17_gltf_pbr': () => {
+		const scene = new THREE.Scene();
+		const gltf = GLB.BoxTextured;
+		gltf.scene.rotation.set(0.4, 0.7, 0);
+		gltf.scene.scale.set(1.6, 1.6, 1.6);
+		scene.add(gltf.scene);
+		const dir = new THREE.DirectionalLight(0xffffff, 2.0);
+		dir.position.set(2, 4, 3);
+		scene.add(dir);
+		scene.add(new THREE.HemisphereLight(0xddeeff, 0x302820, 0.8));
+		return { scene, camera: camera(40, 0, 0.4, 4.5), clear: 0x1a1d22, toneMapping: THREE.NoToneMapping };
+	},
+
+	// glTF 2.0 skinning: RiggedSimple.glb (two bones, LINEAR translation / rotation /
+	// scale channels) posed by AnimationMixer.setTime(1.25) and drawn with GPU skinning.
+	'18_gltf_skinned_anim': () => {
+		const scene = new THREE.Scene();
+		const gltf = GLB.RiggedSimple;
+		const mixer = new THREE.AnimationMixer(gltf.scene);
+		mixer.clipAction(gltf.animations[0]).play();
+		mixer.setTime(1.25);
+		scene.add(gltf.scene);
+		const dir = new THREE.DirectionalLight(0xffffff, 2.5);
+		dir.position.set(3, 5, 8);
+		scene.add(dir);
+		scene.add(new THREE.HemisphereLight(0xffffff, 0x404040, 0.6));
+		return { scene, camera: camera(40, 6, 2, 14), clear: 0x22252a, toneMapping: THREE.NoToneMapping };
 	},
 };
 

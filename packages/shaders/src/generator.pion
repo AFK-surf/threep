@@ -89,6 +89,10 @@ pub struct ProgramKey {
   instancing_color : Bool
   ///| A depth-only program for the shadow pass (no color output).
   depth_only : Bool
+  ///| `USE_SKINNING` with room for `max_bones` bone matrices in the `Skin` block
+  ///| (0 without skinning; see `skin_bone_slots`).
+  skinning : Bool
+  max_bones : Int
 }
 
 ///| A key with every option off.
@@ -135,6 +139,8 @@ pub fn ProgramKey::new(kind : materials::MaterialKind) -> ProgramKey {
     instancing: false,
     instancing_color: false,
     depth_only: false,
+    skinning: false,
+    max_bones: 0,
   }
 }
 
@@ -158,7 +164,8 @@ pub fn ProgramKey::cache_key(self : ProgramKey) -> String {
   "l\{self.num_dir}.\{self.num_point}.\{self.num_spot}.\{self.num_hemi}d\{dp}p\{b(self.sprite)}\{b(self.points_uv)}" +
   "M\{b(self.use_alpha_map)}\{b(self.use_ao_map)}\{b(self.use_emissive_map)}\{b(self.use_normal_map)}\{b(self.use_roughness_map)}\{b(self.use_metalness_map)}.\{self.map_flips}" +
   "T\{b(self.use_tangent)}\{b(self.has_normal)}P\{b(self.clearcoat)}\{b(self.sheen)}E\{b(self.env_map)}.\{self.env_max_lod}.\{self.env_size}" +
-  "S\{self.shadow_type}.\{self.num_dir_shadows}.\{self.num_spot_shadows}I\{b(self.instancing)}\{b(self.instancing_color)}D\{b(self.depth_only)}"
+  "S\{self.shadow_type}.\{self.num_dir_shadows}.\{self.num_spot_shadows}I\{b(self.instancing)}\{b(self.instancing_color)}D\{b(self.depth_only)}" +
+  "K\{b(self.skinning)}.\{self.max_bones}"
 }
 
 ///| Extra texture maps, in `map_flips` bit order: (key flag name, WGSL name,
@@ -328,6 +335,31 @@ pub let LOC_INSTANCE_MATRIX : Int = 6
 
 ///| `instanceColor`.
 pub let LOC_INSTANCE_COLOR : Int = 10
+
+///| `skinIndex` (bone indices as floats, like r187's `vec4 skinIndex`).
+pub let LOC_SKIN_INDEX : Int = 11
+
+///| `skinWeight`.
+pub let LOC_SKIN_WEIGHT : Int = 12
+
+///| Most bones a skinned draw reads: the `Skin` block (two matrices and four `vec4f`
+///| per bone) stays within the 16 KiB every GLES 3 driver allows a uniform block.
+pub let MAX_SKIN_BONES : Int = 254
+
+///| Bone slots a program declares for a skeleton of `bones` bones: rounded up to a
+///| multiple of 16 (so skeletons of similar size share a program), at most
+///| `MAX_SKIN_BONES`; 0 when it has more bones than that.
+pub fn skin_bone_slots(bones : Int) -> Int {
+  if bones > MAX_SKIN_BONES {
+    return 0
+  }
+  ((bones.max(1) + 15) / 16 * 16).min(MAX_SKIN_BONES)
+}
+
+///| Floats in the `Skin` uniform block of a program with `max_bones` bone slots.
+pub fn skin_floats(max_bones : Int) -> Int {
+  32 + max_bones * 16
+}
 
 ///| Bindings: frame uniforms, object uniforms, map texture + sampler, DFG LUT texture + sampler.
 pub let BIND_FRAME : Int = 0
@@ -926,9 +958,19 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
     // Metal slots are 8 * group + binding when free: texture k takes texture slot
     // 2 + k (after the two uniform buffers); samplers sit in group 2, past the slot
     // range, so each takes the lowest free sampler slot (k).
-    let tslot = 2 + k
+    let tslot = (if key.skinning { 3 } else { 2 }) + k
     w("@group(\{f(tslot / 8)}) @binding(\{f(tslot % 8)}) var t_\{u.role} : \{tex_t};\n")
     w("@group(2) @binding(\{f(k)}) var s_\{u.role} : \{smp_t};\n")
+  }
+  if key.skinning {
+    // skinning_pars_vertex: bindMatrix, bindMatrixInverse and the bone matrices (a
+    // uniform block in place of r187's float `boneTexture`; both hold the same
+    // float32 matrices, read as four columns).
+    w("struct Skin {\n  bind_matrix : mat4x4f,\n  bind_matrix_inverse : mat4x4f,\n  bones : array<vec4f, \{f(key.max_bones * 4)}>,\n};\n")
+    w("@group(0) @binding(2) var<uniform> skin : Skin;\n")
+    w("fn get_bone_matrix(i : f32) -> mat4x4f {\n")
+    w("  let j = clamp(i32(i), 0, \{f(key.max_bones - 1)}) * 4;\n")
+    w("  return mat4x4f(skin.bones[j], skin.bones[j + 1], skin.bones[j + 2], skin.bones[j + 3]);\n}\n")
   }
   w("\n")
   // Vertex input / output.
@@ -959,6 +1001,10 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
     if use_inst_color {
       w("  @location(10) instance_color : vec3f,\n")
     }
+  }
+  if key.skinning {
+    w("  @location(\{f(LOC_SKIN_INDEX)}) skin_index : vec4f,\n")
+    w("  @location(\{f(LOC_SKIN_WEIGHT)}) skin_weight : vec4f,\n")
   }
   w("};\n\n")
   w("struct VsOut {\n  @builtin(position) position : vec4f,\n")
@@ -1003,6 +1049,13 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
   if key.instancing {
     w("  let instance_matrix = mat4x4f(i.instance_matrix0, i.instance_matrix1, i.instance_matrix2, i.instance_matrix3);\n")
   }
+  if key.skinning {
+    // skinbase_vertex
+    w("  let bone_mat_x = get_bone_matrix(i.skin_index.x);\n")
+    w("  let bone_mat_y = get_bone_matrix(i.skin_index.y);\n")
+    w("  let bone_mat_z = get_bone_matrix(i.skin_index.z);\n")
+    w("  let bone_mat_w = get_bone_matrix(i.skin_index.w);\n")
+  }
   if key.use_map {
     // uv_vertex: vMapUv = ( mapTransform * vec3( MAP_UV, 1 ) ).xy
     w("  let map_transform = mat3x3f(object.map_transform[0].xyz, object.map_transform[1].xyz, object.map_transform[2].xyz);\n")
@@ -1046,11 +1099,28 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
   }
   if varying_normal || shadows && key.has_normal {
     // beginnormal_vertex / defaultnormal_vertex / normal_vertex
-    w("  let object_normal = i.normal;\n")
+    let decl = if key.skinning { "var" } else { "let" }
+    w("  \{decl} object_normal = i.normal;\n")
+    if use_tangent {
+      w("  \{decl} object_tangent = i.tangent.xyz;\n")
+    }
+    if key.skinning {
+      // skinnormal_vertex
+      w("  var skin_matrix = mat4x4f(vec4f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0));\n")
+      w("  skin_matrix = skin_matrix + i.skin_weight.x * bone_mat_x;\n")
+      w("  skin_matrix = skin_matrix + i.skin_weight.y * bone_mat_y;\n")
+      w("  skin_matrix = skin_matrix + i.skin_weight.z * bone_mat_z;\n")
+      w("  skin_matrix = skin_matrix + i.skin_weight.w * bone_mat_w;\n")
+      w("  skin_matrix = skin.bind_matrix_inverse * skin_matrix * skin.bind_matrix;\n")
+      w("  object_normal = (skin_matrix * vec4f(object_normal, 0.0)).xyz;\n")
+      if use_tangent {
+        w("  object_tangent = (skin_matrix * vec4f(object_tangent, 0.0)).xyz;\n")
+      }
+    }
     w("  let normal_matrix = mat3x3f(object.normal_matrix[0].xyz, object.normal_matrix[1].xyz, object.normal_matrix[2].xyz);\n")
     w("  var transformed_normal = object_normal;\n")
     if use_tangent {
-      w("  var transformed_tangent = i.tangent.xyz;\n")
+      w("  var transformed_tangent = object_tangent;\n")
     }
     if key.instancing {
       w("  let im = mat3x3f(instance_matrix[0].xyz, instance_matrix[1].xyz, instance_matrix[2].xyz);\n")
@@ -1080,7 +1150,19 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
     }
   }
   // begin_vertex / project_vertex
-  w("  let transformed = i.position;\n")
+  if key.skinning {
+    w("  var transformed = i.position;\n")
+    // skinning_vertex
+    w("  let skin_vertex = skin.bind_matrix * vec4f(transformed, 1.0);\n")
+    w("  var skinned = vec4f(0.0);\n")
+    w("  skinned = skinned + bone_mat_x * skin_vertex * i.skin_weight.x;\n")
+    w("  skinned = skinned + bone_mat_y * skin_vertex * i.skin_weight.y;\n")
+    w("  skinned = skinned + bone_mat_z * skin_vertex * i.skin_weight.z;\n")
+    w("  skinned = skinned + bone_mat_w * skin_vertex * i.skin_weight.w;\n")
+    w("  transformed = (skin.bind_matrix_inverse * skinned).xyz;\n")
+  } else {
+    w("  let transformed = i.position;\n")
+  }
   if key.kind is Sprite {
     // sprite_vert: the quad around the object's view-space origin, scaled by the model's
     // x / y scale (times -mvPosition.z without sizeAttenuation under a perspective

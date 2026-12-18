@@ -1,0 +1,705 @@
+///| Playback (Three.js r187 `PropertyBinding`, `PropertyMixer`, `AnimationAction`,
+///| `AnimationMixer`), normal blend mode.
+
+import "threep_math" as math
+import "threep_core" as core
+
+///| `LoopOnce` / `LoopRepeat` / `LoopPingPong`.
+pub enum LoopMode {
+  LoopOnce
+  LoopRepeat
+  LoopPingPong
+}
+
+///| `PropertyBinding.sanitizeNodeName(name)`: white space becomes `_`, the reserved
+///| characters `[ ] . : /` are removed.
+pub fn sanitize_node_name(name : String) -> String {
+  // JavaScript `\s` (ASCII white space, U+00A0, U+1680, U+2000..U+200A, U+2028,
+  // U+2029, U+202F, U+205F, U+3000, U+FEFF), matched on the UTF-8 bytes.
+  let n = name.length()
+  let at = fn(i : Int) -> Int { if i < n { name.code_unit_at(i) } else { -1 } }
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < n {
+    let c = at(i)
+    let space_len = if c == 0x20 || c >= 0x09 && c <= 0x0D {
+      1
+    } else if c == 0xC2 && at(i + 1) == 0xA0 {
+      2
+    } else if c == 0xE1 && at(i + 1) == 0x9A && at(i + 2) == 0x80 {
+      3
+    } else if c == 0xE2 && at(i + 1) == 0x80 && (at(i + 2) >= 0x80 && at(i + 2) <= 0x8A || at(i + 2) == 0xA8 || at(i + 2) == 0xA9 || at(i + 2) == 0xAF) {
+      3
+    } else if c == 0xE2 && at(i + 1) == 0x81 && at(i + 2) == 0x9F {
+      3
+    } else if c == 0xE3 && at(i + 1) == 0x80 && at(i + 2) == 0x80 {
+      3
+    } else if c == 0xEF && at(i + 1) == 0xBB && at(i + 2) == 0xBF {
+      3
+    } else {
+      0
+    }
+    if space_len > 0 {
+      sb.write_byte((0x5F).to_byte())
+      i += space_len
+    } else {
+      if c != 0x5B && c != 0x5D && c != 0x2E && c != 0x3A && c != 0x2F {
+        sb.write_byte(c.to_byte())
+      }
+      i += 1
+    }
+  }
+  sb.to_string()
+}
+
+///| The name animation tracks use for a node: its name, else `#<id>` (r187 uses the
+///| node's `uuid`).
+pub fn node_track_name(o : core::Object3D) -> String {
+  if o.name != "" {
+    o.name
+  } else {
+    "#\{o.id}"
+  }
+}
+
+fn node_matches(o : core::Object3D, name : String) -> Bool {
+  o.name == name || "#\{o.id}" == name
+}
+
+fn search_subtree(children : Array[core::Object3D], name : String) -> Option[core::Object3D] {
+  for c in children {
+    if node_matches(c, name) {
+      return Some(c)
+    }
+    if search_subtree(c.children, name) is Some(r) {
+      return Some(r)
+    }
+  }
+  None
+}
+
+///| `PropertyBinding.findNode(root, nodeName)`: the root (empty name, its name or id),
+///| a bone of its skeleton, else the first match in a depth-first search of its
+///| children.
+pub fn find_node(root : core::Object3D, name : String) -> Option[core::Object3D] {
+  if name == "" || name == "." || node_matches(root, name) {
+    return Some(root)
+  }
+  if root.skin() is Some(skin) && skin.skeleton is Some(sk) && sk.get_bone_by_name(name) is Some(b) {
+    return Some(b)
+  }
+  search_subtree(root.children, name)
+}
+
+///| A resolved animated property.
+enum BindingTarget {
+  Position(core::Object3D)
+  Quaternion(core::Object3D)
+  Scale(core::Object3D)
+  Opacity(core::Object3D)
+  ///| A track whose node or property is not found binds to nothing (r187 logs and
+  ///| keeps an inert binding).
+  Unbound
+}
+
+///| `PropertyBinding.parseTrackName` for `node.property`: (node name, property).
+pub fn parse_track_name(track_name : String) -> (String, String) {
+  let mut dot = -1
+  for i in 0..track_name.length() {
+    if track_name.code_unit_at(i) == 0x2E {
+      dot = i
+    }
+  }
+  if dot < 0 {
+    return ("", track_name)
+  }
+  let node = track_name.slice(0, dot)
+  let prop = track_name.slice(dot + 1, track_name.length())
+  // `node.material.opacity`: the object name is part of the property.
+  if node.ends_with(".material") {
+    return (node.slice(0, node.length() - 9), "material." + prop)
+  }
+  (node, prop)
+}
+
+fn resolve(root : core::Object3D, track_name : String) -> BindingTarget {
+  let (node_name, prop) = parse_track_name(track_name)
+  match find_node(root, node_name) {
+    None => Unbound
+    Some(o) =>
+    match prop {
+      "position" => Position(o)
+      "quaternion" => Quaternion(o)
+      "scale" => Scale(o)
+      "material.opacity" => if o.drawable() is Some(_) { Opacity(o) } else { Unbound }
+      _ => Unbound
+    }
+  }
+}
+
+fn target_size(t : BindingTarget) -> Int {
+  match t {
+    Position(_) | Scale(_) => 3
+    Quaternion(_) => 4
+    Opacity(_) => 1
+    Unbound => 0
+  }
+}
+
+///| `PropertyMixer`: the per-property blend buffer (`[incoming, accu0, accu1, orig,
+///| addAccu, (work)]`, `value_size` doubles each).
+struct PropertyMixer {
+  target : BindingTarget
+  value_size : Int
+  quaternion : Bool
+  buffer : FixedArray[Double]
+  mut cumulative_weight : Double
+  mut use_count : Int
+}
+
+fn PropertyMixer::new(target : BindingTarget, track_type : TrackType, value_size : Int) -> PropertyMixer {
+  let quaternion = track_type is QuaternionTrack
+  PropertyMixer::{
+    target,
+    value_size,
+    quaternion,
+    buffer: FixedArray::make(value_size * (if quaternion { 6 } else { 5 }), 0.0),
+    cumulative_weight: 0.0,
+    use_count: 0,
+  }
+}
+
+fn PropertyMixer::mix_region(self : PropertyMixer, dst : Int, src : Int, t : Double) -> Unit {
+  let b = self.buffer
+  if self.quaternion {
+    // _slerp: one quaternion (r187 mixes value_size 4 only).
+    slerp_flat(b, dst, b, dst, b, src, t)
+  } else {
+    let s = 1.0 - t
+    for i in 0..self.value_size {
+      b[dst + i] = b[dst + i] * s + b[src + i] * t
+    }
+  }
+}
+
+fn PropertyMixer::accumulate(self : PropertyMixer, accu_index : Int, weight : Double) -> Unit {
+  let stride = self.value_size
+  let offset = accu_index * stride + stride
+  if self.cumulative_weight == 0.0 {
+    for i in 0..stride {
+      self.buffer[offset + i] = self.buffer[i]
+    }
+    self.cumulative_weight = weight
+  } else {
+    self.cumulative_weight = self.cumulative_weight + weight
+    self.mix_region(offset, 0, weight / self.cumulative_weight)
+  }
+}
+
+fn PropertyMixer::apply(self : PropertyMixer, accu_index : Int) -> Unit {
+  let stride = self.value_size
+  let offset = accu_index * stride + stride
+  let weight = self.cumulative_weight
+  self.cumulative_weight = 0.0
+  if weight < 1.0 {
+    self.mix_region(offset, stride * 3, 1.0 - weight)
+  }
+  for i in stride..(stride + stride) {
+    if self.buffer[i] != self.buffer[i + stride] {
+      self.set_value(offset)
+      break
+    }
+  }
+}
+
+fn PropertyMixer::get_value(self : PropertyMixer, offset : Int) -> Unit {
+  let b = self.buffer
+  match self.target {
+    Position(o) => {
+      b[offset] = o.position.x
+      b[offset + 1] = o.position.y
+      b[offset + 2] = o.position.z
+    }
+    Scale(o) => {
+      b[offset] = o.scale.x
+      b[offset + 1] = o.scale.y
+      b[offset + 2] = o.scale.z
+    }
+    Quaternion(o) => {
+      let q = o.quaternion()
+      b[offset] = q.x
+      b[offset + 1] = q.y
+      b[offset + 2] = q.z
+      b[offset + 3] = q.w
+    }
+    Opacity(o) =>
+    match o.drawable() {
+      Some(d) => b[offset] = d.material.opacity
+      None => ()
+    }
+    Unbound => ()
+  }
+}
+
+fn PropertyMixer::set_value(self : PropertyMixer, offset : Int) -> Unit {
+  let b = self.buffer
+  match self.target {
+    Position(o) => o.position = math::Vector3::new(b[offset], b[offset + 1], b[offset + 2])
+    Scale(o) => o.scale = math::Vector3::new(b[offset], b[offset + 1], b[offset + 2])
+    Quaternion(o) => o.set_quaternion(math::Quaternion::new(b[offset], b[offset + 1], b[offset + 2], b[offset + 3]))
+    Opacity(o) =>
+    match o.drawable() {
+      Some(d) => d.material.opacity = b[offset]
+      None => ()
+    }
+    Unbound => ()
+  }
+}
+
+///| `saveOriginalState()`.
+fn PropertyMixer::save_original_state(self : PropertyMixer) -> Unit {
+  let stride = self.value_size
+  let orig = stride * 3
+  self.get_value(orig)
+  for i in stride..orig {
+    self.buffer[i] = self.buffer[orig + i % stride]
+  }
+  self.cumulative_weight = 0.0
+}
+
+///| `restoreOriginalState()`.
+fn PropertyMixer::restore_original_state(self : PropertyMixer) -> Unit {
+  self.set_value(self.value_size * 3)
+}
+
+///| `AnimationAction`: the playback state of a clip on a root.
+pub struct AnimationAction {
+  priv mixer : AnimationMixer
+  clip : AnimationClip
+  root : core::Object3D
+  priv bindings : Array[PropertyMixer]
+  mut loop : LoopMode
+  ///| `repetitions` (`Infinity` by default).
+  mut repetitions : Double
+  mut time : Double
+  mut time_scale : Double
+  mut weight : Double
+  priv mut effective_weight : Double
+  priv mut effective_time_scale : Double
+  mut paused : Bool
+  mut enabled : Bool
+  mut clamp_when_finished : Bool
+  mut zero_slope_at_start : Bool
+  mut zero_slope_at_end : Bool
+  priv mut loop_count : Int
+  priv mut start_time : Option[Double]
+  priv mut ending_start : Ending
+  priv mut ending_end : Ending
+}
+
+///| `AnimationMixer`: plays actions on the nodes under `root`.
+pub struct AnimationMixer {
+  root : core::Object3D
+  mut time : Double
+  mut time_scale : Double
+  priv actions : Array[AnimationAction]
+  priv active : Array[AnimationAction]
+  ///| Bindings by root id and track name.
+  priv bindings : Map[String, PropertyMixer]
+  priv active_bindings : Array[PropertyMixer]
+  priv mut accu_index : Int
+}
+
+///| `new AnimationMixer(root)`.
+pub fn AnimationMixer::new(root : core::Object3D) -> AnimationMixer {
+  AnimationMixer::{
+    root,
+    time: 0.0,
+    time_scale: 1.0,
+    actions: [],
+    active: [],
+    bindings: Map::new(),
+    active_bindings: [],
+    accu_index: 0,
+  }
+}
+
+///| `clipAction(clip, root)`: the mixer's action for `clip` on `root` (default the
+///| mixer's root), created and bound on first use.
+pub fn AnimationMixer::clip_action(self : AnimationMixer, clip : AnimationClip, root? : core::Object3D) -> AnimationAction {
+  let r = match root {
+    Some(r) => r
+    None => self.root
+  }
+  for a in self.actions {
+    if a.clip.id == clip.id && a.root.id == r.id {
+      return a
+    }
+  }
+  let bindings : Array[PropertyMixer] = []
+  for track in clip.tracks {
+    let key = "\{r.id}/" + track.name
+    let b = match self.bindings.get(key) {
+      Some(b) => b
+      None => {
+        let target = resolve(r, track.name)
+        let size = track.sample_size()
+        let target = if target_size(target) == size { target } else { Unbound }
+        let b = PropertyMixer::new(target, track.track_type, size)
+        self.bindings.set(key, b)
+        b
+      }
+    }
+    bindings.push(b)
+  }
+  let a = AnimationAction::{
+    mixer: self,
+    clip,
+    root: r,
+    bindings,
+    loop: LoopRepeat,
+    repetitions: 1.0 / 0.0,
+    time: 0.0,
+    time_scale: 1.0,
+    weight: 1.0,
+    effective_weight: 1.0,
+    effective_time_scale: 1.0,
+    paused: false,
+    enabled: true,
+    clamp_when_finished: false,
+    zero_slope_at_start: true,
+    zero_slope_at_end: true,
+    loop_count: -1,
+    start_time: None,
+    ending_start: ZeroCurvatureEnding,
+    ending_end: ZeroCurvatureEnding,
+  }
+  self.actions.push(a)
+  a
+}
+
+///| `existingAction(clip, root)`.
+pub fn AnimationMixer::existing_action(self : AnimationMixer, clip : AnimationClip, root? : core::Object3D) -> Option[AnimationAction] {
+  let r = match root {
+    Some(r) => r
+    None => self.root
+  }
+  for a in self.actions {
+    if a.clip.id == clip.id && a.root.id == r.id {
+      return Some(a)
+    }
+  }
+  None
+}
+
+fn AnimationMixer::is_active(self : AnimationMixer, a : AnimationAction) -> Bool {
+  for x in self.active {
+    if physical_equal(x, a) {
+      return true
+    }
+  }
+  false
+}
+
+fn AnimationMixer::activate(self : AnimationMixer, a : AnimationAction) -> Unit {
+  if self.is_active(a) {
+    return
+  }
+  for b in a.bindings {
+    if b.use_count == 0 {
+      self.active_bindings.push(b)
+      b.save_original_state()
+    }
+    b.use_count += 1
+  }
+  self.active.push(a)
+}
+
+fn AnimationMixer::deactivate(self : AnimationMixer, a : AnimationAction) -> Unit {
+  if !self.is_active(a) {
+    return
+  }
+  for b in a.bindings {
+    b.use_count -= 1
+    if b.use_count == 0 {
+      b.restore_original_state()
+      let keep : Array[PropertyMixer] = []
+      for x in self.active_bindings {
+        if !physical_equal(x, b) {
+          keep.push(x)
+        }
+      }
+      self.active_bindings.clear()
+      for x in keep {
+        self.active_bindings.push(x)
+      }
+    }
+  }
+  let keep : Array[AnimationAction] = []
+  for x in self.active {
+    if !physical_equal(x, a) {
+      keep.push(x)
+    }
+  }
+  self.active.clear()
+  for x in keep {
+    self.active.push(x)
+  }
+}
+
+///| `update(deltaTime)`: advances the mixer time and every active action, then writes
+///| the blended values to their nodes.
+pub fn AnimationMixer::update(self : AnimationMixer, delta_time : Double) -> Unit {
+  let dt = delta_time * self.time_scale
+  self.time = self.time + dt
+  let time = self.time
+  let direction = if dt > 0.0 {
+    1.0
+  } else if dt < 0.0 {
+    -1.0
+  } else {
+    0.0
+  }
+  self.accu_index = self.accu_index ^ 1
+  let accu = self.accu_index
+  for a in self.active.copy() {
+    a.update_action(time, dt, direction, accu)
+  }
+  for b in self.active_bindings {
+    b.apply(accu)
+  }
+}
+
+///| `setTime(time)`: every action restarts at 0, then the mixer advances by `time`.
+pub fn AnimationMixer::set_time(self : AnimationMixer, time : Double) -> Unit {
+  self.time = 0.0
+  for a in self.actions {
+    a.time = 0.0
+  }
+  self.update(time)
+}
+
+///| `stopAllAction()`.
+pub fn AnimationMixer::stop_all_action(self : AnimationMixer) -> Unit {
+  let n = self.active.length()
+  for i = n - 1; i >= 0; i = i - 1 {
+    self.active[i].stop() |> ignore
+  }
+}
+
+///| `play()`: schedules the action on its mixer.
+pub fn AnimationAction::play(self : AnimationAction) -> AnimationAction {
+  self.mixer.activate(self)
+  self
+}
+
+///| `stop()`: unschedules the action (its properties return to their original
+///| values once no action uses them) and resets it.
+pub fn AnimationAction::stop(self : AnimationAction) -> AnimationAction {
+  self.mixer.deactivate(self)
+  self.reset()
+}
+
+///| `reset()`.
+pub fn AnimationAction::reset(self : AnimationAction) -> AnimationAction {
+  self.paused = false
+  self.enabled = true
+  self.time = 0.0
+  self.loop_count = -1
+  self.start_time = None
+  self
+}
+
+///| `isRunning()`.
+pub fn AnimationAction::is_running(self : AnimationAction) -> Bool {
+  self.enabled && !self.paused && self.time_scale != 0.0 && self.start_time is None && self.mixer.is_active(self)
+}
+
+///| `isScheduled()`.
+pub fn AnimationAction::is_scheduled(self : AnimationAction) -> Bool {
+  self.mixer.is_active(self)
+}
+
+///| `startAt(time)`.
+pub fn AnimationAction::start_at(self : AnimationAction, time : Double) -> AnimationAction {
+  self.start_time = Some(time)
+  self
+}
+
+///| `setLoop(mode, repetitions)`.
+pub fn AnimationAction::set_loop(self : AnimationAction, mode : LoopMode, repetitions : Double) -> AnimationAction {
+  self.loop = mode
+  self.repetitions = repetitions
+  self
+}
+
+///| `setEffectiveWeight(weight)`.
+pub fn AnimationAction::set_effective_weight(self : AnimationAction, weight : Double) -> AnimationAction {
+  self.weight = weight
+  self.effective_weight = if self.enabled { weight } else { 0.0 }
+  self
+}
+
+///| `getEffectiveWeight()`.
+pub fn AnimationAction::get_effective_weight(self : AnimationAction) -> Double {
+  self.effective_weight
+}
+
+///| `setEffectiveTimeScale(timeScale)`.
+pub fn AnimationAction::set_effective_time_scale(self : AnimationAction, time_scale : Double) -> AnimationAction {
+  self.time_scale = time_scale
+  self.effective_time_scale = if self.paused { 0.0 } else { time_scale }
+  self
+}
+
+///| `getEffectiveTimeScale()`.
+pub fn AnimationAction::get_effective_time_scale(self : AnimationAction) -> Double {
+  self.effective_time_scale
+}
+
+///| `getClip()` / `getRoot()` / `getMixer()`.
+pub fn AnimationAction::get_clip(self : AnimationAction) -> AnimationClip {
+  self.clip
+}
+
+///|
+pub fn AnimationAction::get_root(self : AnimationAction) -> core::Object3D {
+  self.root
+}
+
+///|
+pub fn AnimationAction::get_mixer(self : AnimationAction) -> AnimationMixer {
+  self.mixer
+}
+
+fn AnimationAction::update_action(self : AnimationAction, time : Double, delta_time : Double, direction : Double, accu : Int) -> Unit {
+  if !self.enabled {
+    self.update_weight()
+    return
+  }
+  let mut dt = delta_time
+  match self.start_time {
+    Some(st) => {
+      let running = (time - st) * direction
+      if running < 0.0 || direction == 0.0 {
+        dt = 0.0
+      } else {
+        self.start_time = None
+        dt = direction * running
+      }
+    }
+    None => ()
+  }
+  dt = dt * self.update_time_scale()
+  let clip_time = self.update_time(dt)
+  let weight = self.update_weight()
+  if weight > 0.0 {
+    for j, track in self.clip.tracks {
+      let b = self.bindings[j]
+      track.evaluate_into(clip_time, b.buffer, ending_start=self.ending_start, ending_end=self.ending_end)
+      b.accumulate(accu, weight)
+    }
+  }
+}
+
+fn AnimationAction::update_weight(self : AnimationAction) -> Double {
+  let w = if self.enabled { self.weight } else { 0.0 }
+  self.effective_weight = w
+  w
+}
+
+fn AnimationAction::update_time_scale(self : AnimationAction) -> Double {
+  let ts = if self.paused { 0.0 } else { self.time_scale }
+  self.effective_time_scale = ts
+  ts
+}
+
+fn AnimationAction::set_endings(self : AnimationAction, at_start : Bool, at_end : Bool, ping_pong : Bool) -> Unit {
+  if ping_pong {
+    self.ending_start = ZeroSlopeEnding
+    self.ending_end = ZeroSlopeEnding
+  } else {
+    self.ending_start = if at_start {
+      if self.zero_slope_at_start { ZeroSlopeEnding } else { ZeroCurvatureEnding }
+    } else {
+      WrapAroundEnding
+    }
+    self.ending_end = if at_end {
+      if self.zero_slope_at_end { ZeroSlopeEnding } else { ZeroCurvatureEnding }
+    } else {
+      WrapAroundEnding
+    }
+  }
+}
+
+///| `_updateTime(deltaTime)`: the clip time to evaluate (loops, ping-pong, finishing).
+fn AnimationAction::update_time(self : AnimationAction, delta_time : Double) -> Double {
+  let duration = self.clip.duration
+  let mut time = self.time + delta_time
+  let mut loop_count = self.loop_count
+  let ping_pong = self.loop is LoopPingPong
+  if delta_time == 0.0 {
+    if loop_count == -1 {
+      return time
+    }
+    return if ping_pong && (loop_count & 1) == 1 { duration - time } else { time }
+  }
+  match self.loop {
+    LoopOnce => {
+      if loop_count == -1 {
+        self.loop_count = 0
+        self.set_endings(true, true, false)
+      }
+      if time >= duration || time < 0.0 {
+        time = if time >= duration { duration } else { 0.0 }
+        if self.clamp_when_finished {
+          self.paused = true
+        } else {
+          self.enabled = false
+        }
+      }
+      self.time = time
+    }
+    _ => {
+      if loop_count == -1 {
+        if delta_time >= 0.0 {
+          loop_count = 0
+          self.set_endings(true, self.repetitions == 0.0, ping_pong)
+        } else {
+          self.set_endings(self.repetitions == 0.0, true, ping_pong)
+        }
+      }
+      if time >= duration || time < 0.0 {
+        let loop_delta = (time / duration).floor()
+        time = time - duration * loop_delta
+        loop_count = loop_count + loop_delta.abs().to_int()
+        let pending = self.repetitions - loop_count.to_double()
+        if pending <= 0.0 {
+          if self.clamp_when_finished {
+            self.paused = true
+          } else {
+            self.enabled = false
+          }
+          time = if delta_time > 0.0 { duration } else { 0.0 }
+          self.time = time
+        } else {
+          if pending == 1.0 {
+            let at_start = delta_time < 0.0
+            self.set_endings(at_start, !at_start, ping_pong)
+          } else {
+            self.set_endings(false, false, ping_pong)
+          }
+          self.loop_count = loop_count
+          self.time = time
+        }
+      } else {
+        self.loop_count = loop_count
+        self.time = time
+      }
+      if ping_pong && (loop_count & 1) == 1 {
+        return duration - time
+      }
+    }
+  }
+  time
+}

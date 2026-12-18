@@ -194,6 +194,8 @@ pub struct WebGLRenderer {
   priv mut pipeline_calls : Int
   ///| Pipelines `compile` collected since `begin_compile_batch` (`None`: no batch open).
   priv mut compile_batch : Option[Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)]]
+  ///| `Skin` uniform buffers by draw slot of a pass, with their size in floats.
+  priv mut skin_uniforms : Array[(Int, gpu::Buffer)]
 }
 
 ///| `new WebGLRenderer({ antialias })` with a `width` x `height` drawing buffer.
@@ -263,6 +265,7 @@ pub fn WebGLRenderer::new(width : Int, height : Int, antialias~ : Bool = false) 
     pipeline_batch: gpu::MAX_BATCH_PIPELINES,
     pipeline_calls: 0,
     compile_batch: None,
+    skin_uniforms: [],
   })
 }
 
@@ -1104,9 +1107,11 @@ fn WebGLRenderer::pipeline_request(
   }
   let vertex_layout = gpu::VertexBufferLayout::{ stride: VERTEX_FLOATS * 4, attrs }
   let streams : Array[gpu::VertexStream] = []
+  if key.instancing || key.skinning {
+    streams.push(gpu::VertexStream::{ stride: VERTEX_FLOATS * 4, step_mode: .Vertex, attrs })
+  }
   if key.instancing {
     // instanceMatrix: four vec4 columns of a 64-byte per-instance stream.
-    streams.push(gpu::VertexStream::{ stride: VERTEX_FLOATS * 4, step_mode: .Vertex, attrs })
     let im : Array[gpu::VertexAttr] = []
     for c in 0..4 {
       im.push(gpu::VertexAttr::{ location: shaders::LOC_INSTANCE_MATRIX + c, format: .Float32x4, offset: c * 16 })
@@ -1117,6 +1122,16 @@ fn WebGLRenderer::pipeline_request(
         stride: 12,
         step_mode: .Instance,
         attrs: [gpu::VertexAttr::{ location: shaders::LOC_INSTANCE_COLOR, format: .Float32x3, offset: 0 }],
+      })
+    }
+  }
+  if key.skinning {
+    // skinIndex / skinWeight: one vec4 stream each, read per vertex.
+    for loc in [shaders::LOC_SKIN_INDEX, shaders::LOC_SKIN_WEIGHT] {
+      streams.push(gpu::VertexStream::{
+        stride: 16,
+        step_mode: .Vertex,
+        attrs: [gpu::VertexAttr::{ location: loc, format: .Float32x4, offset: 0 }],
       })
     }
   }
@@ -1373,15 +1388,17 @@ fn project_object(
         }
       }
     }
-    Mesh(d) | Points(d) | Line(d, _) | InstancedMesh(d, _) => {
+    Mesh(d) | Points(d) | Line(d, _) | InstancedMesh(d, _) | SkinnedMesh(d, _) => {
       let g = d.geometry
-      // InstancedMesh: the union of the instances' spheres (object.boundingSphere).
+      // InstancedMesh: the union of the instances' spheres (object.boundingSphere);
+      // SkinnedMesh: the sphere of its posed vertices, computed once.
       let sphere = match obj.kind {
         InstancedMesh(_, inst) =>
         match inst.bounding_sphere {
           Some(s) => s
           None => inst.compute_bounding_sphere(g)
         }
+        SkinnedMesh(_, _) => obj.skinned_bounding_sphere().unwrap_or(math::Sphere::new(math::Vector3::zero(), 0.0))
         _ => {
           if g.bounding_sphere is None {
             g.compute_bounding_sphere()
@@ -1921,9 +1938,20 @@ fn WebGLRenderer::instance_buffer(
     }
     None => ()
   }
+  // Integer attributes (a `Uint16` `skinIndex`) stream as floats, the value GL
+  // reads from a non-normalized integer `vertexAttribPointer` into a `vec4`.
   let fl = match a.floats() {
     Some(f) => f
-    None => return Err("attribute \{a.id} is not a float attribute")
+    None => {
+      let n = a.length()
+      let out : FixedArray[Float] = FixedArray::make(n, 0.0)
+      for i in 0..a.count() {
+        for k in 0..a.item_size {
+          out[i * a.item_size + k] = a.get(i, k).to_float()
+        }
+      }
+      out
+    }
   }
   // meshPerAttribute > 1: each element repeated for that many instances.
   let data = if r == 1 {
@@ -2036,6 +2064,94 @@ fn WebGLRenderer::release_attribute_buffer(self : WebGLRenderer, id : Int, owner
   }
 }
 
+///| Whether a draw of `obj` with geometry `g` is skinned (`USE_SKINNING`) and the bone
+///| slots its program declares: a `SkinnedMesh` bound to a skeleton whose geometry has
+///| `skinIndex` and `skinWeight`.
+fn skin_key(obj : core::Object3D, g : core::BufferGeometry) -> Result[(Bool, Int), String] {
+  guard obj.skin() is Some(skin) else { return Ok((false, 0)) }
+  guard skin.skeleton is Some(sk) else { return Ok((false, 0)) }
+  if !(g.has_attribute("skinIndex") && g.has_attribute("skinWeight")) {
+    return Ok((false, 0))
+  }
+  let slots = shaders::skin_bone_slots(sk.bones.length())
+  if slots == 0 {
+    return Err("SkinnedMesh: \{sk.bones.length()} bones (at most \{shaders::MAX_SKIN_BONES})")
+  }
+  Ok((true, slots))
+}
+
+///| `skeleton.update()` once per render for every skeleton of a visible skinned mesh
+///| (r187 `WebGLObjects.update`).
+fn update_skeletons(scene : core::Object3D) -> Unit {
+  let done : Map[Int, Bool] = Map::new()
+  scene.traverse_visible(fn(o) {
+    match o.skin() {
+      Some(skin) =>
+      match skin.skeleton {
+        Some(sk) => if !done.contains(sk.id) {
+          done.set(sk.id, true)
+          sk.update()
+        }
+        None => ()
+      }
+      None => ()
+    }
+  })
+}
+
+///| The `skinIndex` / `skinWeight` streams and the `Skin` uniform buffer (slot `i` of
+///| the pass) of a skinned draw.
+fn WebGLRenderer::skin_resources(
+  self : WebGLRenderer,
+  obj : core::Object3D,
+  g : core::BufferGeometry,
+  key : shaders::ProgramKey,
+  i : Int,
+) -> Result[(Array[gpu::Buffer], gpu::Buffer), String] {
+  guard obj.skin() is Some(skin) else { return Err("skinned draw of a node that is not a SkinnedMesh") }
+  guard skin.skeleton is Some(sk) else { return Err("SkinnedMesh without a skeleton") }
+  let streams : Array[gpu::Buffer] = []
+  for name in ["skinIndex", "skinWeight"] {
+    guard g.get_attribute(name) is Some(a) else { return Err("SkinnedMesh geometry without \{name}") }
+    if a.item_size != 4 || a.count() < g.vertex_count() {
+      return Err("SkinnedMesh \{name}: item size \{a.item_size}, \{a.count()} of \{g.vertex_count()} vertices")
+    }
+    streams.push(self.instance_buffer(a, 1, g.id)?)
+  }
+  let n = shaders::skin_floats(key.max_bones)
+  let data : FixedArray[Float] = FixedArray::make(n, 0.0)
+  let bm = skin.bind_matrix.elements()
+  let bmi = skin.bind_matrix_inverse.elements()
+  for k in 0..16 {
+    data[k] = bm[k].to_float()
+    data[16 + k] = bmi[k].to_float()
+  }
+  let bones = sk.bone_matrices
+  let count = bones.length().min(key.max_bones * 16)
+  for k in 0..count {
+    data[32 + k] = bones[k]
+  }
+  let bytes = to_bytes(data)
+  if i < self.skin_uniforms.length() && self.skin_uniforms[i].0 == n {
+    let b = self.skin_uniforms[i].1
+    match self.device.update_buffer(b, 0, bytes) {
+      Ok(_) => return Ok((streams, b))
+      Err(e) => return Err(e.message())
+    }
+  }
+  let b = match self.device.create_buffer(.Uniform, bytes) {
+    Ok(b) => b
+    Err(e) => return Err(e.message())
+  }
+  if i < self.skin_uniforms.length() {
+    self.retired.push(self.skin_uniforms[i].1)
+    self.skin_uniforms[i] = (n, b)
+  } else {
+    self.skin_uniforms.push((n, b))
+  }
+  Ok((streams, b))
+}
+
 ///| Instance streams of an `InstancedMesh` draw: (matrix buffer, color buffer).
 fn WebGLRenderer::instanced_mesh_buffers(
   self : WebGLRenderer,
@@ -2115,7 +2231,7 @@ fn shadow_view(sl : ShadowLight, cs : math::CoordinateSystem) -> (math::Matrix4,
 ///| The drawable and instances of a mesh or instanced mesh.
 fn caster_parts(obj : core::Object3D) -> Option[(core::Drawable, Option[core::Instances])] {
   match obj.kind {
-    Mesh(d) => Some((d, None))
+    Mesh(d) | SkinnedMesh(d, _) => Some((d, None))
     InstancedMesh(d, i) => Some((d, Some(i)))
     _ => None
   }
@@ -2161,6 +2277,7 @@ fn shadow_casters(scene : core::Object3D, camera_layers : Int, frustum : Option[
             Some(s) => s
             None => i.compute_bounding_sphere(g)
           }
+          None if obj.skin() is Some(_) => obj.skinned_bounding_sphere().unwrap_or(math::Sphere::new(math::Vector3::zero(), 0.0))
           None => {
             if g.bounding_sphere is None {
               g.compute_bounding_sphere()
@@ -2192,7 +2309,16 @@ struct ShadowDraw {
   alpha_map : Option[textures::Texture]
 }
 
-fn WebGLRenderer::shadow_draw(self : WebGLRenderer, obj : core::Object3D, m : materials::Material, instancing : Bool) -> ShadowDraw {
+fn WebGLRenderer::shadow_draw(
+  self : WebGLRenderer,
+  obj : core::Object3D,
+  m : materials::Material,
+  instancing : Bool,
+) -> Result[ShadowDraw, String] {
+  let skin = match obj.drawable() {
+    Some(d) => skin_key(obj, d.geometry)?
+    None => (false, 0)
+  }
   // shadowSide[ material.side ]: front faces cast from their back side.
   let side : materials::Side = match m.side {
     FrontSide => .BackSide
@@ -2229,9 +2355,11 @@ fn WebGLRenderer::shadow_draw(self : WebGLRenderer, obj : core::Object3D, m : ma
     map_flip_y: flips(map),
     use_alpha_map: alpha_map is Some(_),
     map_flips: if flips(alpha_map) { 1 } else { 0 },
+    skinning: skin.0,
+    max_bones: skin.1,
   }
   let wire = m.wireframe
-  ShadowDraw::{
+  Ok(ShadowDraw::{
     key,
     material: depth_m,
     side,
@@ -2241,7 +2369,7 @@ fn WebGLRenderer::shadow_draw(self : WebGLRenderer, obj : core::Object3D, m : ma
     front_cw: !(obj.matrix_world.determinant() < 0.0),
     map,
     alpha_map,
-  }
+  })
 }
 
 fn WebGLRenderer::shadow_request(self : WebGLRenderer, sd : ShadowDraw) -> Result[PipelineRequest, String] {
@@ -2256,7 +2384,7 @@ fn WebGLRenderer::collect_caster_pipelines(
 ) -> Result[Unit, String] {
   for obj in casters {
     match caster_parts(obj) {
-      Some((d, inst)) => add_pending(pending, self.shadow_request(self.shadow_draw(obj, d.material, inst is Some(_)))?)
+      Some((d, inst)) => add_pending(pending, self.shadow_request(self.shadow_draw(obj, d.material, inst is Some(_))?)?)
       None => ()
     }
   }
@@ -2345,13 +2473,14 @@ fn WebGLRenderer::render_shadow_maps(
     nframe += 1
     let draws : Array[gpu::InstancedDraw] = []
     let nbuf : Array[Int] = [0]
+    let nskin : Array[Int] = [0]
     for obj in shadow_casters(scene, camera_layers, Some(frustum)) {
       let (d, inst) = match caster_parts(obj) {
         Some(x) => x
         None => continue
       }
       let g = d.geometry
-      let sd = self.shadow_draw(obj, d.material, inst is Some(_))
+      let sd = self.shadow_draw(obj, d.material, inst is Some(_))?
       let depth_m = sd.material
       let pipe = self.resolve_pipeline(self.shadow_request(sd)?)?
       let gb = self.geometry_buffers(g, MODE_TRIANGLES)?
@@ -2389,6 +2518,16 @@ fn WebGLRenderer::render_shadow_maps(
       if n_inst <= 0 {
         continue
       }
+      let uniforms = [(0, fb), (1, ob)]
+      if sd.key.skinning {
+        let prog = self.program(sd.key)?
+        let (bufs, sk) = self.skin_resources(obj, g, sd.key, nskin[0])?
+        nskin[0] = nskin[0] + 1
+        for b in bufs {
+          extra.push(b)
+        }
+        uniforms.push((prog.uniform_blocks[2].0, sk))
+      }
       draws.push(gpu::InstancedDraw::{
         call: gpu::DrawCall::{
           pipeline: pipe,
@@ -2397,7 +2536,7 @@ fn WebGLRenderer::render_shadow_maps(
           index_is_u32: u32,
           count: end - start,
           first: start,
-          uniforms: [(0, fb), (1, ob)],
+          uniforms,
           textures: texs,
           scissor: None,
         },
@@ -2614,6 +2753,8 @@ fn WebGLRenderer::standard_setup(
     (None, 1.0, math::Matrix3::identity())
   }
   let inst = obj.instances()
+  // Sprites and points are never skinned (r187: only meshes are `SkinnedMesh`).
+  let skin = if points { (false, 0) } else { skin_key(obj, g)? }
   let base = shaders::ProgramKey::new(m.kind)
   let key = shaders::ProgramKey::{
     ..base,
@@ -2665,6 +2806,8 @@ fn WebGLRenderer::standard_setup(
       Some(i) => i.instance_color is Some(_)
       None => false
     },
+    skinning: skin.0,
+    max_bones: skin.1,
   }
   Ok(StandardSetup::{
     key,
@@ -2731,6 +2874,7 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
   if camera.parent is None {
     camera.update_matrix_world()
   }
+  update_skeletons(scene)
   let view = cam.matrix_world_inverse
   let proj_screen = projection.multiply(view)
   let frustum = math::Frustum::from_projection_matrix(proj_screen, coordinate_system=cs)
@@ -2810,6 +2954,7 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
   self.frame_buffer = Some(frame_buf)
   let draws : Array[gpu::InstancedDraw] = []
   let nbuf : Array[Int] = [0]
+  let nskin : Array[Int] = [0]
   let glsl_frame = GlslFrame::{
     view,
     projection: webgl_projection(projection, metal),
@@ -2919,6 +3064,15 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
       return Ok(())
     }
     let (fslot, oslot) = (prog.uniform_blocks[0].0, prog.uniform_blocks[1].0)
+    let uniforms = [(fslot, frame_buf), (oslot, ob)]
+    if key.skinning {
+      let (bufs, sk) = self.skin_resources(obj, g, key, nskin[0])?
+      nskin[0] = nskin[0] + 1
+      for b in bufs {
+        extra_buffers.push(b)
+      }
+      uniforms.push((prog.uniform_blocks[2].0, sk))
+    }
     draws.push(gpu::InstancedDraw::{
       call: gpu::DrawCall::{
         pipeline: pipe,
@@ -2927,7 +3081,7 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
         index_is_u32: u32,
         count: end - start,
         first: start,
-        uniforms: [(fslot, frame_buf), (oslot, ob)],
+        uniforms,
         textures: texs,
         scissor,
       },
@@ -3048,6 +3202,13 @@ pub fn WebGLRenderer::compile(self : WebGLRenderer, scene : core::Object3D, came
 ///| created together. A batch already open is restarted.
 pub fn WebGLRenderer::begin_compile_batch(self : WebGLRenderer) -> Unit {
   self.compile_batch = Some([])
+}
+
+///| Drops the open compile batch without creating any of its pipelines (a caller whose
+///| compile failed part-way). Without an open batch it does nothing.
+pub fn WebGLRenderer::cancel_compile_batch(self : WebGLRenderer) -> Unit {
+  self.compile_batch = None
+  self.flush_retired()
 }
 
 ///| Ends the compile batch: creates every pipeline collected since `begin_compile_batch`,

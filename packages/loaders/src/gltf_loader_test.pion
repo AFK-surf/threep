@@ -1,0 +1,136 @@
+import "threep_math" as math
+import "threep_core" as core
+import "threep_textures" as textures
+import "threep_animation" as animation
+
+// The Khronos sample assets are checked against r187 in
+// `tools/oracle/scenes/src/gltf_assets_test.pion` (they live beside the scenes).
+
+fn near(got : Double, want : Double, tol : Double, what : String) -> Unit {
+  if got.is_nan() || (got - want).abs() > tol {
+    panic("\{what}: got \{got}, want \{want}")
+  }
+}
+
+fn load(data : ImmBytes) -> GltfResult {
+  match GLTFLoader::new().parse(data.to_bytes()) {
+    Ok(r) => r
+    Err(e) => panic(e)
+  }
+}
+
+fn nodes(root : core::Object3D) -> Array[core::Object3D] {
+  let out : Array[core::Object3D] = []
+  root.traverse(fn(o) { out.push(o) })
+  out
+}
+
+test "malformed input is an error, never a panic" {
+  let cases : Array[Bytes] = [Bytes::new(0), "{".to_bytes(), "{\"asset\":{\"version\":\"1.0\"}}".to_bytes()]
+  // Truncations of a valid GLB.
+  let good = minimal_glb()
+  for n in [12, 20, 100, good.length() - 1] {
+    let b = Bytes::new(n)
+    for i in 0..n {
+      b[i] = good[i]
+    }
+    cases.push(b)
+  }
+  for i, c in cases {
+    if GLTFLoader::new().parse(c) is Ok(_) {
+      panic("case \{i} parsed")
+    }
+  }
+}
+
+///| One triangle (no normals), a perspective camera and an animated node:
+fn minimal_glb() -> Bytes {
+  // One triangle (no normals), a perspective camera, and an animated node.
+  // positions (36 bytes) + times (8 bytes: 0, 1) + cubic values (2 keys x 3 x vec3 = 72 bytes)
+  // + step values (2 x vec3 = 24 bytes) = 140 bytes, base64 below.
+  let pos : Array[Float] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+  let times : Array[Float] = [0.0, 1.0]
+  let cubic : Array[Float] = [0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 4.0, 5.0, 6.0, 0.0, 0.0, 0.0]
+  let step : Array[Float] = [1.0, 1.0, 1.0, 2.0, 2.0, 2.0]
+  let bin = Bytes::new(140)
+  let mut o = 0
+  for arr in [pos, times, cubic, step] {
+    for f in arr {
+      let u = f.to_bits()
+      bin[o] = (u & 255).to_byte()
+      bin[o + 1] = ((u >> 8) & 255).to_byte()
+      bin[o + 2] = ((u >> 16) & 255).to_byte()
+      bin[o + 3] = ((u >> 24) & 255).to_byte()
+      o += 4
+    }
+  }
+  let json = "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}]," +
+  "\"nodes\":[{\"mesh\":0,\"name\":\"tri\"},{\"camera\":0,\"translation\":[0,0,5]}]," +
+  "\"cameras\":[{\"type\":\"perspective\",\"perspective\":{\"yfov\":0.8,\"znear\":0.1,\"zfar\":50,\"aspectRatio\":1.5}}]," +
+  "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]," +
+  "\"buffers\":[{\"byteLength\":140}]," +
+  "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":8}," +
+  "{\"buffer\":0,\"byteOffset\":44,\"byteLength\":72},{\"buffer\":0,\"byteOffset\":116,\"byteLength\":24}]," +
+  "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]}," +
+  "{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\",\"min\":[0],\"max\":[1]}," +
+  "{\"bufferView\":2,\"componentType\":5126,\"count\":6,\"type\":\"VEC3\"},{\"bufferView\":3,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}]," +
+  "\"animations\":[{\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"translation\"}},{\"sampler\":1,\"target\":{\"node\":0,\"path\":\"scale\"}}]," +
+  "\"samplers\":[{\"input\":1,\"output\":2,\"interpolation\":\"CUBICSPLINE\"},{\"input\":1,\"output\":3,\"interpolation\":\"STEP\"}]}]}"
+  glb_of(json, bin)
+}
+
+test "minimal glTF: missing normals shade flat, cameras, CUBICSPLINE and STEP channels" {
+  let r = match GLTFLoader::new().parse(minimal_glb()) {
+    Ok(r) => r
+    Err(e) => panic(e)
+  }
+  let all = nodes(r.scene)
+  guard all[1].drawable() is Some(d) else { panic("no mesh") }
+  // r187 `assignFinalMaterial`: no normals turns `flatShading` on (normals are not
+  // generated).
+  if d.geometry.has_attribute("normal") || !d.material.flat_shading {
+    panic("flat shading")
+  }
+  if r.cameras.length() != 1 {
+    panic("cameras")
+  }
+  let clip = r.animations[0]
+  if clip.tracks[0].interpolation != animation::Interpolation::InterpolateCubicSpline ||
+  clip.tracks[1].interpolation != animation::Interpolation::InterpolateDiscrete {
+    panic("interpolations")
+  }
+  // Hermite midpoint: p = (p0 + p1) / 2 + (m0 - m1) / 8 with m0 = out0, m1 = in1.
+  let v = clip.tracks[0].evaluate(0.5)
+  near(v[0], (1.0 + 4.0) / 2.0 + (1.0 - 0.0) / 8.0, 1.0e-6, "cubic x")
+  near(v[1], (2.0 + 5.0) / 2.0 + (0.0 - 1.0) / 8.0, 1.0e-6, "cubic y")
+  near(clip.tracks[1].evaluate(0.99)[0], 1.0, 0.0, "step")
+}
+
+fn glb_of(json : String, bin : Bytes) -> Bytes {
+  let j = json.to_bytes()
+  let jl = (j.length() + 3) / 4 * 4
+  let bl = (bin.length() + 3) / 4 * 4
+  let total = 12 + 8 + jl + 8 + bl
+  let out = Bytes::new(total)
+  let put = fn(at : Int, v : Int) {
+    out[at] = (v & 255).to_byte()
+    out[at + 1] = ((v >> 8) & 255).to_byte()
+    out[at + 2] = ((v >> 16) & 255).to_byte()
+    out[at + 3] = ((v >> 24) & 255).to_byte()
+  }
+  put(0, 0x46546C67)
+  put(4, 2)
+  put(8, total)
+  put(12, jl)
+  put(16, 0x4E4F534A)
+  for i in 0..jl {
+    out[20 + i] = if i < j.length() { j[i] } else { b' ' }
+  }
+  let b0 = 20 + jl
+  put(b0, bl)
+  put(b0 + 4, 0x004E4942)
+  for i in 0..bin.length() {
+    out[b0 + 8 + i] = bin[i]
+  }
+  out
+}

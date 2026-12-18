@@ -10,6 +10,8 @@ members = [
   "packages/shaders",
   "packages/renderer",
   "packages/postprocessing",
+  "packages/animation",
+  "packages/loaders",
   "packages/threep",
   "packages/threep/consumer",
   "tools/oracle/scenes",
@@ -26,6 +28,8 @@ threep_lights = { path = "packages/lights" }
 threep_shaders = { path = "packages/shaders" }
 threep_renderer = { path = "packages/renderer" }
 threep_postprocessing = { path = "packages/postprocessing" }
+threep_animation = { path = "packages/animation" }
+threep_loaders = { path = "packages/loaders" }
 oracle_scenes = { path = "tools/oracle/scenes" }
 threep = { path = "packages/threep" }
 
@@ -39,6 +43,7 @@ bmp = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "bmp-v0.1.1
 gif = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "gif-v0.1.1", subdir = "packages/gif" }
 rgbe = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "rgbe-v0.1.0", subdir = "packages/rgbe" }
 glsl = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "glsl-v0.2.0", subdir = "packages/glsl" }
+gltf = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "gltf-v0.1.0", subdir = "packages/gltf" }
 
 # pion-native (native GPU device).
 gpu = { git = "https://github.com/AFK-surf/pion-native.git", rev = "1967a858b9f9bf30cc809e21ed0f0d8699b43604", subdir = "packages/gpu" }

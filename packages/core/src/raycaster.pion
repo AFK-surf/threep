@@ -180,6 +180,21 @@ fn raycast_mesh(self : Raycaster, obj : Object3D, d : Drawable, world : math::Ma
   if g.bounding_box is Some(bb) && !local.intersects_box(bb) {
     return
   }
+  raycast_triangles(self, obj, d, pos, local, world, instance_id, out)
+}
+
+///| `Mesh._computeIntersections` over the draw range with vertex positions `pos`.
+fn raycast_triangles(
+  self : Raycaster,
+  obj : Object3D,
+  d : Drawable,
+  pos : BufferAttribute,
+  local : math::Ray,
+  world : math::Matrix4,
+  instance_id : Option[Int],
+  out : Array[Intersection],
+) -> Unit {
+  let g = d.geometry
   let side = d.material.side
   let (start, end) = g.draw_range_in(g.element_count())
   let idx = g.get_index()
@@ -206,6 +221,28 @@ fn raycast_mesh(self : Raycaster, obj : Object3D, d : Drawable, world : math::Ma
     }
     i += 3
   }
+}
+
+///| `SkinnedMesh.raycast`: the posed vertices' bounding sphere in world space, the
+///| bounding box (when computed) in local space, then the posed triangles.
+fn raycast_skinned(self : Raycaster, obj : Object3D, d : Drawable, skin : Skin, out : Array[Intersection]) -> Unit {
+  guard d.geometry.get_attribute("position") is Some(p) else { return }
+  guard obj.skinned_bounding_sphere() is Some(sphere) else { return }
+  if !self.ray.intersects_sphere(sphere.apply_matrix4(obj.matrix_world)) {
+    return
+  }
+  let local = self.ray.apply_matrix4(obj.matrix_world.invert())
+  if skin.bounding_box is Some(bb) && !local.intersects_box(bb) {
+    return
+  }
+  let posed : Array[Double] = []
+  for i in 0..p.count() {
+    let v = obj.skinned_vertex_position(i)
+    posed.push(v.x)
+    posed.push(v.y)
+    posed.push(v.z)
+  }
+  raycast_triangles(self, obj, d, BufferAttribute::float32(posed, 3), local, obj.matrix_world, None, out)
 }
 
 ///| `InstancedMesh.raycast`: the instances' bounding sphere, then every instance as a mesh
@@ -302,6 +339,7 @@ fn raycast_object(self : Raycaster, obj : Object3D, out : Array[Intersection]) -
   match obj.kind {
     Mesh(d) => raycast_mesh(self, obj, d, obj.matrix_world, None, out)
     InstancedMesh(d, inst) => raycast_instanced(self, obj, d, inst, out)
+    SkinnedMesh(d, skin) => raycast_skinned(self, obj, d, skin, out)
     Sprite(d, sp) => raycast_sprite(self, obj, d, sp, out)
     _ => ()
   }

@@ -243,3 +243,78 @@ test "NaN poisoning: zero-size composer and a zero-strength bloom stay finite" {
   composer.dispose()
   r.dispose()
 }
+
+fn inv_size_finite(m : materials::Material, what : String) -> Unit {
+  match m.get_uniform("invSize") {
+    Some(u) =>
+    match u {
+      Vec2(v) =>
+      if v.x.is_nan() || v.y.is_nan() || v.x > 1.0 || v.y > 1.0 {
+        panic("\{what}: invSize \{v.x}, \{v.y}")
+      }
+      _ => panic("\{what}: invSize is not a vec2")
+    }
+    None => panic("\{what}: no invSize")
+  }
+}
+
+test "UnrealBloomPass clamps every level to 1x1; a blur radius below 1 keeps its centre tap" {
+  for res in [0.0, 1.0, 3.0] {
+    let bloom = UnrealBloomPass::new(math::Vector2::new(res, res), radius=0.4, threshold=0.5)
+    for i, m in bloom.separable_blur_materials {
+      inv_size_finite(m, "new(\{res}) level \{i}")
+    }
+    for i, t in bloom.render_targets_vertical {
+      if t.width < 1 || t.height < 1 {
+        panic("new(\{res}) level \{i}: \{t.width}x\{t.height}")
+      }
+    }
+    bloom.set_size(0, 1)
+    for i, m in bloom.separable_blur_materials {
+      inv_size_finite(m, "set_size(0, 1) level \{i}")
+    }
+    if bloom.render_target_bright.width < 1 {
+      panic("set_size(0, 1): bright target \{bloom.render_target_bright.width}")
+    }
+  }
+  for k in [-3, 0, 1] {
+    let m = separable_blur_material(k)
+    match m.get_uniform("centerWeight") {
+      Some(u) =>
+      match u {
+        Float(w) => if w.is_nan() || w <= 0.0 || w > 1.0e300 { panic("kernel \{k}: centerWeight \{w}") }
+        _ => panic("kernel \{k}: centerWeight type")
+      }
+      None => panic("kernel \{k}: no centerWeight")
+    }
+  }
+}
+
+test "EffectComposer::compile creates no pipeline when a pass is refused" {
+  let r = new_renderer()
+  let composer = EffectComposer::new(r)
+  composer.add_pass(RenderPass::new(bright_scene(), ortho()))
+  composer.add_pass(UnrealBloomPass::new(math::Vector2::new(N.to_double(), N.to_double()), radius=0.3, threshold=0.6))
+  // An unsupported `#include` refuses the pass at compile time.
+  let bad : ShaderDef = ShaderDef::{
+    name: "Bad",
+    uniforms: [("tDiffuse", materials::UniformValue::Texture(None))],
+    defines: [],
+    vertex_shader: "varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }",
+    fragment_shader: "#include <no_such_chunk>\nuniform sampler2D tDiffuse;\nvarying vec2 vUv;\nvoid main() { gl_FragColor = texture2D( tDiffuse, vUv ); }",
+  }
+  composer.add_pass(ShaderPass::new(bad))
+  composer.add_pass(OutputPass::new())
+  if composer.compile() is Ok(_) {
+    panic("compile accepted a refused pass")
+  }
+  let n = r.resource_counts().pipelines
+  if n != 0 {
+    panic("a refused compile created \{n} pipelines")
+  }
+  if r.get_render_target() is Some(_) {
+    panic("compile left a render target bound")
+  }
+  composer.dispose()
+  r.dispose()
+}
