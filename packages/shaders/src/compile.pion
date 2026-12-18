@@ -1,4 +1,4 @@
-///| Translation of generated WGSL to GLSL ES 3.00 and MSL 2.x (`wgsl` package),
+///| Translation of generated WGSL to GLSL ES 3.00, MSL 2.x and Direct3D 11 HLSL (`wgsl` package),
 ///| and std140 / MSL-identical uniform block packing.
 
 import "threep_math" as math
@@ -15,6 +15,11 @@ pub struct CompiledProgram {
   msl_source : String
   msl_vertex_entry : String
   msl_fragment_entry : String
+  ///| Direct3D 11 HLSL (`vs_4_0` / `ps_4_0`, both entry points in one source; registers
+  ///| `b` / `t` / `s` use the MSL slots).
+  hlsl_source : String
+  hlsl_vertex_entry : String
+  hlsl_fragment_entry : String
   ///| (role, texture slot, sampler slot, GLSL sampler name) for each `texture_uses`
   ///| entry, the slots as the MSL translation assigned them (gpu `texture_bindings`).
   textures : Array[(String, Int, Int, String)]
@@ -48,6 +53,10 @@ pub fn compile(key : ProgramKey) -> Result[CompiledProgram, String] {
     Err(e) => return Err("msl \{e.line}:\{e.col}: \{e.message}")
   }
   let msl = msl_mod.source
+  let hlsl = match wgsl::compile_to_hlsl(src, wgsl::CompileOptions::default()) {
+    Ok(m) => m.source
+    Err(e) => return Err("hlsl \{e.line}:\{e.col}: \{e.message}")
+  }
   // Slots: the MSL translation's `[[buffer(n)]]` / `[[texture(n)]]` / `[[sampler(n)]]`
   // (GLES pairs units with names; Metal binds by slot).
   let slot_of = fn(name : String) -> Int {
@@ -79,6 +88,9 @@ pub fn compile(key : ProgramKey) -> Result[CompiledProgram, String] {
     msl_source: msl,
     msl_vertex_entry: "vs_main",
     msl_fragment_entry: "fs_main",
+    hlsl_source: hlsl,
+    hlsl_vertex_entry: "vs_main",
+    hlsl_fragment_entry: "fs_main",
     textures,
     uniform_blocks: blocks,
   })
@@ -352,10 +364,12 @@ pub struct TranslatedModule {
   glsl_vertex : String
   glsl_fragment : String
   msl_source : String
+  ///| Direct3D 11 HLSL with the entry points `vs_main` / `fs_main`.
+  hlsl_source : String
   slots : Map[String, Int]
 }
 
-///| Translates `src` to GLSL ES 3.00 and MSL; errors carry `line:col`.
+///| Translates `src` to GLSL ES 3.00, MSL and HLSL; errors carry `line:col`.
 pub fn translate(src : String) -> Result[TranslatedModule, String] {
   let vs = match wgsl::compile_to_glsl(src, wgsl::CompileOptions::with_entry_point("vs_main")) {
     Ok(m) => m.source
@@ -369,9 +383,13 @@ pub fn translate(src : String) -> Result[TranslatedModule, String] {
     Ok(m) => m
     Err(e) => return Err("msl \{e.line}:\{e.col}: \{e.message}")
   }
+  let hlsl = match wgsl::compile_to_hlsl(src, wgsl::CompileOptions::default()) {
+    Ok(m) => m.source
+    Err(e) => return Err("hlsl \{e.line}:\{e.col}: \{e.message}")
+  }
   let slots : Map[String, Int] = Map::new()
   for b in msl.reflection.bindings {
     slots.set(b.name, b.msl_slot)
   }
-  Ok(TranslatedModule::{ glsl_vertex: vs, glsl_fragment: fs, msl_source: msl.source, slots })
+  Ok(TranslatedModule::{ glsl_vertex: vs, glsl_fragment: fs, msl_source: msl.source, hlsl_source: hlsl, slots })
 }

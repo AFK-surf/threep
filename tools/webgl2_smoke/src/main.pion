@@ -1,0 +1,151 @@
+///| One ThreeP frame that exercises every shader path of the Web target: a PBR sphere
+///| (`MeshStandardMaterial` + directional and ambient light), a textured `MeshBasicMaterial`
+///| quad, a `ShaderMaterial` quad and `ShaderMaterial` points (`gl_PointSize`,
+///| `gl_PointCoord`, custom attributes). Built natively it renders on the platform GPU
+///| backend; built for `wasm32` it renders over WebGL2 (`run_webgl2.mjs`). It checks exact
+///| pixels itself and prints the frame (`PIXELS=`, RGBA hex) so the two can be compared.
+
+import "threep"
+
+let W : Int = 64
+
+fn scene() -> (threep::Object3D, threep::Object3D) {
+  let scene = threep::Scene::new()
+  // Top left: lit PBR sphere.
+  let sphere = threep::Mesh::new(
+    threep::SphereGeometry::new(radius=0.4),
+    threep::MeshStandardMaterial::new(color=0xcc2222, roughness=0.5, metalness=0.0),
+  )
+  sphere.set_position(-0.5, 0.5, 0.0)
+  scene.add(sphere)
+  let sun = threep::DirectionalLight::new(color=0xffffff, intensity=2.0)
+  sun.set_position(0.3, 0.4, 1.0)
+  scene.add(sun)
+  scene.add(threep::AmbientLight::new(color=0xffffff, intensity=0.3))
+  // Top right: a 2 x 2 texture (rows bottom-up: red, green / blue, white), nearest filtered.
+  let data = Bytes::new(16)
+  let texels = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]
+  for i in 0..4 {
+    for c in 0..3 {
+      data[i * 4 + c] = texels[i * 3 + c].to_byte()
+    }
+    data[i * 4 + 3] = (255).to_byte()
+  }
+  let quad = threep::Mesh::new(
+    threep::PlaneGeometry::new(width=0.8, height=0.8),
+    threep::MeshBasicMaterial::new(map=threep::DataTexture::new(data, 2, 2)),
+  )
+  quad.set_position(0.5, 0.5, 0.0)
+  scene.add(quad)
+  // Bottom left: ShaderMaterial with a uniform color.
+  let u : Map[String, threep::Uniform] = Map::new()
+  u.set("uColor", threep::Uniform::new(threep::UniformValue::Vec3(threep::Vector3::new(0.5, 0.25, 1.0))))
+  let flat = threep::Mesh::new(
+    threep::PlaneGeometry::new(width=0.8, height=0.8),
+    threep::ShaderMaterial::new(
+      vertex_shader="void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }",
+      fragment_shader="uniform vec3 uColor;\nvoid main() { gl_FragColor = vec4( uColor, 1.0 ); }",
+      uniforms=u,
+    ),
+  )
+  flat.set_position(-0.5, -0.5, 0.0)
+  scene.add(flat)
+  // Bottom right: one 9-pixel point centred on pixel (48, 48), colored by its point
+  // coordinate and a custom attribute.
+  let g = threep::BufferGeometry::new()
+  let c = 48.5 / 32.0
+  g.set_attribute("position", threep::BufferAttribute::float32([c - 1.0, 1.0 - c, 0.0], 3))
+  g.set_attribute("aSize", threep::BufferAttribute::float32([9.0], 1))
+  g.set_attribute("aTint", threep::BufferAttribute::float32([0.6], 1))
+  let points = threep::Points::new(
+    g,
+    threep::ShaderMaterial::new(
+      vertex_shader="attribute float aSize;\nattribute float aTint;\nvarying float vTint;\n" +
+      "void main() { vTint = aTint; gl_PointSize = aSize; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }",
+      fragment_shader="varying float vTint;\nvoid main() { gl_FragColor = vec4( gl_PointCoord, vTint, 1.0 ); }",
+    ),
+  )
+  scene.add(points)
+  let camera = threep::OrthographicCamera::new(left=-1.0, right=1.0, top=1.0, bottom=-1.0, near=0.1, far=10.0)
+  camera.set_position(0.0, 0.0, 5.0)
+  (scene, camera)
+}
+
+fn px(p : Bytes, x : Int, y : Int) -> (Int, Int, Int) {
+  let i = (y * W + x) * 4
+  (p[i].to_int(), p[i + 1].to_int(), p[i + 2].to_int())
+}
+
+///| Exact (within 1) color checks; returns the failures.
+fn check(p : Bytes) -> Array[String] {
+  let fails : Array[String] = []
+  let want = fn(what : String, x : Int, y : Int, r : Int, g : Int, b : Int) {
+    let (gr, gg, gb) = px(p, x, y)
+    if (gr - r).abs() > 1 || (gg - g).abs() > 1 || (gb - b).abs() > 1 {
+      fails.push("\{what} (\{x}, \{y}): got \{gr},\{gg},\{gb} want \{r},\{g},\{b}")
+    }
+  }
+  want("clear color", 1, 62, 0x10, 0x20, 0x30)
+  want("texel bottom-left", 40, 24, 255, 0, 0)
+  want("texel bottom-right", 56, 24, 0, 255, 0)
+  want("texel top-left", 40, 8, 0, 0, 255)
+  want("texel top-right", 56, 8, 255, 255, 255)
+  want("ShaderMaterial uniform", 16, 48, 128, 64, 255)
+  // gl_PointCoord at pixel centres: (i + 0.5) / 9, (0, 0) at the sprite's top-left.
+  want("point top-left", 44, 44, 14, 14, 153)
+  want("point bottom-right", 52, 52, 241, 241, 153)
+  want("point centre", 48, 48, 128, 128, 153)
+  want("outside the point", 42, 48, 0x10, 0x20, 0x30)
+  // The lit sphere: red diffuse, no NaN (black) and no blow-out.
+  let (r, g, b) = px(p, 16, 16)
+  if r < 120 || r > 250 || g > 120 || b > 120 || r <= g + 40 {
+    fails.push("PBR sphere centre (16, 16): got \{r},\{g},\{b}")
+  }
+  fails
+}
+
+pub fn main(w : World) -> Int {
+  let (scene, camera) = scene()
+  let r = match threep::WebGLRenderer::new(W, W) {
+    Ok(r) => r
+    Err(e) => {
+      io_println(w, "FAIL renderer: \{e}")
+      return 1
+    }
+  }
+  io_println(w, "BACKEND=" + r.backend_name())
+  r.set_clear_color(0x102030)
+  match r.render(scene, camera) {
+    Ok(_) => ()
+    Err(e) => {
+      io_println(w, "FAIL render: \{e}")
+      return 1
+    }
+  }
+  let p = match r.read_pixels_rgba() {
+    Ok(b) => b
+    Err(e) => {
+      io_println(w, "FAIL read: \{e}")
+      return 1
+    }
+  }
+  r.dispose()
+  let hex = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  for i in 0..p.length() {
+    let v = p[i].to_int()
+    sb.write_string(hex.slice(v >> 4, (v >> 4) + 1))
+    sb.write_string(hex.slice(v & 15, (v & 15) + 1))
+  }
+  io_println(w, "SIZE=\{W}x\{W}")
+  io_println(w, "PIXELS=" + sb.to_string())
+  let fails = check(p)
+  for f in fails {
+    io_println(w, "FAIL " + f)
+  }
+  if fails.length() > 0 {
+    return 1
+  }
+  io_println(w, "ALL_PASS")
+  0
+}
