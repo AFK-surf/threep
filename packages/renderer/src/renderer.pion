@@ -128,6 +128,10 @@ pub struct WebGLRenderer {
   priv mut target_h : Int
   mut clear_color : math::Color
   mut clear_alpha : Double
+  ///| The context's clear value (`WebGLState` color buffer `setClear`): premultiplied RGBA,
+  ///| converted for the render target bound when it was last set (`setClearColor`,
+  ///| `setClearAlpha` or `render`'s background). `clear()` clears to it, as in r187.
+  priv mut clear_value : (Double, Double, Double, Double)
   mut tone_mapping : materials::ToneMapping
   mut tone_mapping_exposure : Double
   mut output_color_space : math::ColorSpace
@@ -186,6 +190,10 @@ pub struct WebGLRenderer {
   ///| Most pipelines one device call creates (`gpu::MAX_BATCH_PIPELINES`; tests lower it
   ///| to cross batch boundaries).
   priv mut pipeline_batch : Int
+  ///| Device pipeline-creation calls made so far (one per batch or single pipeline).
+  priv mut pipeline_calls : Int
+  ///| Pipelines `compile` collected since `begin_compile_batch` (`None`: no batch open).
+  priv mut compile_batch : Option[Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)]]
 }
 
 ///| `new WebGLRenderer({ antialias })` with a `width` x `height` drawing buffer.
@@ -213,6 +221,7 @@ pub fn WebGLRenderer::new(width : Int, height : Int, antialias~ : Bool = false) 
     target_h: height,
     clear_color: math::Color::black(),
     clear_alpha: 1.0,
+    clear_value: (0.0, 0.0, 0.0, 1.0),
     tone_mapping: .NoToneMapping,
     tone_mapping_exposure: 1.0,
     output_color_space: .SRGB,
@@ -252,6 +261,8 @@ pub fn WebGLRenderer::new(width : Int, height : Int, antialias~ : Bool = false) 
     glsl_programs: Map::new(),
     shadow_frame: [],
     pipeline_batch: gpu::MAX_BATCH_PIPELINES,
+    pipeline_calls: 0,
+    compile_batch: None,
   })
 }
 
@@ -292,6 +303,21 @@ pub fn WebGLRenderer::set_pixel_ratio(self : WebGLRenderer, ratio : Double) -> R
   self.resize_target()
 }
 
+///| `getSize()`: the drawing buffer size in CSS pixels (before the pixel ratio).
+pub fn WebGLRenderer::get_size(self : WebGLRenderer) -> (Int, Int) {
+  (self.width, self.height)
+}
+
+///| `getPixelRatio()`.
+pub fn WebGLRenderer::get_pixel_ratio(self : WebGLRenderer) -> Double {
+  self.pixel_ratio
+}
+
+///| `getRenderTarget()`: the bound render target, `None` for the drawing buffer.
+pub fn WebGLRenderer::get_render_target(self : WebGLRenderer) -> Option[textures::RenderTarget] {
+  self.render_target
+}
+
 ///| Drawing buffer size in pixels (`getDrawingBufferSize`).
 pub fn WebGLRenderer::drawing_buffer_size(self : WebGLRenderer) -> (Int, Int) {
   (self.target_w, self.target_h)
@@ -301,11 +327,23 @@ pub fn WebGLRenderer::drawing_buffer_size(self : WebGLRenderer) -> (Int, Int) {
 pub fn WebGLRenderer::set_clear_color(self : WebGLRenderer, into color : math::Color, alpha~ : Double = 1.0) -> Unit {
   self.clear_color = color
   self.clear_alpha = alpha
+  self.set_clear(color, alpha)
 }
 
 ///| `setClearAlpha(alpha)`.
 pub fn WebGLRenderer::set_clear_alpha(self : WebGLRenderer, alpha : Double) -> Unit {
   self.clear_alpha = alpha
+  self.set_clear(self.clear_color, alpha)
+}
+
+///| `WebGLBackground.setClear(color, alpha)`: the clear value in the color space of the
+///| bound target (`getUnlitUniformColorSpace`: the output color space for the drawing
+///| buffer, linear for a render target), premultiplied (`premultipliedAlpha: true`).
+fn WebGLRenderer::set_clear(self : WebGLRenderer, color : math::Color, alpha : Double) -> (Double, Double, Double, Double) {
+  let srgb_out = (if self.render_target is None { self.output_color_space } else { math::ColorSpace::LinearSRGB }).eq(.SRGB)
+  let (r, g, b) = srgb3(color, srgb_out)
+  self.clear_value = (r * alpha, g * alpha, b * alpha, alpha)
+  self.clear_value
 }
 
 ///| `setRenderTarget(target)`; `None` renders to the drawing buffer.
@@ -1168,6 +1206,7 @@ fn WebGLRenderer::create_pending_pipeline(
   p : (String, gpu::PipelineDesc, gpu::PipelineOptions),
 ) -> Result[Unit, String] {
   let (pkey, desc, opts) = p
+  self.pipeline_calls += 1
   match self.device.create_pipeline_with(desc, opts) {
     Ok(pipe) => {
       self.pipelines.set(pkey, pipe)
@@ -1208,6 +1247,7 @@ fn WebGLRenderer::compile_pending_pipelines(
         let (_, desc, opts) = todo[i]
         items.push((desc, opts))
       }
+      self.pipeline_calls += 1
       match self.device.create_pipelines_with(items) {
         Ok(pipes) => {
           for i, pipe in pipes {
@@ -1312,6 +1352,27 @@ fn project_object(
   match if on_layer { obj.kind } else { core::Kind::Plain } {
     Group => group_order = obj.render_order
     LightNode(_) => lights_out.push(obj)
+    Sprite(d, sp) => {
+      // Frustum.intersectsSprite: a sphere of radius sqrt(0.5) (plus the center's offset
+      // from the middle) around the sprite's origin; z of its origin.
+      let dc = sp.center.sub(math::Vector2::new(0.5, 0.5))
+      let sphere = math::Sphere::new(math::Vector3::zero(), 0.7071067811865476 + dc.length())
+      let visible = !obj.frustum_culled || frustum.intersects_sphere(sphere.apply_matrix4(obj.matrix_world))
+      let material = override_material.unwrap_or(d.material)
+      if visible && material.visible {
+        let z = if sort {
+          math::Vector4::from_vector3(math::Vector3::from_matrix_position(obj.matrix_world), 1.0).apply_matrix4(proj_screen).z
+        } else {
+          0.0
+        }
+        let item = RenderItem::{ id: obj.id, object: obj, drawable: d, material, group_order, render_order: obj.render_order, z }
+        if material.transparent {
+          transparent.push(item)
+        } else {
+          opaque.push(item)
+        }
+      }
+    }
     Mesh(d) | Points(d) | Line(d, _) | InstancedMesh(d, _) => {
       let g = d.geometry
       // InstancedMesh: the union of the instances' spheres (object.boundingSphere).
@@ -1760,10 +1821,7 @@ fn WebGLRenderer::clear_buffers(
 ///| scissor test is on.
 pub fn WebGLRenderer::clear(self : WebGLRenderer, color~ : Bool = true, depth~ : Bool = true) -> Result[Unit, String] {
   let (target, tw, th, pass) = self.current_target()?
-  let srgb_out = (if self.render_target is None { self.output_color_space } else { math::ColorSpace::LinearSRGB }).eq(.SRGB)
-  let (r0, g0, b0) = srgb3(self.clear_color, srgb_out)
-  let alpha = self.clear_alpha
-  let r = self.clear_buffers(target, tw, th, pass, (r0 * alpha, g0 * alpha, b0 * alpha, alpha), color, depth, self.scissor_box(tw, th))
+  let r = self.clear_buffers(target, tw, th, pass, self.clear_value, color, depth, self.scissor_box(tw, th))
   self.flush_retired()
   r
 }
@@ -2785,7 +2843,11 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     let inst = obj.instances()
     let model_view = view.multiply(obj.matrix_world)
     let normal_matrix = math::Matrix3::normal_matrix(model_view)
-    let ob_data = shaders::pack_object(model_view, normal_matrix, m, pixel_ratio=self.pixel_ratio)
+    let sprite_center = match obj.sprite() {
+      Some(sp) => sp.center
+      None => math::Vector2::new(0.5, 0.5)
+    }
+    let ob_data = shaders::pack_object(model_view, normal_matrix, m, pixel_ratio=self.pixel_ratio, sprite_center~)
     shaders::pack_object_m2(
       ob_data,
       obj.matrix_world,
@@ -2894,8 +2956,8 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
   let clear_depth = clears && self.auto_clear_depth
   // `WebGLState.ColorBuffer.setClear(r, g, b, a, premultipliedAlpha)`: the context is
   // created with `premultipliedAlpha: true`, so the clear color is multiplied by alpha.
-  let (r0, g0, b0) = srgb3(bg, srgb_out)
-  let (r, gg, b) = (r0 * alpha, g0 * alpha, b0 * alpha)
+  // The context keeps it: a later `clear()` clears to it.
+  let (r, gg, b, _) = self.set_clear(bg, alpha)
   let pass_desc = gpu::RenderPassDesc::{
     clear_color: if clear_color { Some((r.to_float(), gg.to_float(), b.to_float(), alpha.to_float())) } else { None },
     clear_depth: if clear_depth { Some((1.0).to_float()) } else { None },
@@ -2957,19 +3019,112 @@ fn visible_lights(obj : core::Object3D, camera_layers : Int, out : Array[core::O
 ///| `compile(scene, camera)`: creates every pipeline that rendering `scene` with `camera`
 ///| into the current render target (or the drawing buffer) needs, in as few device calls as
 ///| possible (Metal compiles them concurrently), and draws nothing. As in r187
-///| `WebGLRenderer.compile`, the lights come from the visible tree but every mesh, line and
-///| points object is prepared (`scene.traverse`), hidden ones included, so an object shown
-///| later does not compile in the middle of an animation; a transparent `DoubleSide`
-///| material prepares both of its passes, and a scene's `override_material` stands in for
-///| every material as it does in `render`. With shadows on and a shadow-casting light, the
-///| depth pipelines of every `castShadow` mesh join the same batch.
+///| `WebGLRenderer.compile`, the lights come from the visible tree but every mesh, line,
+///| points and sprite object is prepared (`scene.traverse`), hidden ones included, so an
+///| object shown later does not compile in the middle of an animation; a transparent
+///| `DoubleSide` material prepares both of its passes, and a scene's `override_material`
+///| stands in for every material as it does in `render`. With shadows on and a
+///| shadow-casting light, the depth pipelines of every `castShadow` mesh join the same batch.
 pub fn WebGLRenderer::compile(self : WebGLRenderer, scene : core::Object3D, camera : core::Object3D) -> Result[Unit, String] {
-  let r = self.compile_scene(scene, camera)
+  match self.compile_batch {
+    // Inside a batch: collect only (`end_compile_batch` creates them).
+    Some(pending) => self.collect_scene_pipelines(scene, camera, pending)
+    None => {
+      let pending : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)] = []
+      let r = match self.collect_scene_pipelines(scene, camera, pending) {
+        Ok(_) => self.compile_pending_pipelines(pending)
+        Err(e) => Err(e)
+      }
+      self.flush_retired()
+      r
+    }
+  }
+}
+
+///| Starts a compile batch: until `end_compile_batch`, `compile` only collects the
+///| pipelines it would create (for whatever render target is bound at each call), so code
+///| that switches targets, materials and uniforms the way its rendering does, calling
+///| `compile` where it would call `render` (an `EffectComposer` chain), has all of them
+///| created together. A batch already open is restarted.
+pub fn WebGLRenderer::begin_compile_batch(self : WebGLRenderer) -> Unit {
+  self.compile_batch = Some([])
+}
+
+///| Ends the compile batch: creates every pipeline collected since `begin_compile_batch`,
+///| each distinct one once, in as few device calls as possible (one up to
+///| `gpu::MAX_BATCH_PIPELINES`; Metal compiles a call's shaders concurrently). Without an
+///| open batch it does nothing.
+pub fn WebGLRenderer::end_compile_batch(self : WebGLRenderer) -> Result[Unit, String] {
+  let r = match self.compile_batch {
+    Some(pending) => {
+      self.compile_batch = None
+      self.compile_pending_pipelines(pending)
+    }
+    None => Ok(())
+  }
   self.flush_retired()
   r
 }
 
-fn WebGLRenderer::compile_scene(self : WebGLRenderer, scene : core::Object3D, camera : core::Object3D) -> Result[Unit, String] {
+///| `compile` for several passes at once: every `(scene, camera, target)` is prepared as
+///| `compile` prepares it for `target` (`None`: the drawing buffer), each with that
+///| target's format (half-float, multisampled, with or without depth) and its shadow
+///| depth passes, and the pipelines all of them lack are created together, each distinct
+///| one once, in as few device calls as `compile` would make for one pass (a single call
+///| up to `gpu::MAX_BATCH_PIPELINES`), so Metal compiles a whole post-processing chain
+///| concurrently instead of one pass after another. Nothing is drawn; the current render
+///| target, viewport and scissor are what they were before the call, also when a pass is
+///| refused (then no pipeline is created and the error names the pass).
+pub fn WebGLRenderer::compile_passes(
+  self : WebGLRenderer,
+  passes : Array[(core::Object3D, core::Object3D, Option[textures::RenderTarget])],
+) -> Result[Unit, String] {
+  let saved = self.render_target
+  let outer = self.compile_batch
+  let pending : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)] = []
+  let mut failed : Option[String] = None
+  for i, p in passes {
+    let (scene, camera, target) = p
+    // Only the target the pass formats come from changes: the bound target's viewport,
+    // scissor and scissor test stay as they are.
+    self.render_target = target
+    match self.collect_scene_pipelines(scene, camera, pending) {
+      Ok(_) => ()
+      Err(e) => {
+        failed = Some("pass \{i}: \{e}")
+        break
+      }
+    }
+  }
+  self.render_target = saved
+  match failed {
+    Some(e) => Err(e)
+    None =>
+    match outer {
+      // Inside an open batch the passes join it.
+      Some(batch) => {
+        for x in pending {
+          batch.push(x)
+        }
+        Ok(())
+      }
+      None => {
+        let r = self.compile_pending_pipelines(pending)
+        self.flush_retired()
+        r
+      }
+    }
+  }
+}
+
+///| Adds the pipelines that rendering `scene` with `camera` into the current target lacks
+///| to `pending` (`compile`).
+fn WebGLRenderer::collect_scene_pipelines(
+  self : WebGLRenderer,
+  scene : core::Object3D,
+  camera : core::Object3D,
+  pending : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)],
+) -> Result[Unit, String] {
   let cam = match camera.camera() {
     Some(c) => c
     None => return Err("compile: not a camera")
@@ -2991,23 +3146,22 @@ fn WebGLRenderer::compile_scene(self : WebGLRenderer, scene : core::Object3D, ca
   let ls = lights::setup_lights(sorted_lights, cam.matrix_world_inverse)
   let casting = if self.shadow_map_enabled { shadow_lights(sorted_lights) } else { [] }
   let fk = self.frame_keys(scene_props, ls, casting, pass, to_screen)
-  let pending : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)] = []
   if casting.length() > 0 {
     self.collect_caster_pipelines(shadow_casters(scene, camera.layers, None), pending)?
   }
   let objects : Array[core::Object3D] = []
   scene.traverse(fn(o) { objects.push(o) })
   for obj in objects {
-    let d = match obj.kind {
-      Mesh(d) | Points(d) | Line(d, _) | InstancedMesh(d, _) => d
-      _ => continue
+    let d = match obj.drawable() {
+      Some(d) => d
+      None => continue
     }
     let m = override_material.unwrap_or(d.material)
     for side in material_sides(m) {
       add_pending(pending, self.item_request(obj, d.geometry, m, side, fk)?)
     }
   }
-  self.compile_pending_pipelines(pending)
+  Ok(())
 }
 
 ///| The drawing buffer (or current render target) as top-down RGBA8.

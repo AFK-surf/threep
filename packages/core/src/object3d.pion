@@ -139,6 +139,8 @@ pub enum Kind {
   Points(Drawable)
   ///| `InstancedMesh`: a mesh drawn `count` times with per-instance matrices / colors.
   InstancedMesh(Drawable, Instances)
+  ///| `Sprite`: the shared unit quad, drawn facing the camera by a `SpriteMaterial`.
+  Sprite(Drawable, SpriteProps)
   CameraNode(Camera)
   LightNode(Light)
 }
@@ -458,7 +460,7 @@ pub fn Object3D::get_object_by_name(self : Object3D, name : String) -> Option[Ob
 pub fn Object3D::drawable(self : Object3D) -> Option[Drawable] {
   match self.kind {
     Mesh(d) | Points(d) => Some(d)
-    Line(d, _) | InstancedMesh(d, _) => Some(d)
+    Line(d, _) | InstancedMesh(d, _) | Sprite(d, _) => Some(d)
     _ => None
   }
 }
@@ -563,6 +565,41 @@ pub struct LineLoop {}
 ///| `new LineLoop(geometry, material)` (closed strip).
 pub fn LineLoop::new(geometry : BufferGeometry, material : materials::Material) -> Object3D {
   Object3D::with_kind(Line(Drawable::{ geometry, material }, Loop))
+}
+
+///| `Sprite` properties.
+pub struct SpriteProps {
+  ///| `sprite.center`: the point of the quad at the sprite's position (`(0.5, 0.5)`: its
+  ///| middle, `(0, 0)`: its bottom-left corner).
+  mut center : math::Vector2
+}
+
+///| Namespace for `Sprite::new`.
+pub struct Sprite {}
+
+///| r187 `Sprite`'s shared geometry: an indexed unit quad in xy (positions +-0.5, uv 0..1).
+pub fn sprite_geometry() -> BufferGeometry {
+  let g = BufferGeometry::new()
+  g.set_index([0, 1, 2, 0, 2, 3])
+  g.set_attribute("position", BufferAttribute::float32([-0.5, -0.5, 0.0, 0.5, -0.5, 0.0, 0.5, 0.5, 0.0, -0.5, 0.5, 0.0], 3))
+  g.set_attribute("uv", BufferAttribute::float32([0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0], 2))
+  g
+}
+
+let SPRITE_GEOMETRY : BufferGeometry = sprite_geometry()
+
+///| `new Sprite(material)`: a camera-facing quad of the object's x / y scale. Every sprite
+///| shares one geometry (its GPU buffers are uploaded once), as in r187.
+pub fn Sprite::new(material : materials::Material) -> Object3D {
+  Object3D::with_kind(Sprite(Drawable::{ geometry: SPRITE_GEOMETRY, material }, SpriteProps::{ center: math::Vector2::new(0.5, 0.5) }))
+}
+
+///| The sprite payload of a `Sprite` node.
+pub fn Object3D::sprite(self : Object3D) -> Option[SpriteProps] {
+  match self.kind {
+    Sprite(_, p) => Some(p)
+    _ => None
+  }
 }
 
 ///| Namespace for `Points::new`.

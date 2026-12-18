@@ -1,0 +1,198 @@
+///| r187 `EffectComposer`: runs a chain of passes over two ping-pong render targets.
+
+import "threep_core" as core
+import "threep_textures" as textures
+import "threep_renderer" as renderer
+
+///| `EffectComposer(renderer, renderTarget)`.
+pub struct EffectComposer {
+  renderer : renderer::WebGLRenderer
+  priv mut pixel_ratio : Double
+  priv mut width : Int
+  priv mut height : Int
+  mut render_target1 : textures::RenderTarget
+  mut render_target2 : textures::RenderTarget
+  mut write_buffer : textures::RenderTarget
+  mut read_buffer : textures::RenderTarget
+  ///| The last enabled pass draws to the drawing buffer (`renderToScreen`).
+  mut render_to_screen : Bool
+  passes : Array[dyn Pass]
+  ///| `copyPass` (`CopyShader`, `NoBlending`).
+  copy_pass : ShaderPass
+  clock : core::Clock
+}
+
+fn scaled(v : Int, ratio : Double) -> Int {
+  (v.to_double() * ratio).floor().to_int().max(1)
+}
+
+///| `new EffectComposer(renderer, renderTarget)`: without a target, two `HalfFloatType`
+///| targets of the renderer's size times its pixel ratio.
+pub fn EffectComposer::new(r : renderer::WebGLRenderer, render_target? : textures::RenderTarget) -> EffectComposer {
+  let pixel_ratio = r.get_pixel_ratio()
+  let (rt, width, height) = match render_target {
+    Some(t) => (t, t.width, t.height)
+    None => {
+      let (w, h) = r.get_size()
+      let t = textures::RenderTarget::new(scaled(w, pixel_ratio), scaled(h, pixel_ratio), data_type=textures::DataType::HalfFloatType)
+      t.texture.name = "EffectComposer.rt1"
+      (t, w, h)
+    }
+  }
+  let rt2 = rt.clone()
+  rt2.texture.name = "EffectComposer.rt2"
+  let copy_pass = ShaderPass::new(copy_shader())
+  copy_pass.material.blending = .NoBlending
+  EffectComposer::{
+    renderer: r,
+    pixel_ratio,
+    width,
+    height,
+    render_target1: rt,
+    render_target2: rt2,
+    write_buffer: rt,
+    read_buffer: rt2,
+    render_to_screen: true,
+    passes: [],
+    copy_pass,
+    clock: core::Clock::new(),
+  }
+}
+
+///| `swapBuffers()`.
+pub fn EffectComposer::swap_buffers(self : EffectComposer) -> Unit {
+  let tmp = self.read_buffer
+  self.read_buffer = self.write_buffer
+  self.write_buffer = tmp
+}
+
+///| `addPass(pass)`: appends the pass and sizes it to the composer.
+pub fn EffectComposer::add_pass(self : EffectComposer, pass : dyn Pass) -> Unit {
+  self.passes.push(pass)
+  pass.set_size(scaled(self.width, self.pixel_ratio), scaled(self.height, self.pixel_ratio))
+}
+
+///| `insertPass(pass, index)`.
+pub fn EffectComposer::insert_pass(self : EffectComposer, pass : dyn Pass, index : Int) -> Unit {
+  let i = index.max(0).min(self.passes.length())
+  self.passes.push(pass)
+  let mut k = self.passes.length() - 1
+  while k > i {
+    self.passes.swap(k - 1, k)
+    k -= 1
+  }
+  pass.set_size(scaled(self.width, self.pixel_ratio), scaled(self.height, self.pixel_ratio))
+}
+
+///| `removePass(pass)`: the pass at `index` (r187 looks the pass up by identity).
+pub fn EffectComposer::remove_pass_at(self : EffectComposer, index : Int) -> Unit {
+  if index < 0 || index >= self.passes.length() {
+    return
+  }
+  let mut k = index
+  while k + 1 < self.passes.length() {
+    self.passes.swap(k, k + 1)
+    k += 1
+  }
+  let _ = self.passes.pop()
+}
+
+///| `isLastEnabledPass(passIndex)`.
+pub fn EffectComposer::is_last_enabled_pass(self : EffectComposer, index : Int) -> Bool {
+  for i in (index + 1)..self.passes.length() {
+    if self.passes[i].is_enabled() {
+      return false
+    }
+  }
+  true
+}
+
+///| `render(deltaTime)`: every enabled pass in order (the last one to the screen when
+///| `render_to_screen`), swapping the buffers after each pass that `needs_swap`; the
+///| renderer's render target is restored afterwards. `delta_time` defaults to the time
+///| since the previous call.
+pub fn EffectComposer::render(self : EffectComposer, delta_time? : Double) -> Result[Unit, String] {
+  let delta = match delta_time {
+    Some(d) => d
+    None => self.clock.get_delta()
+  }
+  let current = self.renderer.get_render_target()
+  let mut result : Result[Unit, String] = Ok(())
+  for i, pass in self.passes {
+    if !pass.is_enabled() {
+      continue
+    }
+    pass.set_render_to_screen(self.render_to_screen && self.is_last_enabled_pass(i))
+    result = pass.render(self.renderer, self.write_buffer, self.read_buffer, delta, false)
+    if result is Err(_) {
+      break
+    }
+    if pass.swaps_buffers() {
+      self.swap_buffers()
+    }
+  }
+  self.renderer.set_render_target(target?=current)
+  result
+}
+
+///| Creates every pipeline `render` will need, for all passes at once (one compile batch:
+///| Metal compiles the whole chain concurrently instead of pass after pass), drawing
+///| nothing and leaving the composer's buffers and the renderer's render target as they
+///| were.
+pub fn EffectComposer::compile(self : EffectComposer) -> Result[Unit, String] {
+  let r = self.renderer
+  let current = r.get_render_target()
+  let mut write = self.write_buffer
+  let mut read = self.read_buffer
+  r.begin_compile_batch()
+  let mut result : Result[Unit, String] = Ok(())
+  for i, pass in self.passes {
+    if !pass.is_enabled() {
+      continue
+    }
+    pass.set_render_to_screen(self.render_to_screen && self.is_last_enabled_pass(i))
+    result = pass.compile(r, write, read)
+    if result is Err(_) {
+      break
+    }
+    if pass.swaps_buffers() {
+      let tmp = read
+      read = write
+      write = tmp
+    }
+  }
+  let end = r.end_compile_batch()
+  r.set_render_target(target?=current)
+  match result {
+    Ok(_) => end
+    Err(e) => Err(e)
+  }
+}
+
+///| `setSize(width, height)`: resizes both buffers and every pass (times the pixel ratio).
+pub fn EffectComposer::set_size(self : EffectComposer, width : Int, height : Int) -> Unit {
+  self.width = width
+  self.height = height
+  let w = scaled(width, self.pixel_ratio)
+  let h = scaled(height, self.pixel_ratio)
+  self.render_target1.set_size(w, h)
+  self.render_target2.set_size(w, h)
+  for p in self.passes {
+    p.set_size(w, h)
+  }
+}
+
+///| `setPixelRatio(pixelRatio)`.
+pub fn EffectComposer::set_pixel_ratio(self : EffectComposer, pixel_ratio : Double) -> Unit {
+  self.pixel_ratio = pixel_ratio
+  self.set_size(self.width, self.height)
+}
+
+///| `dispose()`: frees both buffers and every pass's render targets.
+pub fn EffectComposer::dispose(self : EffectComposer) -> Unit {
+  self.renderer.dispose_render_target(self.render_target1)
+  self.renderer.dispose_render_target(self.render_target2)
+  for p in self.passes {
+    p.dispose(self.renderer)
+  }
+}

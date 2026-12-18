@@ -55,6 +55,8 @@ SCENES = [
     "12_instanced_geometries",
     "13_custom_blend_polygon_offset",
     "14_shader_material_glsl",
+    "15_unreal_bloom",
+    "16_lines_sprites",
 ]
 
 # Largest neighbour difference (levels) a pixel may have and still be interior.
@@ -68,7 +70,10 @@ EDGE_LEVELS = 8
 # 0.9975, 99.94 % within 1 level, interior max difference 0). Only these rows
 # are left out of the PSNR / max-difference gate; a difference on any other row
 # fails it. Whole-image PSNR, max difference and SSIM are still reported.
-EDGE_TIE_ROWS = {"07_alpha_fog": (164,)}
+# 16: the outer ends of two `LineSegments` segments (i = 5 and 7 of the burst) project
+# to y = 286.5014, 0.0014 px from the pixel centre, so the diamond-exit rule keeps that
+# end pixel on one origin and drops it on the other (2 pixels on row 286).
+EDGE_TIE_ROWS = {"07_alpha_fog": (164,), "16_lines_sprites": (286,)}
 
 GATES = {
     "primary": {"ref": "gl-egl", "mae": 0.15, "ssim": 0.999, "within1_pct": 99.9,

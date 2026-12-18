@@ -356,6 +356,7 @@ pub let SCENE_NAMES : Array[String] = [
   "00_cal_rgb_ramp", "00_cal_single_light", "01_basic_box", "02_transforms_geometries", "03_normal_material",
   "04_textured_srgb", "05_lambert_multilight", "06_phong_specular", "07_alpha_fog", "08_pbr_direct_tonemap",
   "09_pbr_maps_physical", "10_shadows_pcfsoft", "11_ibl_hdr_tonemapping", "12_instanced_geometries", "13_custom_blend_polygon_offset", "14_shader_material_glsl",
+  "15_unreal_bloom", "16_lines_sprites",
 ]
 
 fn camera(fov : Double, x : Double, y : Double, z : Double) -> threep::Object3D {
@@ -939,6 +940,132 @@ fn custom_blend_polygon_offset() -> OracleScene {
   OracleScene::{ ..scene_of(scene, cam, 0x203040, .NoToneMapping), clear_alpha: 0.5 }
 }
 
+fn unreal_bloom() -> OracleScene {
+  let scene = threep::Scene::new()
+  let bx = threep::Mesh::new(
+    threep::BoxGeometry::new(width=0.9, height=0.9, depth=0.9),
+    threep::MeshStandardMaterial::new(color=0x222222, emissive=0xff6020, emissive_intensity=2.0, roughness=0.6),
+  )
+  bx.set_position(-0.9, 0.25, 0.0)
+  bx.set_rotation_xyz(0.4, 0.6, 0.0)
+  scene.add(bx)
+  let sphere = threep::Mesh::new(
+    threep::SphereGeometry::new(radius=0.45, width_segments=48, height_segments=24),
+    threep::MeshBasicMaterial::new(color=0x60c0ff),
+  )
+  sphere.set_position(0.9, 0.25, 0.0)
+  scene.add(sphere)
+  let torus = threep::Mesh::new(
+    threep::TorusGeometry::new(radius=0.35, tube=0.1, radial_segments=16, tubular_segments=48),
+    threep::MeshStandardMaterial::new(color=0x6080a0, roughness=0.4),
+  )
+  torus.set_position(0.0, -0.15, 0.4)
+  torus.set_rotation_xyz(1.1, 0.0, 0.0)
+  scene.add(torus)
+  let ground = threep::Mesh::new(
+    threep::PlaneGeometry::new(width=4.0, height=2.0),
+    threep::MeshStandardMaterial::new(color=0x404850, roughness=0.8),
+  )
+  ground.set_position(0.0, -0.65, 0.0)
+  ground.set_rotation_xyz(-threep::PI / 2.0, 0.0, 0.0)
+  scene.add(ground)
+  let dot_geo = threep::SphereGeometry::new(radius=0.06, width_segments=16, height_segments=8)
+  let dot_mat = threep::MeshBasicMaterial::new(color=0xffffff)
+  for i in 0..3 {
+    let dot = threep::Mesh::new(dot_geo, dot_mat)
+    dot.set_position(-0.6 + i.to_double() * 0.6, 1.05, -0.3)
+    scene.add(dot)
+  }
+  let dir = threep::DirectionalLight::new(color=0xffffff, intensity=1.5)
+  dir.set_position(1.0, 2.0, 3.0)
+  scene.add(dir)
+  scene.add(threep::AmbientLight::new(color=0xffffff, intensity=0.3))
+  let cam = threep::PerspectiveCamera::new(fov=45.0, aspect=1.0, near=0.1, far=100.0)
+  cam.set_position(0.0, 0.6, 4.5)
+  cam.look_at(threep::Vector3::zero())
+  let render = fn(r : threep::WebGLRenderer) -> Result[Unit, String] {
+    let composer = threep::EffectComposer::new(r)
+    composer.add_pass(threep::RenderPass::new(scene, cam))
+    composer.add_pass(
+      threep::UnrealBloomPass::new(threep::Vector2::new(SIZE.to_double(), SIZE.to_double()), strength=0.5, radius=0.1, threshold=0.6),
+    )
+    composer.add_pass(threep::OutputPass::new())
+    composer.render(delta_time=0.0)
+  }
+  OracleScene::{ ..scene_of(scene, cam, 0x050608, .ACESFilmicToneMapping), render: Some(render) }
+}
+
+fn lines_sprites() -> OracleScene {
+  let scene = threep::Scene::new()
+  let bx = threep::Mesh::new(threep::BoxGeometry::new(width=1.0, height=1.0, depth=1.0), threep::MeshNormalMaterial::new())
+  bx.set_rotation_xyz(0.5, 0.7, 0.0)
+  scene.add(bx)
+  let wave : Array[Double] = []
+  for i in 0..64 {
+    let t = i.to_double()
+    wave.push(-2.0 + t * 4.0 / 63.0)
+    wave.push(0.9 * (t * 0.3).sin())
+    wave.push(0.6 * (t * 0.2).cos())
+  }
+  let wave_geo = threep::BufferGeometry::new()
+  wave_geo.set_attribute("position", threep::BufferAttribute::float32(wave, 3))
+  scene.add(threep::Line::new(wave_geo, threep::LineBasicMaterial::new(color=0xffcc00)))
+  let burst : Array[Double] = []
+  let burst_colors : Array[Double] = []
+  for i in 0..24 {
+    let a = i.to_double() * threep::PI / 12.0
+    for v in [0.15 * a.cos(), 0.15 * a.sin(), 0.0, 0.6 * a.cos(), 0.6 * a.sin(), 0.2] {
+      burst.push(v)
+    }
+    for v in [1.0, 1.0, 1.0, 0.2 + 0.8 * (i % 3).to_double() / 2.0, 0.9 - 0.03 * i.to_double(), 0.3 + 0.025 * i.to_double()] {
+      burst_colors.push(v)
+    }
+  }
+  let burst_geo = threep::BufferGeometry::new()
+  burst_geo.set_attribute("position", threep::BufferAttribute::float32(burst, 3))
+  burst_geo.set_attribute("color", threep::BufferAttribute::float32(burst_colors, 3))
+  let segments = threep::LineSegments::new(burst_geo, threep::LineBasicMaterial::new(vertex_colors=true))
+  segments.set_position(1.4, -0.8, 0.0)
+  scene.add(segments)
+  let ring : Array[Double] = []
+  for i in 0..32 {
+    let a = i.to_double() * threep::PI / 16.0
+    ring.push(0.5 * a.cos())
+    ring.push(0.5 * a.sin())
+    ring.push(0.0)
+  }
+  let ring_geo = threep::BufferGeometry::new()
+  ring_geo.set_attribute("position", threep::BufferAttribute::float32(ring, 3))
+  let lp = threep::LineLoop::new(ring_geo, threep::LineBasicMaterial::new(color=0xff4080))
+  lp.set_position(-1.4, -0.8, 0.3)
+  lp.set_rotation_xyz(0.6, 0.0, 0.0)
+  scene.add(lp)
+  let textured = threep::Sprite::new(threep::SpriteMaterial::new(map=data_texture(emissive_pixel, color_space=.SRGB)))
+  textured.set_position(-1.2, 0.8, 0.5)
+  textured.set_scale(0.8, 0.8, 1.0)
+  scene.add(textured)
+  let front = threep::Sprite::new(threep::SpriteMaterial::new(color=0xff8040, opacity=0.6, rotation=0.5))
+  front.set_position(0.3, 0.2, 0.8)
+  front.set_scale(0.9, 0.5, 1.0)
+  scene.add(front)
+  let behind = threep::Sprite::new(threep::SpriteMaterial::new(color=0x80ff80))
+  behind.set_position(0.2, -0.1, -1.0)
+  behind.set_scale(1.2, 1.2, 1.0)
+  scene.add(behind)
+  let fixed = threep::Sprite::new(threep::SpriteMaterial::new(color=0x8080ff, size_attenuation=false))
+  fixed.set_position(1.4, 0.9, 0.0)
+  fixed.set_scale(0.06, 0.06, 1.0)
+  match fixed.sprite() {
+    Some(p) => p.center = threep::Vector2::new(0.0, 0.0)
+    None => ()
+  }
+  scene.add(fixed)
+  let cam = threep::PerspectiveCamera::new(fov=45.0, aspect=1.0, near=0.1, far=100.0)
+  cam.set_position(0.0, 0.5, 5.0)
+  cam.look_at(threep::Vector3::zero())
+  scene_of(scene, cam, 0x101418, .NoToneMapping)
+}
+
 ///| Builds the scene called `name`.
 pub fn build(name : String) -> Option[OracleScene] {
   match name {
@@ -958,6 +1085,8 @@ pub fn build(name : String) -> Option[OracleScene] {
     "12_instanced_geometries" => Some(instanced_geometries())
     "13_custom_blend_polygon_offset" => Some(custom_blend_polygon_offset())
     "14_shader_material_glsl" => Some(shader_material_glsl())
+    "15_unreal_bloom" => Some(unreal_bloom())
+    "16_lines_sprites" => Some(lines_sprites())
     _ => None
   }
 }

@@ -1,0 +1,245 @@
+import "threep_math" as math
+import "threep_core" as core
+import "threep_textures" as textures
+import "threep_materials" as materials
+import "threep_geometries" as geometries
+import "threep_renderer" as renderer
+
+let N : Int = 32
+
+fn new_renderer() -> renderer::WebGLRenderer {
+  match renderer::WebGLRenderer::new(N, N) {
+    Ok(r) => r
+    Err(e) => panic("no renderer: \{e}")
+  }
+}
+
+fn ok(r : Result[Unit, String]) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+}
+
+fn read(r : renderer::WebGLRenderer) -> Bytes {
+  match r.read_pixels_rgba() {
+    Ok(b) => b
+    Err(e) => panic("read: \{e}")
+  }
+}
+
+fn ortho() -> core::Object3D {
+  let cam = core::OrthographicCamera::new(left=-1.0, right=1.0, top=1.0, bottom=-1.0, near=0.1, far=10.0)
+  cam.set_position(0.0, 0.0, 5.0)
+  cam
+}
+
+///| A dark gray background quad and a small bright (HDR) square in the middle.
+fn bright_scene() -> core::Object3D {
+  let scene = core::Scene::new()
+  let bg = core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), materials::MeshBasicMaterial::new(color=0x202020))
+  bg.set_position(0.0, 0.0, -1.0)
+  scene.add(bg)
+  let hot = materials::MeshBasicMaterial::new(color=0xffffff)
+  hot.color = math::Color::new(4.0, 3.0, 2.0)
+  scene.add(core::Mesh::new(geometries::PlaneGeometry::new(width=0.25, height=0.25), hot))
+  scene
+}
+
+fn px(b : Bytes, x : Int, y : Int) -> (Int, Int, Int) {
+  let i = (y * N + x) * 4
+  (b[i].to_int(), b[i + 1].to_int(), b[i + 2].to_int())
+}
+
+test "separable blur coefficients match r187 (kernel 6 and 22)" {
+  let check = fn(k : Int, center : Double, offsets : Array[Double], weights : Array[Double]) {
+    let m = separable_blur_material(k)
+    match m.get_uniform("centerWeight") {
+      Some(Float(c)) => if (c - center).abs() > 1.0e-15 { panic("center \{k}: \{c}") }
+      _ => panic("centerWeight")
+    }
+    match (m.get_uniform("gaussianOffsets"), m.get_uniform("gaussianWeights")) {
+      (Some(FloatArray(o)), Some(FloatArray(w))) => {
+        if o.length() != offsets.length() || w.length() != weights.length() {
+          panic("pairs \{k}: \{o.length()}")
+        }
+        for i, v in offsets {
+          if (o[i] - v).abs() > 1.0e-14 || (w[i] - weights[i]).abs() > 1.0e-15 {
+            panic("pair \{i} of \{k}: \{o[i]} \{w[i]}")
+          }
+        }
+      }
+      _ => panic("arrays")
+    }
+    match m.shader {
+      Some(s) => if s.defines.get("KERNEL_PAIRS") != Some(offsets.length().to_string()) { panic("KERNEL_PAIRS") }
+      None => panic("not a ShaderMaterial")
+    }
+  }
+  // Values from three@0.187.0 UnrealBloomPass._getSeparableBlurMaterial (Node.js doubles).
+  check(6, 0.19947, [1.40733340004593, 3.294214972162989, 5.0], [0.2970163278514283, 0.09175375661117716, 0.008764100149861079])
+  check(
+    22,
+    0.0544009090909091,
+    [
+      1.4930273115580075, 3.4837350796166118, 5.474454081211128, 7.465190698953718, 9.455951266953607, 11.446742053599085,
+      13.437569244721434, 15.42843892723576, 17.419357073349026, 19.410329525419996, 21.0,
+    ],
+    [
+      0.10631235328115614, 0.09691539802869314, 0.08204439964112456, 0.06449885004133733, 0.04708705604762678,
+      0.03192252271800665, 0.020097333155365302, 0.011749640609175892, 0.006379034087935798, 0.0032160931712181943,
+      0.0009013823526604976,
+    ],
+  )
+}
+
+test "RenderPass + OutputPass reproduce a direct render" {
+  let scene = bright_scene()
+  let direct = new_renderer()
+  ok(direct.render(scene, ortho()))
+  let want = read(direct)
+  direct.dispose()
+  let r = new_renderer()
+  let composer = EffectComposer::new(r)
+  composer.add_pass(RenderPass::new(scene, ortho()))
+  composer.add_pass(OutputPass::new())
+  ok(composer.render(delta_time=0.0))
+  let got = read(r)
+  for i in 0..(N * N * 4) {
+    if (got[i].to_int() - want[i].to_int()).abs() > 1 {
+      panic("byte \{i}: \{got[i].to_int()} vs \{want[i].to_int()}")
+    }
+  }
+  composer.dispose()
+  r.dispose()
+}
+
+test "UnrealBloomPass glows around bright areas only, and a high threshold leaves the frame unchanged" {
+  let scene = bright_scene()
+  let render_with = fn(threshold : Double, strength : Double) -> Bytes {
+    let r = new_renderer()
+    r.tone_mapping = .ACESFilmicToneMapping
+    let composer = EffectComposer::new(r)
+    composer.add_pass(RenderPass::new(scene, ortho()))
+    let bloom = UnrealBloomPass::new(math::Vector2::new(N.to_double(), N.to_double()), strength~, radius=0.4, threshold~)
+    composer.add_pass(bloom)
+    composer.add_pass(OutputPass::new())
+    ok(composer.render(delta_time=0.0))
+    let b = read(r)
+    composer.dispose()
+    r.dispose()
+    b
+  }
+  let plain = render_with(100.0, 1.0)
+  let glow = render_with(0.5, 1.5)
+  // The background brightens, most next to the square (at 32 x 32 the 1 x 1 last mip
+  // spreads some glow over the whole frame).
+  let (pr, _, _) = px(plain, 12, 16)
+  let (gr, _, _) = px(glow, 12, 16)
+  let (cr, _, _) = px(plain, 1, 1)
+  let (cg, _, _) = px(glow, 1, 1)
+  if pr != cr || gr <= cg || cg <= cr {
+    panic("glow: next to the square \{pr} -> \{gr}, corner \{cr} -> \{cg}")
+  }
+  // Nothing above the threshold: the bloom adds nothing.
+  let none = render_with(100.0, 3.0)
+  if none != plain {
+    panic("a threshold above every luminance changed the frame")
+  }
+}
+
+test "EffectComposer::compile creates the whole chain in one batch and renders the same pixels" {
+  let scene = bright_scene()
+  let run = fn(precompile : Bool) -> (Bytes, Int, Int) {
+    let r = new_renderer()
+    r.tone_mapping = .ACESFilmicToneMapping
+    let composer = EffectComposer::new(r)
+    composer.add_pass(RenderPass::new(scene, ortho()))
+    composer.add_pass(UnrealBloomPass::new(math::Vector2::new(N.to_double(), N.to_double()), strength=1.2, radius=0.3, threshold=0.6))
+    composer.add_pass(OutputPass::new())
+    let mut compiled = 0
+    if precompile {
+      ok(composer.compile())
+      compiled = r.resource_counts().pipelines
+      if r.get_render_target() is Some(_) {
+        panic("compile left a render target bound")
+      }
+    }
+    ok(composer.render(delta_time=0.0))
+    let b = read(r)
+    let after = r.resource_counts().pipelines
+    composer.dispose()
+    r.dispose()
+    (b, compiled, after)
+  }
+  let (lazy_px, _, lazy_n) = run(false)
+  let (px2, compiled, after) = run(true)
+  // render pass, high pass, 5 blur programs, composite, additive copy, output.
+  if compiled < 10 {
+    panic("compile created \{compiled} pipelines")
+  }
+  if after != compiled {
+    panic("rendering after compile created \{after - compiled} pipelines")
+  }
+  if lazy_n != compiled {
+    panic("lazy rendering needed \{lazy_n} pipelines, compile made \{compiled}")
+  }
+  if px2 != lazy_px {
+    panic("compile changed the pixels")
+  }
+}
+
+test "ShaderPass reads the previous pass and swaps; disabled passes are skipped" {
+  let r = new_renderer()
+  let scene = bright_scene()
+  let composer = EffectComposer::new(r)
+  composer.add_pass(RenderPass::new(scene, ortho()))
+  let invert : ShaderDef = ShaderDef::{
+    name: "Invert",
+    uniforms: [("tDiffuse", materials::UniformValue::Texture(None))],
+    defines: [],
+    vertex_shader: "varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }",
+    fragment_shader: "uniform sampler2D tDiffuse;\nvarying vec2 vUv;\nvoid main() { vec4 t = texture2D( tDiffuse, vUv ); gl_FragColor = vec4( 1.0 - min( t.rgb, vec3( 1.0 ) ), 1.0 ); }",
+  }
+  let inv = ShaderPass::new(invert)
+  composer.add_pass(inv)
+  composer.add_pass(OutputPass::new())
+  ok(composer.render(delta_time=0.0))
+  let a = read(r)
+  // Middle: the white square inverted to black; corner: 1 - 0x20 (sRGB 0x20 is linear 0.0144).
+  let (mr, mg, mb) = px(a, 16, 16)
+  if mr != 0 || mg != 0 || mb != 0 {
+    panic("middle \{mr},\{mg},\{mb}")
+  }
+  let (cr, _, _) = px(a, 1, 1)
+  if cr < 250 {
+    panic("corner \{cr}")
+  }
+  inv.enabled = false
+  ok(composer.render(delta_time=0.0))
+  let (cr2, _, _) = px(read(r), 1, 1)
+  if cr2 != 0x20 {
+    panic("disabled pass still applied: \{cr2}")
+  }
+  composer.dispose()
+  r.dispose()
+}
+
+test "NaN poisoning: zero-size composer and a zero-strength bloom stay finite" {
+  let r = new_renderer()
+  let composer = EffectComposer::new(r)
+  composer.add_pass(RenderPass::new(bright_scene(), ortho()))
+  let bloom = UnrealBloomPass::new(math::Vector2::new(0.0, 0.0), strength=0.0, radius=0.0, threshold=0.0)
+  composer.add_pass(bloom)
+  composer.add_pass(OutputPass::new())
+  composer.set_size(N, N)
+  ok(composer.render(delta_time=0.0))
+  let b = read(r)
+  for i in 0..(N * N) {
+    if b[i * 4 + 3].to_int() != 255 {
+      panic("alpha at \{i}")
+    }
+  }
+  composer.dispose()
+  r.dispose()
+}

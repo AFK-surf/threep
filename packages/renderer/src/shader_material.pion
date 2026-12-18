@@ -58,6 +58,7 @@ fn resolve_includes(src : String) -> Result[String, String] {
       }
       let name = rest.slice(1, rest.length() - 1)
       let chunk = match name {
+        "common" => CHUNK_COMMON
         "colorspace_fragment" => CHUNK_COLORSPACE_FRAGMENT
         "tonemapping_fragment" => CHUNK_TONEMAPPING_FRAGMENT
         "colorspace_pars_fragment" => CHUNK_COLORSPACE_PARS_FRAGMENT

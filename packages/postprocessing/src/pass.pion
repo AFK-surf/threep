@@ -1,0 +1,294 @@
+///| Post-processing (Three.js r187 `examples/jsm/postprocessing`): the `Pass` interface,
+///| `FullScreenQuad` and the shader definitions the passes are built from
+///| (`examples/jsm/shaders`).
+
+import "threep_math" as math
+import "threep_core" as core
+import "threep_textures" as textures
+import "threep_materials" as materials
+import "threep_renderer" as renderer
+
+///| A post-processing pass (r187 `Pass`). `EffectComposer` calls `render` with its write
+///| and read buffers; a pass that writes `write_buffer` sets `needs_swap` so the next pass
+///| reads it. `compile` makes the same target, material and uniform changes as `render` but
+///| calls `WebGLRenderer::compile` where `render` draws, so inside a compile batch
+///| (`begin_compile_batch`) every pipeline of a whole chain is created at once.
+pub trait Pass {
+  render(
+    self : Self,
+    renderer : renderer::WebGLRenderer,
+    write_buffer : textures::RenderTarget,
+    read_buffer : textures::RenderTarget,
+    delta_time : Double,
+    mask_active : Bool,
+  ) -> Result[Unit, String]
+  compile(
+    self : Self,
+    renderer : renderer::WebGLRenderer,
+    write_buffer : textures::RenderTarget,
+    read_buffer : textures::RenderTarget,
+  ) -> Result[Unit, String]
+  set_size(self : Self, width : Int, height : Int) -> Unit
+  ///| `pass.enabled`.
+  is_enabled(self : Self) -> Bool
+  ///| `pass.needsSwap`.
+  swaps_buffers(self : Self) -> Bool
+  ///| `pass.renderToScreen` (set by the composer for the last enabled pass).
+  set_render_to_screen(self : Self, on : Bool) -> Unit
+  ///| Frees the pass's render targets (`dispose`).
+  dispose(self : Self, renderer : renderer::WebGLRenderer) -> Unit
+}
+
+///| `FullscreenTriangleGeometry`: one triangle covering clip space, uv (0, 0) at the
+///| bottom-left corner of the screen.
+pub fn fullscreen_triangle_geometry() -> core::BufferGeometry {
+  let g = core::BufferGeometry::new()
+  g.set_attribute("position", core::BufferAttribute::float32([-1.0, 3.0, 0.0, -1.0, -1.0, 0.0, 3.0, -1.0, 0.0], 3))
+  g.set_attribute("uv", core::BufferAttribute::float32([0.0, 2.0, 0.0, 0.0, 2.0, 0.0], 2))
+  g
+}
+
+let FS_GEOMETRY : core::BufferGeometry = fullscreen_triangle_geometry()
+
+let FS_CAMERA : core::Object3D = core::OrthographicCamera::new(left=-1.0, right=1.0, top=1.0, bottom=-1.0, near=0.0, far=1.0)
+
+///| `FullScreenQuad`: a mesh of the shared full-screen triangle drawn with an orthographic
+///| camera, for passes that fill the viewport with one material.
+pub struct FullScreenQuad {
+  mesh : core::Object3D
+}
+
+///| `new FullScreenQuad(material)`.
+pub fn FullScreenQuad::new(material : materials::Material) -> FullScreenQuad {
+  FullScreenQuad::{ mesh: core::Mesh::new(FS_GEOMETRY, material) }
+}
+
+///| `fsQuad.material`.
+pub fn FullScreenQuad::material(self : FullScreenQuad) -> materials::Material {
+  match self.mesh.drawable() {
+    Some(d) => d.material
+    None => materials::MeshBasicMaterial::new()
+  }
+}
+
+///| `fsQuad.material = material`.
+pub fn FullScreenQuad::set_material(self : FullScreenQuad, material : materials::Material) -> Unit {
+  match self.mesh.drawable() {
+    Some(d) => d.material = material
+    None => ()
+  }
+}
+
+///| `fsQuad.render(renderer)`: draws the quad into the current render target.
+pub fn FullScreenQuad::render(self : FullScreenQuad, r : renderer::WebGLRenderer) -> Result[Unit, String] {
+  r.render(self.mesh, FS_CAMERA)
+}
+
+///| Prepares the pipeline `render` would use (`WebGLRenderer::compile`).
+pub fn FullScreenQuad::compile(self : FullScreenQuad, r : renderer::WebGLRenderer) -> Result[Unit, String] {
+  r.compile(self.mesh, FS_CAMERA)
+}
+
+///| A shader definition (`CopyShader`, `LuminosityHighPassShader`, ...): uniforms with
+///| their initial values, defines and GLSL sources.
+pub struct ShaderDef {
+  name : String
+  uniforms : Array[(String, materials::UniformValue)]
+  defines : Array[(String, String)]
+  vertex_shader : String
+  fragment_shader : String
+}
+
+///| `UniformsUtils.clone(shader.uniforms)`: new cells holding the initial values.
+pub fn ShaderDef::uniform_cells(self : ShaderDef) -> Map[String, materials::Uniform] {
+  let out : Map[String, materials::Uniform] = Map::new()
+  for u in self.uniforms {
+    out.set(u.0, materials::Uniform::new(u.1))
+  }
+  out
+}
+
+///| `Object.assign({}, shader.defines)`.
+pub fn ShaderDef::define_map(self : ShaderDef) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  for d in self.defines {
+    out.set(d.0, d.1)
+  }
+  out
+}
+
+let FS_VERTEX : String =
+#|
+#|		varying vec2 vUv;
+#|
+#|		void main() {
+#|
+#|			vUv = uv;
+#|			gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+#|
+#|		}
+
+///| r187 `CopyShader`: `opacity * texture2D( tDiffuse, vUv )`.
+pub fn copy_shader() -> ShaderDef {
+  ShaderDef::{
+    name: "CopyShader",
+    uniforms: [("tDiffuse", materials::UniformValue::Texture(None)), ("opacity", materials::UniformValue::Float(1.0))],
+    defines: [],
+    vertex_shader: FS_VERTEX,
+    fragment_shader: (
+      #|
+      #|		uniform float opacity;
+      #|
+      #|		uniform sampler2D tDiffuse;
+      #|
+      #|		varying vec2 vUv;
+      #|
+      #|		void main() {
+      #|
+      #|			vec4 texel = texture2D( tDiffuse, vUv );
+      #|			gl_FragColor = opacity * texel;
+      #|
+      #|
+      #|		}
+    ),
+  }
+}
+
+///| r187 `LuminosityHighPassShader`: keeps texels whose luminance exceeds
+///| `luminosityThreshold` (smoothly over `smoothWidth`), replaces the rest with
+///| `defaultColor` / `defaultOpacity`.
+pub fn luminosity_high_pass_shader() -> ShaderDef {
+  ShaderDef::{
+    name: "LuminosityHighPassShader",
+    uniforms: [
+      ("tDiffuse", materials::UniformValue::Texture(None)),
+      ("luminosityThreshold", materials::UniformValue::Float(1.0)),
+      ("smoothWidth", materials::UniformValue::Float(1.0)),
+      ("defaultColor", materials::UniformValue::Color(math::Color::from_hex(0x000000))),
+      ("defaultOpacity", materials::UniformValue::Float(0.0)),
+    ],
+    defines: [],
+    vertex_shader: (
+      #|
+      #|		varying vec2 vUv;
+      #|
+      #|		void main() {
+      #|
+      #|			vUv = uv;
+      #|
+      #|			gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+      #|
+      #|		}
+    ),
+    fragment_shader: (
+      #|
+      #|		uniform sampler2D tDiffuse;
+      #|		uniform vec3 defaultColor;
+      #|		uniform float defaultOpacity;
+      #|		uniform float luminosityThreshold;
+      #|		uniform float smoothWidth;
+      #|
+      #|		varying vec2 vUv;
+      #|
+      #|		void main() {
+      #|
+      #|			vec4 texel = texture2D( tDiffuse, vUv );
+      #|
+      #|			float v = luminance( texel.xyz );
+      #|
+      #|			vec4 outputColor = vec4( defaultColor.rgb, defaultOpacity );
+      #|
+      #|			float alpha = smoothstep( luminosityThreshold, luminosityThreshold + smoothWidth, v );
+      #|
+      #|			gl_FragColor = mix( outputColor, texel, alpha );
+      #|
+      #|		}
+    ),
+  }
+}
+
+///| r187 `OutputShader` (a `RawShaderMaterial`): tone mapping and the output transfer
+///| chosen by defines.
+pub fn output_shader() -> ShaderDef {
+  ShaderDef::{
+    name: "OutputShader",
+    uniforms: [("tDiffuse", materials::UniformValue::Texture(None)), ("toneMappingExposure", materials::UniformValue::Float(1.0))],
+    defines: [],
+    vertex_shader: (
+      #|
+      #|		precision highp float;
+      #|
+      #|		uniform mat4 modelViewMatrix;
+      #|		uniform mat4 projectionMatrix;
+      #|
+      #|		attribute vec3 position;
+      #|		attribute vec2 uv;
+      #|
+      #|		varying vec2 vUv;
+      #|
+      #|		void main() {
+      #|
+      #|			vUv = uv;
+      #|			gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+      #|
+      #|		}
+    ),
+    fragment_shader: (
+      #|
+      #|		precision highp float;
+      #|
+      #|		uniform sampler2D tDiffuse;
+      #|
+      #|		#include <tonemapping_pars_fragment>
+      #|		#include <colorspace_pars_fragment>
+      #|
+      #|		varying vec2 vUv;
+      #|
+      #|		void main() {
+      #|
+      #|			gl_FragColor = texture2D( tDiffuse, vUv );
+      #|
+      #|			// tone mapping
+      #|
+      #|			#ifdef LINEAR_TONE_MAPPING
+      #|
+      #|				gl_FragColor.rgb = LinearToneMapping( gl_FragColor.rgb );
+      #|
+      #|			#elif defined( REINHARD_TONE_MAPPING )
+      #|
+      #|				gl_FragColor.rgb = ReinhardToneMapping( gl_FragColor.rgb );
+      #|
+      #|			#elif defined( CINEON_TONE_MAPPING )
+      #|
+      #|				gl_FragColor.rgb = CineonToneMapping( gl_FragColor.rgb );
+      #|
+      #|			#elif defined( ACES_FILMIC_TONE_MAPPING )
+      #|
+      #|				gl_FragColor.rgb = ACESFilmicToneMapping( gl_FragColor.rgb );
+      #|
+      #|			#elif defined( AGX_TONE_MAPPING )
+      #|
+      #|				gl_FragColor.rgb = AgXToneMapping( gl_FragColor.rgb );
+      #|
+      #|			#elif defined( NEUTRAL_TONE_MAPPING )
+      #|
+      #|				gl_FragColor.rgb = NeutralToneMapping( gl_FragColor.rgb );
+      #|
+      #|			#elif defined( CUSTOM_TONE_MAPPING )
+      #|
+      #|				gl_FragColor.rgb = CustomToneMapping( gl_FragColor.rgb );
+      #|
+      #|			#endif
+      #|
+      #|			// color space
+      #|
+      #|			#ifdef SRGB_TRANSFER
+      #|
+      #|				gl_FragColor = sRGBTransferOETF( gl_FragColor );
+      #|
+      #|			#endif
+      #|
+      #|		}
+    ),
+  }
+}

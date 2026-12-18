@@ -332,6 +332,24 @@ pub fn Ray::at(self : Ray, t : Double) -> Vector3 {
   self.origin.add_scaled(self.direction, t)
 }
 
+///| `Ray.recast(t)`: the ray moved to start at `at(t)`.
+pub fn Ray::recast(self : Ray, t : Double) -> Ray {
+  Ray::{ origin: self.at(t), direction: self.direction }
+}
+
+///| `Ray.intersectsSphere`: an empty sphere (negative radius) is never hit.
+pub fn Ray::intersects_sphere(self : Ray, s : Sphere) -> Bool {
+  if s.radius < 0.0 {
+    return false
+  }
+  self.distance_sq_to_point(s.center) <= s.radius * s.radius
+}
+
+///| `Ray.intersectsBox`.
+pub fn Ray::intersects_box(self : Ray, b : Box3) -> Bool {
+  self.intersect_box(b) is Some(_)
+}
+
 ///|
 pub fn Ray::apply_matrix4(self : Ray, m : Matrix4) -> Ray {
   Ray::{ origin: self.origin.apply_matrix4(m), direction: self.direction.transform_direction(m) }
@@ -516,4 +534,37 @@ pub fn Sphere::union(self : Sphere, s : Sphere) -> Sphere {
   let len = d.length()
   let v2 = if len == 0.0 { d } else { d.multiply_scalar(s.radius / len) }
   self.expand_by_point(s.center.add(v2)).expand_by_point(s.center.sub(v2))
+}
+
+///| `Triangle.getBarycoord(point, a, b, c)`: the barycentric coordinates of `point`
+///| (projected onto the triangle's plane), `None` for a degenerate triangle.
+pub fn triangle_barycoord(point : Vector3, a : Vector3, b : Vector3, c : Vector3) -> Option[Vector3] {
+  let v0 = c.sub(a)
+  let v1 = b.sub(a)
+  let v2 = point.sub(a)
+  let dot00 = v0.dot(v0)
+  let dot01 = v0.dot(v1)
+  let dot02 = v0.dot(v2)
+  let dot11 = v1.dot(v1)
+  let dot12 = v1.dot(v2)
+  let denom = dot00 * dot11 - dot01 * dot01
+  if denom == 0.0 {
+    return None
+  }
+  let inv_denom = 1.0 / denom
+  let u = (dot11 * dot02 - dot01 * dot12) * inv_denom
+  let v = (dot00 * dot12 - dot01 * dot02) * inv_denom
+  Some(Vector3::new(1.0 - u - v, v, u))
+}
+
+///| `Triangle.getNormal(a, b, c)`: the unit normal of the counter-clockwise triangle, zero
+///| for a degenerate one.
+pub fn triangle_normal(a : Vector3, b : Vector3, c : Vector3) -> Vector3 {
+  let t = c.sub(b).cross(a.sub(b))
+  let len_sq = t.length_sq()
+  if len_sq > 0.0 {
+    t.multiply_scalar(1.0 / len_sq.sqrt())
+  } else {
+    Vector3::zero()
+  }
 }

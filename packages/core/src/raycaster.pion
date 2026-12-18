@@ -1,30 +1,69 @@
-///| `Raycaster` (mesh triangle picking) and `Clock` (Three.js r187).
+///| `Raycaster` (r187 `Raycaster`, `Mesh.raycast`, `InstancedMesh.raycast`,
+///| `Sprite.raycast`) and `Clock`.
 
 import "threep_math" as math
+import "threep_materials" as materials
+
+///| The triangle a ray hit (`intersection.face`): its vertex indices and unit normal
+///| (object space, counter-clockwise order).
+pub struct Face {
+  a : Int
+  b : Int
+  c : Int
+  normal : math::Vector3
+  material_index : Int
+}
 
 ///| One ray hit (`Intersection`).
 pub struct Intersection {
+  ///| Distance from the ray origin to `point` (world units).
   distance : Double
+  ///| The hit in world space.
   point : math::Vector3
+  ///| Triangle number (`index` / 3 or vertex / 3); -1 for a sprite.
   face_index : Int
+  ///| The mesh, instanced mesh or sprite hit.
   object : Object3D
+  ///| The geometry's `uv` at the hit (barycentric interpolation), when it has one.
+  uv : Option[math::Vector2]
+  ///| The geometry's `normal` at the hit, turned to face the ray (object space).
+  normal : Option[math::Vector3]
+  ///| The triangle hit (`None` for a sprite).
+  face : Option[Face]
+  ///| Barycentric coordinates of the hit in the triangle (`None` for a sprite).
+  barycoord : Option[math::Vector3]
+  ///| `instanceId`: the instance of an `InstancedMesh` that was hit.
+  instance_id : Option[Int]
 }
 
 ///| Casts rays into the scene.
 pub struct Raycaster {
+  ///| `direction` must be normalized for distances to be in world units.
   mut ray : math::Ray
   mut near : Double
   mut far : Double
   ///| Layer mask (`raycaster.layers`): only objects sharing a layer are tested.
   mut layers : Int
+  ///| The camera of the last `set_from_camera` (sprites face it).
+  mut camera : Option[Object3D]
 }
 
-///|
-pub fn Raycaster::new(origin : math::Vector3, direction : math::Vector3, near~ : Double = 0.0, far~ : Double = 1.0 / 0.0) -> Raycaster {
-  Raycaster::{ ray: math::Ray::new(origin, direction), near, far, layers: 1 }
+///| `new Raycaster(origin, direction, near, far)`.
+pub fn Raycaster::new(
+  origin : math::Vector3,
+  direction : math::Vector3,
+  near~ : Double = 0.0,
+  far~ : Double = 1.0 / 0.0,
+) -> Raycaster {
+  Raycaster::{ ray: math::Ray::new(origin, direction), near, far, layers: 1, camera: None }
 }
 
-///| `setFromCamera(coords, camera)`: `coords` in NDC (`[-1, 1]`).
+///| `set(origin, direction)` (`direction` normalized).
+pub fn Raycaster::set(self : Raycaster, origin : math::Vector3, direction : math::Vector3) -> Unit {
+  self.ray = math::Ray::new(origin, direction)
+}
+
+///| `setFromCamera(coords, camera)`: `coords` in NDC (`[-1, 1]`, y up).
 pub fn Raycaster::set_from_camera(self : Raycaster, coords : math::Vector2, camera : Object3D) -> Unit {
   let cam = match camera.camera() {
     Some(c) => c
@@ -50,60 +89,229 @@ pub fn Raycaster::set_from_camera(self : Raycaster, coords : math::Vector2, came
       self.ray = math::Ray::new(origin, dir)
     }
   }
+  self.camera = Some(camera)
 }
 
-fn vertex(g : BufferGeometry, i : Int) -> math::Vector3 {
-  match g.get_attribute("position") {
-    Some(p) => p.get_vector3(i)
-    None => math::Vector3::zero()
+fn vec2_at(a : BufferAttribute, i : Int) -> math::Vector2 {
+  math::Vector2::new(a.get_x(i), if a.item_size > 1 { a.get_y(i) } else { 0.0 })
+}
+
+///| `checkGeometryIntersection` (r187 Mesh.js) for the triangle `a, b, c` of `g`: the
+///| ray `local` is in object space, `world` the object's (or instance's) world matrix.
+fn check_triangle(
+  self : Raycaster,
+  g : BufferGeometry,
+  pos : BufferAttribute,
+  side : materials::Side,
+  local : math::Ray,
+  world : math::Matrix4,
+  a : Int,
+  b : Int,
+  c : Int,
+) -> Option[(Double, math::Vector3, math::Vector3, Option[math::Vector2], Option[math::Vector3], Face, math::Vector3)] {
+  let va = pos.get_vector3(a)
+  let vb = pos.get_vector3(b)
+  let vc = pos.get_vector3(c)
+  // checkIntersection: a BackSide material is hit from behind, FrontSide culls back faces.
+  let t = match side {
+    BackSide => local.intersect_triangle(vc, vb, va, backface_culling=true)
+    DoubleSide => local.intersect_triangle(va, vb, vc, backface_culling=false)
+    FrontSide => local.intersect_triangle(va, vb, vc, backface_culling=true)
   }
+  let t = match t {
+    Some(t) => t
+    None => return None
+  }
+  let point = local.at(t)
+  let world_point = point.apply_matrix4(world)
+  let distance = self.ray.origin.distance_to(world_point)
+  if distance < self.near || distance > self.far || distance.is_nan() {
+    return None
+  }
+  // Triangle.getBarycoord (zero for a degenerate triangle, which intersect_triangle
+  // never hits).
+  let bary = math::triangle_barycoord(point, va, vb, vc).unwrap_or(math::Vector3::zero())
+  let uv = match g.get_attribute("uv") {
+    Some(u) =>
+    Some(
+      vec2_at(u, a).multiply_scalar(bary.x).add(vec2_at(u, b).multiply_scalar(bary.y)).add(vec2_at(u, c).multiply_scalar(bary.z)),
+    )
+    None => None
+  }
+  let normal = match g.get_attribute("normal") {
+    Some(n) => {
+      let v = math::Vector3::zero().add_scaled(n.get_vector3(a), bary.x).add_scaled(n.get_vector3(b), bary.y).add_scaled(n.get_vector3(c), bary.z)
+      Some(if v.dot(local.direction) > 0.0 { v.multiply_scalar(-1.0) } else { v })
+    }
+    None => None
+  }
+  let face = Face::{ a, b, c, normal: math::triangle_normal(va, vb, vc), material_index: 0 }
+  Some((distance, world_point, point, uv, normal, face, bary))
 }
 
-fn raycast_mesh(self : Raycaster, obj : Object3D, d : Drawable, out : Array[Intersection]) -> Unit {
+///| `Mesh.raycast` with `world` as the mesh's world matrix (an instance's for an
+///| `InstancedMesh`): bounding sphere in world space (from `near`, within `far - near`),
+///| bounding box in object space, then every triangle of the draw range.
+fn raycast_mesh(self : Raycaster, obj : Object3D, d : Drawable, world : math::Matrix4, instance_id : Option[Int], out : Array[Intersection]) -> Unit {
   let g = d.geometry
+  let pos = match g.get_attribute("position") {
+    Some(p) => p
+    None => return
+  }
   if g.bounding_sphere is None {
     g.compute_bounding_sphere()
   }
   if g.bounding_sphere is Some(s) {
-    let ws = s.apply_matrix4(obj.matrix_world)
-    if self.ray.intersect_sphere(ws) is None && !ws.contains_point(self.ray.origin) {
-      return
-    }
-  }
-  let inv = obj.matrix_world.invert()
-  let local = self.ray.apply_matrix4(inv)
-  let side = d.material.side
-  // Mesh.raycast: triangles inside the draw range only.
-  let (start, end) = g.draw_range_in(g.element_count())
-  let mut i = start
-  while i + 2 < end {
-    let f = i / 3
-    let (a, b, c) = match g.get_index() {
-      Some(idx) => (idx.get_index(i), idx.get_index(i + 1), idx.get_index(i + 2))
-      None => (i, i + 1, i + 2)
-    }
-    i += 3
-    let va = vertex(g, a)
-    let vb = vertex(g, b)
-    let vc = vertex(g, c)
-    let hit = match side {
-      BackSide => local.intersect_triangle(vc, vb, va, backface_culling=true)
-      DoubleSide => local.intersect_triangle(va, vb, vc, backface_culling=false)
-      FrontSide => local.intersect_triangle(va, vb, vc, backface_culling=true)
-    }
-    if hit is Some(t) {
-      let point = local.at(t).apply_matrix4(obj.matrix_world)
-      let distance = self.ray.origin.distance_to(point)
-      if distance >= self.near && distance <= self.far {
-        out.push(Intersection::{ distance, point, face_index: f, object: obj })
+    let ws = s.apply_matrix4(world)
+    let from_near = self.ray.recast(self.near)
+    if !ws.contains_point(from_near.origin) {
+      match from_near.intersect_sphere(ws) {
+        None => return
+        Some(hit) => {
+          let span = self.far - self.near
+          if from_near.origin.distance_to_squared(hit) > span * span {
+            return
+          }
+        }
       }
     }
   }
+  let local = self.ray.apply_matrix4(world.invert())
+  if g.bounding_box is Some(bb) && !local.intersects_box(bb) {
+    return
+  }
+  let side = d.material.side
+  let (start, end) = g.draw_range_in(g.element_count())
+  let idx = g.get_index()
+  let mut i = start
+  while i + 2 < end {
+    let (a, b, c) = match idx {
+      Some(ix) => (ix.get_index(i), ix.get_index(i + 1), ix.get_index(i + 2))
+      None => (i, i + 1, i + 2)
+    }
+    match check_triangle(self, g, pos, side, local, world, a, b, c) {
+      Some((distance, point, _, uv, normal, face, bary)) =>
+      out.push(Intersection::{
+        distance,
+        point,
+        face_index: i / 3,
+        object: obj,
+        uv,
+        normal,
+        face: Some(face),
+        barycoord: Some(bary),
+        instance_id,
+      })
+      None => ()
+    }
+    i += 3
+  }
 }
 
+///| `InstancedMesh.raycast`: the instances' bounding sphere, then every instance as a mesh
+///| with its own world matrix (hits carry `instance_id`).
+fn raycast_instanced(self : Raycaster, obj : Object3D, d : Drawable, inst : Instances, out : Array[Intersection]) -> Unit {
+  let sphere = match inst.bounding_sphere {
+    Some(s) => s
+    None => {
+      let s = inst.compute_bounding_sphere(d.geometry)
+      inst.bounding_sphere = Some(s)
+      s
+    }
+  }
+  if !self.ray.intersects_sphere(sphere.apply_matrix4(obj.matrix_world)) {
+    return
+  }
+  for id in 0..inst.count.min(inst.instance_matrix.count()) {
+    raycast_mesh(self, obj, d, obj.matrix_world.multiply(inst.get_matrix_at(id)), Some(id), out)
+  }
+}
+
+///| `Sprite.raycast`: the quad as `render` places it for the camera of the last
+///| `set_from_camera` (no camera: no hit), tested as two double-sided triangles; hits carry
+///| the quad's uv.
+fn raycast_sprite(self : Raycaster, obj : Object3D, d : Drawable, sp : SpriteProps, out : Array[Intersection]) -> Unit {
+  let cam_node = match self.camera {
+    Some(c) => c
+    None => return
+  }
+  let cam = match cam_node.camera() {
+    Some(c) => c
+    None => return
+  }
+  let mw = obj.matrix_world
+  let e = mw.elements()
+  let mut world_scale = math::Vector3::new(
+    math::Vector3::new(e[0], e[1], e[2]).length(),
+    math::Vector3::new(e[4], e[5], e[6]).length(),
+    math::Vector3::new(e[8], e[9], e[10]).length(),
+  )
+  let view_world = cam_node.matrix_world
+  let mv_position = math::Vector3::from_matrix_position(cam.matrix_world_inverse.multiply(mw))
+  if cam.kind is Perspective && !d.material.size_attenuation {
+    world_scale = world_scale.multiply_scalar(-mv_position.z)
+  }
+  let rotation = d.material.rotation
+  let (sin, cos) = (rotation.sin(), rotation.cos())
+  // transformVertex: camera-space corner, rotated, back to world space.
+  let corner = fn(x : Double, y : Double) -> math::Vector3 {
+    let ax = (x - sp.center.x + 0.5) * world_scale.x
+    let ay = (y - sp.center.y + 0.5) * world_scale.y
+    let (rx, ry) = if rotation != 0.0 { (cos * ax - sin * ay, sin * ax + cos * ay) } else { (ax, ay) }
+    math::Vector3::new(mv_position.x + rx, mv_position.y + ry, mv_position.z).apply_matrix4(view_world)
+  }
+  let va = corner(-0.5, -0.5)
+  let vc = corner(0.5, 0.5)
+  let mut vb = corner(0.5, -0.5)
+  let mut uvb = math::Vector2::new(1.0, 0.0)
+  let mut t = self.ray.intersect_triangle(va, vb, vc, backface_culling=false)
+  if t is None {
+    vb = corner(-0.5, 0.5)
+    uvb = math::Vector2::new(0.0, 1.0)
+    t = self.ray.intersect_triangle(va, vc, vb, backface_culling=false)
+  }
+  let t = match t {
+    Some(t) => t
+    None => return
+  }
+  let point = self.ray.at(t)
+  let distance = self.ray.origin.distance_to(point)
+  if distance < self.near || distance > self.far || distance.is_nan() {
+    return
+  }
+  // Triangle.getInterpolation(point, vA, vB, vC, uvA, uvB, uvC).
+  let uv = match math::triangle_barycoord(point, va, vb, vc) {
+    Some(bc) => uvb.multiply_scalar(bc.y).add(math::Vector2::new(1.0, 1.0).multiply_scalar(bc.z))
+    None => math::Vector2::zero()
+  }
+  out.push(Intersection::{
+    distance,
+    point,
+    face_index: -1,
+    object: obj,
+    uv: Some(uv),
+    normal: None,
+    face: None,
+    barycoord: None,
+    instance_id: None,
+  })
+}
+
+///| The object's own test (`object.raycast`).
+fn raycast_object(self : Raycaster, obj : Object3D, out : Array[Intersection]) -> Unit {
+  match obj.kind {
+    Mesh(d) => raycast_mesh(self, obj, d, obj.matrix_world, None, out)
+    InstancedMesh(d, inst) => raycast_instanced(self, obj, d, inst, out)
+    Sprite(d, sp) => raycast_sprite(self, obj, d, sp, out)
+    _ => ()
+  }
+}
+
+///| r187 `intersect`: the object when it shares a layer with the ray, then (recursive)
+///| its children whatever their parent's layers.
 fn collect(self : Raycaster, obj : Object3D, recursive : Bool, out : Array[Intersection]) -> Unit {
-  if layers_test(obj.layers, self.layers) && obj.kind is Mesh(d) {
-    raycast_mesh(self, obj, d, out)
+  if layers_test(obj.layers, self.layers) {
+    raycast_object(self, obj, out)
   }
   if recursive {
     for c in obj.children {
@@ -112,12 +320,8 @@ fn collect(self : Raycaster, obj : Object3D, recursive : Bool, out : Array[Inter
   }
 }
 
-///| `intersectObject(object, recursive)`: hits sorted nearest first.
-pub fn Raycaster::intersect_object(self : Raycaster, obj : Object3D, recursive~ : Bool = true) -> Array[Intersection] {
-  obj.update_world_matrix(true, true)
-  let out : Array[Intersection] = []
-  collect(self, obj, recursive, out)
-  // Insertion sort by distance (stable, small arrays).
+///| `Array.prototype.sort` by `distance` (stable).
+fn sort_by_distance(out : Array[Intersection]) -> Unit {
   let mut i = 1
   while i < out.length() {
     let mut j = i
@@ -127,6 +331,26 @@ pub fn Raycaster::intersect_object(self : Raycaster, obj : Object3D, recursive~ 
     }
     i += 1
   }
+}
+
+///| `intersectObject(object, recursive)`: hits sorted nearest first. World matrices are
+///| brought up to date first.
+pub fn Raycaster::intersect_object(self : Raycaster, obj : Object3D, recursive~ : Bool = true) -> Array[Intersection] {
+  obj.update_world_matrix(true, true)
+  let out : Array[Intersection] = []
+  collect(self, obj, recursive, out)
+  sort_by_distance(out)
+  out
+}
+
+///| `intersectObjects(objects, recursive)`: the hits of every object, sorted nearest first.
+pub fn Raycaster::intersect_objects(self : Raycaster, objects : Array[Object3D], recursive~ : Bool = true) -> Array[Intersection] {
+  let out : Array[Intersection] = []
+  for obj in objects {
+    obj.update_world_matrix(true, true)
+    collect(self, obj, recursive, out)
+  }
+  sort_by_distance(out)
   out
 }
 

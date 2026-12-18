@@ -8,6 +8,7 @@ import "threep_textures" as textures
 import "threep_materials" as materials
 import "threep_lights" as lights
 import "threep_renderer" as renderer
+import "threep_postprocessing" as postprocessing
 
 pub use math::Vector2
 pub use math::Vector3
@@ -66,6 +67,10 @@ pub use core::BufferGeometry
 pub use core::GeometryGroup
 pub use core::Raycaster
 pub use core::Intersection
+pub use core::Face
+pub use core::Sprite
+pub use core::SpriteProps
+pub use core::sprite_geometry
 pub use core::Clock
 pub use core::DEFAULT_UP
 pub use core::LightShadow
@@ -122,6 +127,7 @@ pub use materials::MeshPhongMaterial
 pub use materials::MeshStandardMaterial
 pub use materials::LineBasicMaterial
 pub use materials::PointsMaterial
+pub use materials::SpriteMaterial
 pub use materials::Side
 pub use materials::Blending
 pub use materials::ToneMapping
@@ -147,6 +153,19 @@ pub use renderer::WebGLRenderer
 pub use renderer::ShadowMapType
 pub use renderer::PMREMGenerator
 pub use renderer::ResourceCounts
+
+pub use postprocessing::Pass
+pub use postprocessing::EffectComposer
+pub use postprocessing::RenderPass
+pub use postprocessing::ShaderPass
+pub use postprocessing::OutputPass
+pub use postprocessing::UnrealBloomPass
+pub use postprocessing::FullScreenQuad
+pub use postprocessing::ShaderDef
+pub use postprocessing::copy_shader
+pub use postprocessing::luminosity_high_pass_shader
+pub use postprocessing::output_shader
+pub use postprocessing::fullscreen_triangle_geometry
 
 ///| Three.js revision whose behavior ThreeP follows.
 pub let REVISION : String = "187"

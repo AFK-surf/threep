@@ -1,6 +1,6 @@
 #!/bin/sh
 # The ThreeP gate, locally and in CI: format, check, unit tests (they render on the
-# real GPU device), the sixteen oracle scenes rendered by ThreeP and compared with
+# real GPU device), the eighteen oracle scenes rendered by ThreeP and compared with
 # Three.js r187 (tools/oracle/compare.py and its self-test), repository hygiene and
 # a clean worktree. Every step must exit 0 and, for pionc --json, report ok.
 #
@@ -26,8 +26,10 @@ fi
 step() { printf '\n== %s\n' "$1"; }
 
 # run_json <label> <require-tests> <pionc args...>: the command must exit 0 and print
-# one JSON object whose top-level "ok" is true; with require-tests=1 also "total" > 0
-# and "failed" == 0.
+# one JSON object whose top-level "ok" is true and whose package-graph "warnings" hold no
+# duplicated package (W_DUPLICATE_PACKAGE / W_STD_DUPLICATE: every copy is compiled and
+# linked, and their types do not mix); with require-tests=1 also "total" > 0 and
+# "failed" == 0.
 run_json() {
 	label=$1
 	tests=$2
@@ -54,6 +56,10 @@ if not isinstance(d, dict):
 else:
     if d.get("ok") is not True:
         problems.append("ok is not true")
+    for w in d.get("warnings") or []:
+        code = w.get("code") if isinstance(w, dict) else None
+        if code in ("W_DUPLICATE_PACKAGE", "W_STD_DUPLICATE"):
+            problems.append(f"{code} {w.get('package')!r}: {w.get('message', '')}")
     if tests:
         if not isinstance(d.get("total"), int) or d["total"] <= 0:
             problems.append(f"total {d.get('total')!r}")
