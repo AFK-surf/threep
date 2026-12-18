@@ -9,6 +9,7 @@ members = [
   "packages/lights",
   "packages/shaders",
   "packages/renderer",
+  "packages/postprocessing",
   "packages/threep",
   "packages/threep/consumer",
   "tools/oracle/scenes",
@@ -24,6 +25,7 @@ threep_geometries = { path = "packages/geometries" }
 threep_lights = { path = "packages/lights" }
 threep_shaders = { path = "packages/shaders" }
 threep_renderer = { path = "packages/renderer" }
+threep_postprocessing = { path = "packages/postprocessing" }
 oracle_scenes = { path = "tools/oracle/scenes" }
 threep = { path = "packages/threep" }
 

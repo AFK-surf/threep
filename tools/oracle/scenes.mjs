@@ -6,6 +6,10 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { HDRLoader } from 'three/examples/jsm/loaders/HDRLoader.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 
 export const SIZE = 512;
 
@@ -755,6 +759,104 @@ const scenes = {
 		quads.position.set(0.75, -0.75, 0);
 		scene.add(quads);
 		return { scene, camera: camera(45, 0, 0, 4.2), clear: 0x182028, toneMapping: THREE.NoToneMapping };
+	},
+
+	// EffectComposer: RenderPass (half-float target), UnrealBloomPass (high pass, five
+	// blur mips, composite) and OutputPass (ACES Filmic + sRGB).
+	'15_unreal_bloom': () => {
+		const scene = new THREE.Scene();
+		const box = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.9, 0.9), new THREE.MeshStandardMaterial({
+			color: 0x222222, emissive: 0xff6020, emissiveIntensity: 2.0, roughness: 0.6,
+		}));
+		box.position.set(-0.9, 0.25, 0);
+		box.rotation.set(0.4, 0.6, 0);
+		scene.add(box);
+		const sphere = new THREE.Mesh(new THREE.SphereGeometry(0.45, 48, 24), new THREE.MeshBasicMaterial({ color: 0x60c0ff }));
+		sphere.position.set(0.9, 0.25, 0);
+		scene.add(sphere);
+		const torus = new THREE.Mesh(new THREE.TorusGeometry(0.35, 0.1, 16, 48), new THREE.MeshStandardMaterial({ color: 0x6080a0, roughness: 0.4 }));
+		torus.position.set(0, -0.15, 0.4);
+		torus.rotation.set(1.1, 0, 0);
+		scene.add(torus);
+		const ground = new THREE.Mesh(new THREE.PlaneGeometry(4, 2), new THREE.MeshStandardMaterial({ color: 0x404850, roughness: 0.8 }));
+		ground.position.set(0, -0.65, 0);
+		ground.rotation.set(-Math.PI / 2, 0, 0);
+		scene.add(ground);
+		const dotGeo = new THREE.SphereGeometry(0.06, 16, 8);
+		const dotMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+		for (let i = 0; i < 3; i++) {
+			const dot = new THREE.Mesh(dotGeo, dotMat);
+			dot.position.set(-0.6 + i * 0.6, 1.05, -0.3);
+			scene.add(dot);
+		}
+		const dir = new THREE.DirectionalLight(0xffffff, 1.5);
+		dir.position.set(1, 2, 3);
+		scene.add(dir);
+		scene.add(new THREE.AmbientLight(0xffffff, 0.3));
+		const cam = camera(45, 0, 0.6, 4.5);
+		return {
+			scene, camera: cam, clear: 0x050608, toneMapping: THREE.ACESFilmicToneMapping,
+			render: (renderer) => {
+				const composer = new EffectComposer(renderer);
+				composer.addPass(new RenderPass(scene, cam));
+				composer.addPass(new UnrealBloomPass(new THREE.Vector2(SIZE, SIZE), 0.5, 0.1, 0.6));
+				composer.addPass(new OutputPass());
+				composer.render(0);
+			},
+		};
+	},
+
+	// Line, LineSegments (vertex colors), LineLoop and Sprites (map, rotation, opacity,
+	// sizeAttenuation off) mixed with a mesh: depth tests both ways and sprite sorting.
+	'16_lines_sprites': () => {
+		const scene = new THREE.Scene();
+		const box = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshNormalMaterial());
+		box.rotation.set(0.5, 0.7, 0);
+		scene.add(box);
+		const wave = [];
+		for (let i = 0; i < 64; i++) wave.push(-2 + i * 4 / 63, 0.9 * Math.sin(i * 0.3), 0.6 * Math.cos(i * 0.2));
+		const waveGeo = new THREE.BufferGeometry();
+		waveGeo.setAttribute('position', new THREE.Float32BufferAttribute(wave, 3));
+		scene.add(new THREE.Line(waveGeo, new THREE.LineBasicMaterial({ color: 0xffcc00 })));
+		const burst = [];
+		const burstColors = [];
+		for (let i = 0; i < 24; i++) {
+			const a = i * Math.PI / 12;
+			burst.push(0.15 * Math.cos(a), 0.15 * Math.sin(a), 0, 0.6 * Math.cos(a), 0.6 * Math.sin(a), 0.2);
+			burstColors.push(1, 1, 1, 0.2 + 0.8 * (i % 3) / 2, 0.9 - 0.03 * i, 0.3 + 0.025 * i);
+		}
+		const burstGeo = new THREE.BufferGeometry();
+		burstGeo.setAttribute('position', new THREE.Float32BufferAttribute(burst, 3));
+		burstGeo.setAttribute('color', new THREE.Float32BufferAttribute(burstColors, 3));
+		const segments = new THREE.LineSegments(burstGeo, new THREE.LineBasicMaterial({ vertexColors: true }));
+		segments.position.set(1.4, -0.8, 0);
+		scene.add(segments);
+		const ring = [];
+		for (let i = 0; i < 32; i++) ring.push(0.5 * Math.cos(i * Math.PI / 16), 0.5 * Math.sin(i * Math.PI / 16), 0);
+		const ringGeo = new THREE.BufferGeometry();
+		ringGeo.setAttribute('position', new THREE.Float32BufferAttribute(ring, 3));
+		const loop = new THREE.LineLoop(ringGeo, new THREE.LineBasicMaterial({ color: 0xff4080 }));
+		loop.position.set(-1.4, -0.8, 0.3);
+		loop.rotation.set(0.6, 0, 0);
+		scene.add(loop);
+		const textured = new THREE.Sprite(new THREE.SpriteMaterial({ map: dataTexture(emissivePixel, THREE.SRGBColorSpace) }));
+		textured.position.set(-1.2, 0.8, 0.5);
+		textured.scale.set(0.8, 0.8, 1);
+		scene.add(textured);
+		const front = new THREE.Sprite(new THREE.SpriteMaterial({ color: 0xff8040, opacity: 0.6, rotation: 0.5 }));
+		front.position.set(0.3, 0.2, 0.8);
+		front.scale.set(0.9, 0.5, 1);
+		scene.add(front);
+		const behind = new THREE.Sprite(new THREE.SpriteMaterial({ color: 0x80ff80 }));
+		behind.position.set(0.2, -0.1, -1.0);
+		behind.scale.set(1.2, 1.2, 1);
+		scene.add(behind);
+		const fixed = new THREE.Sprite(new THREE.SpriteMaterial({ color: 0x8080ff, sizeAttenuation: false }));
+		fixed.position.set(1.4, 0.9, 0);
+		fixed.scale.set(0.06, 0.06, 1);
+		fixed.center.set(0, 0);
+		scene.add(fixed);
+		return { scene, camera: camera(45, 0, 0.5, 5), clear: 0x101418, toneMapping: THREE.NoToneMapping };
 	},
 };
 

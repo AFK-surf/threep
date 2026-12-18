@@ -1,0 +1,820 @@
+///| r187 `RenderPass`, `ShaderPass`, `OutputPass` and `UnrealBloomPass`.
+
+import "threep_math" as math
+import "threep_core" as core
+import "threep_textures" as textures
+import "threep_materials" as materials
+import "threep_renderer" as renderer
+
+fn set_texture(uniforms : Map[String, materials::Uniform], name : String, t : textures::Texture) -> Unit {
+  match uniforms.get(name) {
+    Some(u) => u.set(materials::UniformValue::Texture(Some(t)))
+    None => uniforms.set(name, materials::Uniform::new(materials::UniformValue::Texture(Some(t))))
+  }
+}
+
+fn set_value(uniforms : Map[String, materials::Uniform], name : String, v : materials::UniformValue) -> Unit {
+  match uniforms.get(name) {
+    Some(u) => u.set(v)
+    None => uniforms.set(name, materials::Uniform::new(v))
+  }
+}
+
+fn shader_material(def : ShaderDef, uniforms : Map[String, materials::Uniform], raw~ : Bool = false) -> materials::Material {
+  let m = if raw {
+    materials::RawShaderMaterial::new(vertex_shader=def.vertex_shader, fragment_shader=def.fragment_shader, uniforms~, defines=def.define_map())
+  } else {
+    materials::ShaderMaterial::new(vertex_shader=def.vertex_shader, fragment_shader=def.fragment_shader, uniforms~, defines=def.define_map())
+  }
+  m.name = def.name
+  m
+}
+
+// ---- RenderPass ----
+
+///| `RenderPass(scene, camera, overrideMaterial, clearColor, clearAlpha)`: renders the scene
+///| into the read buffer (or the screen when last), clearing it first (`clear`).
+pub struct RenderPass {
+  mut scene : core::Object3D
+  mut camera : core::Object3D
+  mut override_material : Option[materials::Material]
+  mut clear_color : Option[math::Color]
+  mut clear_alpha : Option[Double]
+  mut enabled : Bool
+  mut needs_swap : Bool
+  mut clear : Bool
+  ///| Clears the depth of the current target before rendering (`clearDepth`).
+  mut clear_depth : Bool
+  mut render_to_screen : Bool
+}
+
+///| `new RenderPass(scene, camera, overrideMaterial, clearColor, clearAlpha)`.
+pub fn RenderPass::new(
+  scene : core::Object3D,
+  camera : core::Object3D,
+  override_material? : materials::Material,
+  clear_color? : math::Color,
+  clear_alpha? : Double,
+) -> RenderPass {
+  RenderPass::{
+    scene,
+    camera,
+    override_material,
+    clear_color,
+    clear_alpha,
+    enabled: true,
+    needs_swap: false,
+    clear: true,
+    clear_depth: false,
+    render_to_screen: false,
+  }
+}
+
+fn RenderPass::swap_override(self : RenderPass, m : Option[materials::Material]) -> Option[materials::Material] {
+  match self.scene.scene_props() {
+    Some(sp) => {
+      let old = sp.override_material
+      sp.override_material = m
+      old
+    }
+    None => None
+  }
+}
+
+impl Pass for RenderPass {
+  fn render(
+    self : RenderPass,
+    renderer : renderer::WebGLRenderer,
+    write_buffer : textures::RenderTarget,
+    read_buffer : textures::RenderTarget,
+    delta_time : Double,
+    mask_active : Bool,
+  ) -> Result[Unit, String] {
+    let _ = (write_buffer, delta_time, mask_active)
+    let r = renderer
+    let old_auto_clear = r.auto_clear
+    r.auto_clear = false
+    let old_override = if self.override_material is Some(_) { Some(self.swap_override(self.override_material)) } else { None }
+    let old_clear_color = r.clear_color
+    let old_clear_alpha = r.clear_alpha
+    if self.clear_color is Some(c) {
+      r.set_clear_color(c, alpha=r.clear_alpha)
+    }
+    if self.clear_alpha is Some(a) {
+      r.set_clear_alpha(a)
+    }
+    let mut result : Result[Unit, String] = Ok(())
+    if self.clear_depth {
+      result = r.clear_depth_buffer()
+    }
+    if result is Ok(_) {
+      if self.render_to_screen {
+        r.set_render_target()
+      } else {
+        r.set_render_target(target=read_buffer)
+      }
+      if self.clear {
+        result = r.clear(color=r.auto_clear_color, depth=r.auto_clear_depth)
+      }
+    }
+    if result is Ok(_) {
+      result = r.render(self.scene, self.camera)
+    }
+    // Restore (setClearColor( oldColor ) takes alpha 1, as in r187).
+    if self.clear_color is Some(_) {
+      r.set_clear_color(old_clear_color)
+    }
+    if self.clear_alpha is Some(_) {
+      r.set_clear_alpha(old_clear_alpha)
+    }
+    if old_override is Some(m) {
+      let _ = self.swap_override(m)
+    }
+    r.auto_clear = old_auto_clear
+    result
+  }
+
+  fn set_size(self : RenderPass, width : Int, height : Int) -> Unit {
+    let _ = (self, width, height)
+  }
+
+  fn is_enabled(self : RenderPass) -> Bool {
+    self.enabled
+  }
+
+  fn swaps_buffers(self : RenderPass) -> Bool {
+    self.needs_swap
+  }
+
+  fn set_render_to_screen(self : RenderPass, on : Bool) -> Unit {
+    self.render_to_screen = on
+  }
+
+  fn compile(
+    self : RenderPass,
+    renderer : renderer::WebGLRenderer,
+    write_buffer : textures::RenderTarget,
+    read_buffer : textures::RenderTarget,
+  ) -> Result[Unit, String] {
+    let _ = write_buffer
+    let old_override = if self.override_material is Some(_) { Some(self.swap_override(self.override_material)) } else { None }
+    if self.render_to_screen {
+      renderer.set_render_target()
+    } else {
+      renderer.set_render_target(target=read_buffer)
+    }
+    let result = renderer.compile(self.scene, self.camera)
+    if old_override is Some(m) {
+      let _ = self.swap_override(m)
+    }
+    result
+  }
+
+  fn dispose(self : RenderPass, renderer : renderer::WebGLRenderer) -> Unit {
+    let _ = (self, renderer)
+  }
+}
+
+// ---- ShaderPass ----
+
+///| `ShaderPass(shader, textureID)`: draws a full-screen quad with the shader, its
+///| `texture_id` uniform reading the read buffer, into the write buffer (or the screen).
+pub struct ShaderPass {
+  ///| `pass.uniforms`: the material's uniform cells.
+  uniforms : Map[String, materials::Uniform]
+  mut material : materials::Material
+  texture_id : String
+  fs_quad : FullScreenQuad
+  mut enabled : Bool
+  mut needs_swap : Bool
+  mut clear : Bool
+  mut render_to_screen : Bool
+}
+
+///| `new ShaderPass(shader, textureID)`: a `ShaderMaterial` with cloned uniforms.
+pub fn ShaderPass::new(shader : ShaderDef, texture_id~ : String = "tDiffuse") -> ShaderPass {
+  let uniforms = shader.uniform_cells()
+  ShaderPass::from_material(shader_material(shader, uniforms), texture_id~)
+}
+
+///| `new ShaderPass(shaderMaterial, textureID)`: uses the material and its uniforms as they are.
+pub fn ShaderPass::from_material(material : materials::Material, texture_id~ : String = "tDiffuse") -> ShaderPass {
+  let uniforms = match material.shader {
+    Some(s) => s.uniforms
+    None => Map::new()
+  }
+  ShaderPass::{
+    uniforms,
+    material,
+    texture_id,
+    fs_quad: FullScreenQuad::new(material),
+    enabled: true,
+    needs_swap: true,
+    clear: false,
+    render_to_screen: false,
+  }
+}
+
+impl Pass for ShaderPass {
+  fn render(
+    self : ShaderPass,
+    renderer : renderer::WebGLRenderer,
+    write_buffer : textures::RenderTarget,
+    read_buffer : textures::RenderTarget,
+    delta_time : Double,
+    mask_active : Bool,
+  ) -> Result[Unit, String] {
+    let _ = (delta_time, mask_active)
+    if self.uniforms.contains(self.texture_id) {
+      set_texture(self.uniforms, self.texture_id, read_buffer.texture)
+    }
+    self.fs_quad.set_material(self.material)
+    if self.render_to_screen {
+      renderer.set_render_target()
+    } else {
+      renderer.set_render_target(target=write_buffer)
+      if self.clear {
+        renderer.clear(color=renderer.auto_clear_color, depth=renderer.auto_clear_depth)?
+      }
+    }
+    self.fs_quad.render(renderer)
+  }
+
+  fn set_size(self : ShaderPass, width : Int, height : Int) -> Unit {
+    let _ = (self, width, height)
+  }
+
+  fn is_enabled(self : ShaderPass) -> Bool {
+    self.enabled
+  }
+
+  fn swaps_buffers(self : ShaderPass) -> Bool {
+    self.needs_swap
+  }
+
+  fn set_render_to_screen(self : ShaderPass, on : Bool) -> Unit {
+    self.render_to_screen = on
+  }
+
+  fn compile(
+    self : ShaderPass,
+    renderer : renderer::WebGLRenderer,
+    write_buffer : textures::RenderTarget,
+    read_buffer : textures::RenderTarget,
+  ) -> Result[Unit, String] {
+    if self.uniforms.contains(self.texture_id) {
+      set_texture(self.uniforms, self.texture_id, read_buffer.texture)
+    }
+    self.fs_quad.set_material(self.material)
+    if self.render_to_screen {
+      renderer.set_render_target()
+    } else {
+      renderer.set_render_target(target=write_buffer)
+    }
+    self.fs_quad.compile(renderer)
+  }
+
+  fn dispose(self : ShaderPass, renderer : renderer::WebGLRenderer) -> Unit {
+    let _ = (self, renderer)
+  }
+}
+
+// ---- OutputPass ----
+
+///| `OutputPass`: tone mapping (`renderer.tone_mapping`, `tone_mapping_exposure`) and the
+///| output transfer (`renderer.output_color_space`) applied to the read buffer, normally
+///| the last pass.
+pub struct OutputPass {
+  uniforms : Map[String, materials::Uniform]
+  material : materials::Material
+  fs_quad : FullScreenQuad
+  priv mut output_color_space : Option[math::ColorSpace]
+  priv mut tone_mapping : Option[materials::ToneMapping]
+  mut enabled : Bool
+  mut needs_swap : Bool
+  mut clear : Bool
+  mut render_to_screen : Bool
+}
+
+///| `new OutputPass()`.
+pub fn OutputPass::new() -> OutputPass {
+  let def = output_shader()
+  let uniforms = def.uniform_cells()
+  let material = shader_material(def, uniforms, raw=true)
+  OutputPass::{
+    uniforms,
+    material,
+    fs_quad: FullScreenQuad::new(material),
+    output_color_space: None,
+    tone_mapping: None,
+    enabled: true,
+    needs_swap: true,
+    clear: false,
+    render_to_screen: false,
+  }
+}
+
+fn tone_mapping_define(t : materials::ToneMapping) -> String {
+  match t {
+    NoToneMapping => ""
+    LinearToneMapping => "LINEAR_TONE_MAPPING"
+    ReinhardToneMapping => "REINHARD_TONE_MAPPING"
+    CineonToneMapping => "CINEON_TONE_MAPPING"
+    ACESFilmicToneMapping => "ACES_FILMIC_TONE_MAPPING"
+    AgXToneMapping => "AGX_TONE_MAPPING"
+    NeutralToneMapping => "NEUTRAL_TONE_MAPPING"
+  }
+}
+
+///| Uniforms and, when the renderer's output settings changed, the defines (r187
+///| `OutputPass.render` before it draws).
+fn OutputPass::prepare(self : OutputPass, r : renderer::WebGLRenderer, read_buffer : textures::RenderTarget) -> Unit {
+  set_texture(self.uniforms, "tDiffuse", read_buffer.texture)
+  set_value(self.uniforms, "toneMappingExposure", materials::UniformValue::Float(r.tone_mapping_exposure))
+  let cs_changed = match self.output_color_space {
+    Some(c) => !c.eq(r.output_color_space)
+    None => true
+  }
+  let tm_changed = match self.tone_mapping {
+    Some(t) => t.to_int() != r.tone_mapping.to_int()
+    None => true
+  }
+  if cs_changed || tm_changed {
+    self.output_color_space = Some(r.output_color_space)
+    self.tone_mapping = Some(r.tone_mapping)
+    match self.material.shader {
+      Some(src) => {
+        for k in src.defines.keys() {
+          src.defines.remove(k)
+        }
+        if r.output_color_space.eq(.SRGB) {
+          src.defines.set("SRGB_TRANSFER", "")
+        }
+        let tm = tone_mapping_define(r.tone_mapping)
+        if tm != "" {
+          src.defines.set(tm, "")
+        }
+      }
+      None => ()
+    }
+    self.material.needs_update()
+  }
+}
+
+impl Pass for OutputPass {
+  fn render(
+    self : OutputPass,
+    renderer : renderer::WebGLRenderer,
+    write_buffer : textures::RenderTarget,
+    read_buffer : textures::RenderTarget,
+    delta_time : Double,
+    mask_active : Bool,
+  ) -> Result[Unit, String] {
+    let _ = (delta_time, mask_active)
+    self.prepare(renderer, read_buffer)
+    if self.render_to_screen {
+      renderer.set_render_target()
+    } else {
+      renderer.set_render_target(target=write_buffer)
+      if self.clear {
+        renderer.clear(color=renderer.auto_clear_color, depth=renderer.auto_clear_depth)?
+      }
+    }
+    self.fs_quad.render(renderer)
+  }
+
+  fn set_size(self : OutputPass, width : Int, height : Int) -> Unit {
+    let _ = (self, width, height)
+  }
+
+  fn is_enabled(self : OutputPass) -> Bool {
+    self.enabled
+  }
+
+  fn swaps_buffers(self : OutputPass) -> Bool {
+    self.needs_swap
+  }
+
+  fn set_render_to_screen(self : OutputPass, on : Bool) -> Unit {
+    self.render_to_screen = on
+  }
+
+  fn compile(
+    self : OutputPass,
+    renderer : renderer::WebGLRenderer,
+    write_buffer : textures::RenderTarget,
+    read_buffer : textures::RenderTarget,
+  ) -> Result[Unit, String] {
+    self.prepare(renderer, read_buffer)
+    if self.render_to_screen {
+      renderer.set_render_target()
+    } else {
+      renderer.set_render_target(target=write_buffer)
+    }
+    self.fs_quad.compile(renderer)
+  }
+
+  fn dispose(self : OutputPass, renderer : renderer::WebGLRenderer) -> Unit {
+    let _ = (self, renderer)
+  }
+}
+
+// ---- UnrealBloomPass ----
+
+///| `Math.round` (halves up).
+fn js_round(v : Double) -> Int {
+  (v + 0.5).floor().to_int()
+}
+
+///| r187 `UnrealBloomPass`: the bright parts of the read buffer (`LuminosityHighPassShader`
+///| over `threshold`) blurred at five half-resolution mip levels by separable Gaussian
+///| kernels (`kernelSizeArray = [6, 10, 14, 18, 22]`, adjacent taps merged into bilinear
+///| fetches), combined with `bloomFactors` / `bloomTintColors` / `radius`, and added to the
+///| read buffer in place (`needs_swap = false`).
+pub struct UnrealBloomPass {
+  mut strength : Double
+  ///| Bloom radius in `[0, 1]`.
+  mut radius : Double
+  ///| Luminance threshold.
+  mut threshold : Double
+  resolution : math::Vector2
+  mut clear_color : math::Color
+  ///| `bloomTintColors` (one per mip).
+  mut bloom_tint_colors : Array[math::Vector3]
+  render_target_bright : textures::RenderTarget
+  render_targets_horizontal : Array[textures::RenderTarget]
+  render_targets_vertical : Array[textures::RenderTarget]
+  n_mips : Int
+  high_pass_uniforms : Map[String, materials::Uniform]
+  material_high_pass_filter : materials::Material
+  separable_blur_materials : Array[materials::Material]
+  composite_material : materials::Material
+  copy_uniforms : Map[String, materials::Uniform]
+  blend_material : materials::Material
+  basic : materials::Material
+  fs_quad : FullScreenQuad
+  mut enabled : Bool
+  mut needs_swap : Bool
+  mut clear : Bool
+  mut render_to_screen : Bool
+}
+
+fn bloom_target(w : Int, h : Int, name : String) -> textures::RenderTarget {
+  let rt = textures::RenderTarget::new(w, h, depth_buffer=false, data_type=textures::DataType::HalfFloatType)
+  rt.texture.name = name
+  rt.texture.generate_mipmaps = false
+  rt
+}
+
+let BLUR_VERTEX : String =
+#|
+#|
+#|				varying vec2 vUv;
+#|
+#|				void main() {
+#|
+#|					vUv = uv;
+#|					gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+#|
+#|				}
+
+let BLUR_FRAGMENT : String =
+#|
+#|
+#|				#include <common>
+#|
+#|				varying vec2 vUv;
+#|
+#|				uniform sampler2D colorTexture;
+#|				uniform vec2 invSize;
+#|				uniform vec2 direction;
+#|				uniform float centerWeight;
+#|				uniform float gaussianOffsets[KERNEL_PAIRS];
+#|				uniform float gaussianWeights[KERNEL_PAIRS];
+#|
+#|				void main() {
+#|
+#|					vec3 diffuseSum = texture2D( colorTexture, vUv ).rgb * centerWeight;
+#|
+#|					for ( int i = 0; i < KERNEL_PAIRS; i ++ ) {
+#|
+#|						vec2 uvOffset = direction * invSize * gaussianOffsets[ i ];
+#|						vec3 sample1 = texture2D( colorTexture, vUv + uvOffset ).rgb;
+#|						vec3 sample2 = texture2D( colorTexture, vUv - uvOffset ).rgb;
+#|						diffuseSum += ( sample1 + sample2 ) * gaussianWeights[ i ];
+#|
+#|					}
+#|
+#|					gl_FragColor = vec4( diffuseSum, 1.0 );
+#|
+#|				}
+
+let COMPOSITE_FRAGMENT : String =
+#|
+#|
+#|				varying vec2 vUv;
+#|
+#|				uniform sampler2D blurTexture1;
+#|				uniform sampler2D blurTexture2;
+#|				uniform sampler2D blurTexture3;
+#|				uniform sampler2D blurTexture4;
+#|				uniform sampler2D blurTexture5;
+#|				uniform float bloomStrength;
+#|				uniform float bloomRadius;
+#|				uniform float bloomFactors[NUM_MIPS];
+#|				uniform vec3 bloomTintColors[NUM_MIPS];
+#|
+#|				float lerpBloomFactor( const in float factor ) {
+#|
+#|					float mirrorFactor = 1.2 - factor;
+#|					return mix( factor, mirrorFactor, bloomRadius );
+#|
+#|				}
+#|
+#|				void main() {
+#|
+#|					// 3.0 for backwards compatibility with previous alpha-based intensity
+#|					vec3 bloom = 3.0 * bloomStrength * (
+#|						lerpBloomFactor( bloomFactors[ 0 ] ) * bloomTintColors[ 0 ] * texture2D( blurTexture1, vUv ).rgb +
+#|						lerpBloomFactor( bloomFactors[ 1 ] ) * bloomTintColors[ 1 ] * texture2D( blurTexture2, vUv ).rgb +
+#|						lerpBloomFactor( bloomFactors[ 2 ] ) * bloomTintColors[ 2 ] * texture2D( blurTexture3, vUv ).rgb +
+#|						lerpBloomFactor( bloomFactors[ 3 ] ) * bloomTintColors[ 3 ] * texture2D( blurTexture4, vUv ).rgb +
+#|						lerpBloomFactor( bloomFactors[ 4 ] ) * bloomTintColors[ 4 ] * texture2D( blurTexture5, vUv ).rgb
+#|					);
+#|
+#|					float bloomAlpha = max( bloom.r, max( bloom.g, bloom.b ) );
+#|					gl_FragColor = vec4( bloom, bloomAlpha );
+#|
+#|				}
+
+///| `_getSeparableBlurMaterial(kernelRadius)`: Gaussian coefficients with sigma =
+///| kernelRadius / 3, adjacent taps merged into one bilinear fetch each.
+pub fn separable_blur_material(kernel_radius : Int) -> materials::Material {
+  let coefficients : Array[Double] = []
+  let sigma = kernel_radius.to_double() / 3.0
+  for i in 0..kernel_radius {
+    let x = i.to_double()
+    coefficients.push(0.39894 * (-0.5 * x * x / (sigma * sigma)).exp() / sigma)
+  }
+  let offsets : Array[Double] = []
+  let weights : Array[Double] = []
+  let mut i = 1
+  while i < kernel_radius {
+    let wa = coefficients[i]
+    let wb = if i + 1 < kernel_radius { coefficients[i + 1] } else { 0.0 }
+    let w = wa + wb
+    offsets.push((i.to_double() * wa + (i + 1).to_double() * wb) / w)
+    weights.push(w)
+    i += 2
+  }
+  let uniforms : Map[String, materials::Uniform] = Map::new()
+  uniforms.set("colorTexture", materials::Uniform::new(materials::UniformValue::Texture(None)))
+  uniforms.set("invSize", materials::Uniform::new(materials::UniformValue::Vec2(math::Vector2::new(0.5, 0.5))))
+  uniforms.set("direction", materials::Uniform::new(materials::UniformValue::Vec2(math::Vector2::new(0.5, 0.5))))
+  uniforms.set("centerWeight", materials::Uniform::new(materials::UniformValue::Float(coefficients[0])))
+  uniforms.set("gaussianOffsets", materials::Uniform::new(materials::UniformValue::FloatArray(offsets)))
+  uniforms.set("gaussianWeights", materials::Uniform::new(materials::UniformValue::FloatArray(weights)))
+  let defines : Map[String, String] = Map::new()
+  defines.set("KERNEL_PAIRS", offsets.length().to_string())
+  materials::ShaderMaterial::new(vertex_shader=BLUR_VERTEX, fragment_shader=BLUR_FRAGMENT, uniforms~, defines~)
+}
+
+fn composite_material(n_mips : Int) -> materials::Material {
+  let uniforms : Map[String, materials::Uniform] = Map::new()
+  for k in 1..6 {
+    uniforms.set("blurTexture\{k}", materials::Uniform::new(materials::UniformValue::Texture(None)))
+  }
+  uniforms.set("bloomStrength", materials::Uniform::new(materials::UniformValue::Float(1.0)))
+  uniforms.set("bloomFactors", materials::Uniform::new(materials::UniformValue::FloatArray([])))
+  uniforms.set("bloomTintColors", materials::Uniform::new(materials::UniformValue::Vec3Array([])))
+  uniforms.set("bloomRadius", materials::Uniform::new(materials::UniformValue::Float(0.0)))
+  let defines : Map[String, String] = Map::new()
+  defines.set("NUM_MIPS", n_mips.to_string())
+  materials::ShaderMaterial::new(vertex_shader=BLUR_VERTEX, fragment_shader=COMPOSITE_FRAGMENT, uniforms~, defines~)
+}
+
+///| `UnrealBloomPass.BlurDirectionX` / `BlurDirectionY`.
+pub let BLUR_DIRECTION_X : math::Vector2 = math::Vector2::{ x: 1.0, y: 0.0 }
+
+///|
+pub let BLUR_DIRECTION_Y : math::Vector2 = math::Vector2::{ x: 0.0, y: 1.0 }
+
+///| `new UnrealBloomPass(resolution, strength, radius, threshold)`.
+pub fn UnrealBloomPass::new(
+  resolution : math::Vector2,
+  strength~ : Double = 1.0,
+  radius~ : Double,
+  threshold~ : Double,
+) -> UnrealBloomPass {
+  let n_mips = 5
+  let mut resx = js_round(resolution.x / 2.0)
+  let mut resy = js_round(resolution.y / 2.0)
+  let bright = bloom_target(resx, resy, "UnrealBloomPass.bright")
+  let horizontal : Array[textures::RenderTarget] = []
+  let vertical : Array[textures::RenderTarget] = []
+  for i in 0..n_mips {
+    horizontal.push(bloom_target(resx, resy, "UnrealBloomPass.h\{i}"))
+    vertical.push(bloom_target(resx, resy, "UnrealBloomPass.v\{i}"))
+    resx = js_round(resx.to_double() / 2.0)
+    resy = js_round(resy.to_double() / 2.0)
+  }
+  let hp = luminosity_high_pass_shader()
+  let high_pass_uniforms = hp.uniform_cells()
+  set_value(high_pass_uniforms, "luminosityThreshold", materials::UniformValue::Float(threshold))
+  set_value(high_pass_uniforms, "smoothWidth", materials::UniformValue::Float(0.01))
+  let material_high_pass_filter = shader_material(hp, high_pass_uniforms)
+  // These sizes account for the bilinear coefficient merge (three.js#31528).
+  let kernel_size_array = [6, 10, 14, 18, 22]
+  let blurs : Array[materials::Material] = []
+  resx = js_round(resolution.x / 2.0)
+  resy = js_round(resolution.y / 2.0)
+  for i in 0..n_mips {
+    let m = separable_blur_material(kernel_size_array[i])
+    m.set_uniform("invSize", materials::UniformValue::Vec2(math::Vector2::new(1.0 / resx.to_double(), 1.0 / resy.to_double())))
+    blurs.push(m)
+    resx = js_round(resx.to_double() / 2.0)
+    resy = js_round(resy.to_double() / 2.0)
+  }
+  let composite = composite_material(n_mips)
+  for k in 0..5 {
+    composite.set_uniform("blurTexture\{k + 1}", materials::UniformValue::Texture(Some(vertical[k].texture)))
+  }
+  composite.set_uniform("bloomStrength", materials::UniformValue::Float(strength))
+  composite.set_uniform("bloomRadius", materials::UniformValue::Float(0.1))
+  composite.set_uniform("bloomFactors", materials::UniformValue::FloatArray([1.0, 0.8, 0.6, 0.4, 0.2]))
+  let tints = [
+    math::Vector3::new(1.0, 1.0, 1.0),
+    math::Vector3::new(1.0, 1.0, 1.0),
+    math::Vector3::new(1.0, 1.0, 1.0),
+    math::Vector3::new(1.0, 1.0, 1.0),
+    math::Vector3::new(1.0, 1.0, 1.0),
+  ]
+  composite.set_uniform("bloomTintColors", materials::UniformValue::Vec3Array(tints))
+  let copy = copy_shader()
+  let copy_uniforms = copy.uniform_cells()
+  let blend = materials::ShaderMaterial::new(
+    vertex_shader=copy.vertex_shader,
+    fragment_shader=copy.fragment_shader,
+    uniforms=copy_uniforms,
+    blending=.AdditiveBlending,
+    depth_test=false,
+    depth_write=false,
+    transparent=true,
+  )
+  blend.premultiplied_alpha = true
+  UnrealBloomPass::{
+    strength,
+    radius,
+    threshold,
+    resolution,
+    clear_color: math::Color::new(0.0, 0.0, 0.0),
+    bloom_tint_colors: tints,
+    render_target_bright: bright,
+    render_targets_horizontal: horizontal,
+    render_targets_vertical: vertical,
+    n_mips,
+    high_pass_uniforms,
+    material_high_pass_filter,
+    separable_blur_materials: blurs,
+    composite_material: composite,
+    copy_uniforms,
+    blend_material: blend,
+    basic: materials::MeshBasicMaterial::new(),
+    fs_quad: FullScreenQuad::new(material_high_pass_filter),
+    enabled: true,
+    needs_swap: false,
+    clear: false,
+    render_to_screen: false,
+  }
+}
+
+///| One draw of the bloom chain: the material, what its sampler reads and where it draws.
+struct BloomStep {
+  material : materials::Material
+  target : Option[textures::RenderTarget]
+  ///| Clears the target first (`renderer.clear()`).
+  clear : Bool
+}
+
+///| The draws of `render` in order (`apply` draws or compiles one), each material's
+///| uniforms set as `render` sets them just before that draw.
+fn UnrealBloomPass::steps(self : UnrealBloomPass, read_buffer : textures::RenderTarget, apply : (BloomStep) -> Result[Unit, String]) -> Result[Unit, String] {
+  if self.render_to_screen {
+    self.basic.map = Some(read_buffer.texture)
+    apply(BloomStep::{ material: self.basic, target: None, clear: true })?
+  }
+  // 1. Extract bright areas.
+  set_texture(self.high_pass_uniforms, "tDiffuse", read_buffer.texture)
+  set_value(self.high_pass_uniforms, "luminosityThreshold", materials::UniformValue::Float(self.threshold))
+  apply(BloomStep::{ material: self.material_high_pass_filter, target: Some(self.render_target_bright), clear: true })?
+  // 2. Blur all the mips progressively.
+  let mut input = self.render_target_bright
+  for i in 0..self.n_mips {
+    let m = self.separable_blur_materials[i]
+    m.set_uniform("colorTexture", materials::UniformValue::Texture(Some(input.texture)))
+    m.set_uniform("direction", materials::UniformValue::Vec2(BLUR_DIRECTION_X))
+    apply(BloomStep::{ material: m, target: Some(self.render_targets_horizontal[i]), clear: true })?
+    m.set_uniform("colorTexture", materials::UniformValue::Texture(Some(self.render_targets_horizontal[i].texture)))
+    m.set_uniform("direction", materials::UniformValue::Vec2(BLUR_DIRECTION_Y))
+    apply(BloomStep::{ material: m, target: Some(self.render_targets_vertical[i]), clear: true })?
+    input = self.render_targets_vertical[i]
+  }
+  // Composite all the mips.
+  self.composite_material.set_uniform("bloomStrength", materials::UniformValue::Float(self.strength))
+  self.composite_material.set_uniform("bloomRadius", materials::UniformValue::Float(self.radius))
+  self.composite_material.set_uniform("bloomTintColors", materials::UniformValue::Vec3Array(self.bloom_tint_colors))
+  apply(BloomStep::{ material: self.composite_material, target: Some(self.render_targets_horizontal[0]), clear: true })?
+  // Blend it additively over the input texture.
+  set_texture(self.copy_uniforms, "tDiffuse", self.render_targets_horizontal[0].texture)
+  apply(BloomStep::{ material: self.blend_material, target: if self.render_to_screen { None } else { Some(read_buffer) }, clear: false })
+}
+
+impl Pass for UnrealBloomPass {
+  fn render(
+    self : UnrealBloomPass,
+    renderer : renderer::WebGLRenderer,
+    write_buffer : textures::RenderTarget,
+    read_buffer : textures::RenderTarget,
+    delta_time : Double,
+    mask_active : Bool,
+  ) -> Result[Unit, String] {
+    let _ = (write_buffer, delta_time, mask_active)
+    let r = renderer
+    let old_clear_color = r.clear_color
+    let old_clear_alpha = r.clear_alpha
+    let old_auto_clear = r.auto_clear
+    r.auto_clear = false
+    r.set_clear_color(self.clear_color, alpha=0.0)
+    let result = self.steps(read_buffer, fn(st) {
+      match st.target {
+        Some(t) => r.set_render_target(target=t)
+        None => r.set_render_target()
+      }
+      if st.clear {
+        r.clear()?
+      }
+      self.fs_quad.set_material(st.material)
+      self.fs_quad.render(r)
+    })
+    // Restore renderer settings.
+    r.set_clear_color(old_clear_color, alpha=old_clear_alpha)
+    r.auto_clear = old_auto_clear
+    result
+  }
+
+  fn set_size(self : UnrealBloomPass, width : Int, height : Int) -> Unit {
+    let mut resx = js_round(width.to_double() / 2.0)
+    let mut resy = js_round(height.to_double() / 2.0)
+    self.render_target_bright.set_size(resx, resy)
+    for i in 0..self.n_mips {
+      self.render_targets_horizontal[i].set_size(resx, resy)
+      self.render_targets_vertical[i].set_size(resx, resy)
+      self.separable_blur_materials[i].set_uniform(
+        "invSize",
+        materials::UniformValue::Vec2(math::Vector2::new(1.0 / resx.to_double(), 1.0 / resy.to_double())),
+      )
+      resx = js_round(resx.to_double() / 2.0)
+      resy = js_round(resy.to_double() / 2.0)
+    }
+  }
+
+  fn is_enabled(self : UnrealBloomPass) -> Bool {
+    self.enabled
+  }
+
+  fn swaps_buffers(self : UnrealBloomPass) -> Bool {
+    self.needs_swap
+  }
+
+  fn set_render_to_screen(self : UnrealBloomPass, on : Bool) -> Unit {
+    self.render_to_screen = on
+  }
+
+  fn compile(
+    self : UnrealBloomPass,
+    renderer : renderer::WebGLRenderer,
+    write_buffer : textures::RenderTarget,
+    read_buffer : textures::RenderTarget,
+  ) -> Result[Unit, String] {
+    let _ = write_buffer
+    let r = renderer
+    self.steps(read_buffer, fn(st) {
+      match st.target {
+        Some(t) => r.set_render_target(target=t)
+        None => r.set_render_target()
+      }
+      self.fs_quad.set_material(st.material)
+      self.fs_quad.compile(r)
+    })
+  }
+
+  fn dispose(self : UnrealBloomPass, renderer : renderer::WebGLRenderer) -> Unit {
+    for t in self.render_targets_horizontal {
+      renderer.dispose_render_target(t)
+    }
+    for t in self.render_targets_vertical {
+      renderer.dispose_render_target(t)
+    }
+    renderer.dispose_render_target(self.render_target_bright)
+  }
+}

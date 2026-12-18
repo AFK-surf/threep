@@ -11,3 +11,4 @@ threep_textures = { workspace = true }
 threep_materials = { workspace = true }
 threep_lights = { workspace = true }
 threep_renderer = { workspace = true }
+threep_postprocessing = { workspace = true }

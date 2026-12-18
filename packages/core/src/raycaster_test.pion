@@ -1,0 +1,284 @@
+import "threep_math" as math
+import "threep_materials" as materials
+
+fn close(a : Double, b : Double, what : String) -> Unit {
+  if a.is_nan() || b.is_nan() || (a - b).abs() > 1.0e-9 {
+    panic("\{what}: got \{a}, want \{b}")
+  }
+}
+
+///| A unit quad in xy facing +z (r187 `PlaneGeometry(1, 1)` layout: indexed, with normals
+///| and uvs, uv (0, 0) at the bottom-left corner).
+fn unit_quad() -> BufferGeometry {
+  let g = BufferGeometry::new()
+  g.set_attribute("position", BufferAttribute::float32([-0.5, 0.5, 0.0, 0.5, 0.5, 0.0, -0.5, -0.5, 0.0, 0.5, -0.5, 0.0], 3))
+  g.set_attribute("normal", BufferAttribute::float32([0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], 3))
+  g.set_attribute("uv", BufferAttribute::float32([0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0], 2))
+  g.set_index([0, 2, 1, 2, 3, 1])
+  g
+}
+
+fn quad_mesh(side : materials::Side, z : Double) -> Object3D {
+  let m = Mesh::new(unit_quad(), materials::MeshBasicMaterial::new(side~))
+  m.set_position(0.0, 0.0, z)
+  m
+}
+
+test "raycaster: perspective picking reports distance, point, face, uv and normal" {
+  let quad = quad_mesh(.FrontSide, 0.0)
+  quad.set_scale(2.0, 2.0, 1.0)
+  let cam = PerspectiveCamera::new(fov=50.0, aspect=1.0, near=0.1, far=100.0)
+  cam.set_position(0.0, 0.0, 4.0)
+  let rc = Raycaster::new(math::Vector3::zero(), math::Vector3::new(0.0, 0.0, -1.0))
+  // NDC (0.25, 0.5) through a 50 degree camera at z = 4 lands at x = 4 tan(25) / 4,
+  // y = 4 tan(25) / 2 on the z = 0 plane.
+  rc.set_from_camera(math::Vector2::new(0.25, 0.5), cam)
+  let hits = rc.intersect_object(quad)
+  if hits.length() != 1 {
+    panic("\{hits.length()} hits")
+  }
+  let h = hits[0]
+  let t = (25.0 * math::DEG2RAD).tan() * 4.0
+  close(h.point.x, t * 0.25, "point x")
+  close(h.point.y, t * 0.5, "point y")
+  close(h.point.z, 0.0, "point z")
+  close(h.distance, (t * t * (0.0625 + 0.25) + 16.0).sqrt(), "distance")
+  // World (x, y) / scale 2 + 0.5 in the quad's uv.
+  match h.uv {
+    Some(uv) => {
+      close(uv.x, t * 0.125 + 0.5, "uv x")
+      close(uv.y, t * 0.25 + 0.5, "uv y")
+    }
+    None => panic("no uv")
+  }
+  match (h.normal, h.face, h.barycoord) {
+    (Some(n), Some(f), Some(b)) => {
+      close(n.z, 1.0, "normal")
+      close(f.normal.z, 1.0, "face normal")
+      // Above the 2-1 diagonal: the first triangle.
+      if h.face_index != 0 || f.a != 0 || f.b != 2 || f.c != 1 {
+        panic("face \{h.face_index}: \{f.a} \{f.b} \{f.c}")
+      }
+      close(b.x + b.y + b.z, 1.0, "barycoord sum")
+    }
+    _ => panic("no normal / face / barycoord")
+  }
+  if h.instance_id is Some(_) || !physical_equal(h.object, quad) {
+    panic("object")
+  }
+  // Outside the quad: nothing.
+  rc.set_from_camera(math::Vector2::new(0.9, 0.0), cam)
+  if rc.intersect_object(quad).length() != 0 {
+    panic("hit outside the quad")
+  }
+}
+
+test "raycaster: orthographic picking starts on the camera plane and goes along -z" {
+  let quad = quad_mesh(.FrontSide, -1.0)
+  let cam = OrthographicCamera::new(left=-2.0, right=2.0, top=2.0, bottom=-2.0, near=0.5, far=10.0)
+  cam.set_position(0.0, 0.0, 3.0)
+  let rc = Raycaster::new(math::Vector3::zero(), math::Vector3::new(0.0, 0.0, -1.0))
+  rc.set_from_camera(math::Vector2::new(0.1, -0.2), cam)
+  close(rc.ray.origin.x, 0.2, "origin x")
+  close(rc.ray.origin.y, -0.4, "origin y")
+  close(rc.ray.direction.z, -1.0, "direction")
+  let hits = rc.intersect_object(quad)
+  if hits.length() != 1 {
+    panic("\{hits.length()} hits")
+  }
+  close(hits[0].point.x, 0.2, "x")
+  close(hits[0].point.y, -0.4, "y")
+  close(hits[0].distance, (rc.ray.origin.z + 1.0).abs(), "distance")
+}
+
+test "raycaster: hits sorted nearest first across objects, groups and intersect_objects" {
+  let root = Group::new()
+  let far_q = quad_mesh(.FrontSide, -2.0)
+  let mid = Group::new()
+  mid.set_position(0.0, 0.0, -1.0)
+  let mid_q = quad_mesh(.FrontSide, 0.0)
+  mid.add(mid_q)
+  let near_q = quad_mesh(.FrontSide, 0.5)
+  root.add(far_q)
+  root.add(mid)
+  root.add(near_q)
+  let rc = Raycaster::new(math::Vector3::new(0.1, 0.3, 5.0), math::Vector3::new(0.0, 0.0, -1.0))
+  let hits = rc.intersect_object(root)
+  if hits.length() != 3 {
+    panic("\{hits.length()} hits")
+  }
+  close(hits[0].distance, 4.5, "near")
+  close(hits[1].distance, 6.0, "mid (through the group)")
+  close(hits[2].distance, 7.0, "far")
+  if !physical_equal(hits[1].object, mid_q) {
+    panic("order")
+  }
+  // Not recursive: the root group itself is not drawable.
+  if rc.intersect_object(root, recursive=false).length() != 0 {
+    panic("non-recursive group hit")
+  }
+  // intersect_objects merges and sorts.
+  let both = rc.intersect_objects([far_q, near_q])
+  if both.length() != 2 || !physical_equal(both[0].object, near_q) || !physical_equal(both[1].object, far_q) {
+    panic("intersect_objects")
+  }
+  // near / far clip by world distance; set() moves the ray.
+  rc.near = 5.0
+  rc.far = 6.5
+  let clipped = rc.intersect_object(root)
+  if clipped.length() != 1 || !physical_equal(clipped[0].object, mid_q) {
+    panic("near / far: \{clipped.length()} hits")
+  }
+  rc.near = 0.0
+  rc.far = 1.0 / 0.0
+  rc.set(math::Vector3::new(3.0, 0.0, 5.0), math::Vector3::new(0.0, 0.0, -1.0))
+  if rc.intersect_object(root).length() != 0 {
+    panic("set() did not move the ray")
+  }
+  // Layers: an object on another layer is skipped, its children are still tested.
+  rc.set(math::Vector3::new(0.1, 0.3, 5.0), math::Vector3::new(0.0, 0.0, -1.0))
+  near_q.layers = 2
+  mid.layers = 2
+  let layered = rc.intersect_object(root)
+  if layered.length() != 2 || !physical_equal(layered[0].object, mid_q) {
+    panic("layers: \{layered.length()} hits")
+  }
+}
+
+test "raycaster: FrontSide culls back faces, BackSide hits only from behind, DoubleSide both" {
+  // Off the shared diagonal (a ray along it hits both triangles, as in r187).
+  let from_front = Raycaster::new(math::Vector3::new(0.1, 0.3, 3.0), math::Vector3::new(0.0, 0.0, -1.0))
+  let from_back = Raycaster::new(math::Vector3::new(0.1, 0.3, -3.0), math::Vector3::new(0.0, 0.0, 1.0))
+  let expect = fn(side : materials::Side, front : Int, back : Int) {
+    let q = quad_mesh(side, 0.0)
+    let f = from_front.intersect_object(q).length()
+    let b = from_back.intersect_object(q).length()
+    if f != front || b != back {
+      panic("side \{side.to_int()}: front \{f} back \{b}")
+    }
+  }
+  expect(.FrontSide, 1, 0)
+  expect(.BackSide, 0, 1)
+  expect(.DoubleSide, 1, 1)
+  // The interpolated normal faces the ray.
+  let hits = from_back.intersect_object(quad_mesh(.DoubleSide, 0.0))
+  match hits[0].normal {
+    Some(n) => close(n.z, -1.0, "normal toward the ray")
+    None => panic("no normal")
+  }
+}
+
+test "raycaster: InstancedMesh tests every instance and reports instance_id" {
+  let im = InstancedMesh::new(unit_quad(), materials::MeshBasicMaterial::new(), 3)
+  match im.instances() {
+    Some(inst) => {
+      for i in 0..3 {
+        inst.set_matrix_at(i, math::Matrix4::make_translation(-1.5 + 1.5 * i.to_double(), 0.0, -0.5 * i.to_double()))
+      }
+    }
+    None => panic("not instanced")
+  }
+  im.set_position(0.0, 1.0, 0.0)
+  let rc = Raycaster::new(math::Vector3::new(1.5, 1.2, 4.0), math::Vector3::new(0.0, 0.0, -1.0))
+  let hits = rc.intersect_object(im)
+  if hits.length() != 1 {
+    panic("\{hits.length()} hits")
+  }
+  if hits[0].instance_id != Some(2) || !physical_equal(hits[0].object, im) {
+    panic("instance")
+  }
+  close(hits[0].distance, 5.0, "distance")
+  close(hits[0].point.y, 1.2, "point y")
+  // Between instances: nothing.
+  rc.set(math::Vector3::new(0.75, 1.0, 4.0), math::Vector3::new(0.0, 0.0, -1.0))
+  if rc.intersect_object(im).length() != 0 {
+    panic("hit between instances")
+  }
+  // A slanted ray through all three instances: each once, nearest first.
+  let d = math::Vector3::new(1.5, 0.0, -0.5).normalize()
+  rc.set(math::Vector3::new(-1.5, 1.2, 0.0).sub(d.multiply_scalar(2.0)), d)
+  let all = rc.intersect_object(im)
+  if all.length() != 3 {
+    panic("slanted ray: \{all.length()} hits")
+  }
+  for i, h in all {
+    if h.instance_id != Some(i) {
+      panic("slanted ray: hit \{i} is not instance \{i}")
+    }
+  }
+}
+
+test "raycaster: a sprite is hit as render places it for the picking camera" {
+  let sp = Sprite::new(materials::SpriteMaterial::new())
+  sp.set_position(1.0, 0.0, 0.0)
+  sp.set_scale(2.0, 1.0, 1.0)
+  let cam = PerspectiveCamera::new(fov=50.0, aspect=1.0, near=0.1, far=100.0)
+  cam.set_position(1.0, 0.0, 5.0)
+  let rc = Raycaster::new(math::Vector3::zero(), math::Vector3::new(0.0, 0.0, -1.0))
+  // No camera yet: sprites are skipped.
+  rc.set(math::Vector3::new(1.0, 0.0, 5.0), math::Vector3::new(0.0, 0.0, -1.0))
+  if rc.intersect_object(sp).length() != 0 {
+    panic("sprite hit without a camera")
+  }
+  rc.set_from_camera(math::Vector2::new(0.0, 0.0), cam)
+  let hits = rc.intersect_object(sp)
+  if hits.length() != 1 {
+    panic("\{hits.length()} hits")
+  }
+  close(hits[0].distance, 5.0, "distance")
+  match hits[0].uv {
+    Some(uv) => {
+      close(uv.x, 0.5, "uv x")
+      close(uv.y, 0.5, "uv y")
+    }
+    None => panic("no uv")
+  }
+  // 0.9 units right of the center is inside the 2-wide sprite; 1.1 is not.
+  rc.set(math::Vector3::new(1.9, 0.2, 5.0), math::Vector3::new(0.0, 0.0, -1.0))
+  let off = rc.intersect_object(sp)
+  if off.length() != 1 {
+    panic("off-center miss")
+  }
+  match off[0].uv {
+    Some(uv) => {
+      close(uv.x, 0.95, "uv x off-center")
+      close(uv.y, 0.7, "uv y off-center")
+    }
+    None => panic("uv")
+  }
+  rc.set(math::Vector3::new(2.1, 0.0, 5.0), math::Vector3::new(0.0, 0.0, -1.0))
+  if rc.intersect_object(sp).length() != 0 {
+    panic("hit outside the sprite")
+  }
+}
+
+test "raycaster: NaN poisoning (degenerate triangles, zero scale, zero direction)" {
+  let g = BufferGeometry::new()
+  g.set_attribute("position", BufferAttribute::float32([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0, -1.0, 0.0, -1.0, 1.0, 0.0], 3))
+  let m = Mesh::new(g, materials::MeshBasicMaterial::new(side=.DoubleSide))
+  let rc = Raycaster::new(math::Vector3::new(0.0, 0.0, 5.0), math::Vector3::new(0.0, 0.0, -1.0))
+  for h in rc.intersect_object(m) {
+    if h.distance.is_nan() || h.point.x.is_nan() {
+      panic("NaN hit")
+    }
+  }
+  let z = quad_mesh(.DoubleSide, 0.0)
+  z.set_scale(0.0, 0.0, 0.0)
+  if rc.intersect_object(z).length() != 0 {
+    panic("zero-scale mesh hit")
+  }
+  let zero = Raycaster::new(math::Vector3::new(0.0, 0.0, 5.0), math::Vector3::zero())
+  for h in zero.intersect_object(quad_mesh(.DoubleSide, 0.0)) {
+    if h.distance.is_nan() {
+      panic("NaN with a zero direction")
+    }
+  }
+  let sp = Sprite::new(materials::SpriteMaterial::new())
+  sp.set_scale(0.0, 0.0, 0.0)
+  let cam = PerspectiveCamera::new()
+  cam.set_position(0.0, 0.0, 5.0)
+  rc.set_from_camera(math::Vector2::new(0.0, 0.0), cam)
+  if rc.intersect_object(sp).length() != 0 {
+    panic("zero-scale sprite hit")
+  }
+}

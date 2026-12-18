@@ -2158,3 +2158,259 @@ test "28 distinct programs compile in batches across chunk boundaries and render
     r.dispose()
   }
 }
+
+///| A post-processing chain: the lit, shadowed `compile_fixture` scene into a half-float
+///| target and into a 4x multisampled one, a blur-like pass reading the first into a
+///| half-float target without depth, and a composite to the drawing buffer reading both.
+fn pass_chain() -> (Array[(core::Object3D, core::Object3D, Option[textures::RenderTarget])], core::Object3D, core::Object3D) {
+  let (scene, hidden, hidden_sm) = compile_fixture()
+  let cam = ortho()
+  let hdr = textures::RenderTarget::new(N, N, data_type=textures::DataType::HalfFloatType)
+  let msaa = textures::RenderTarget::new(N, N, samples=4)
+  let half = textures::RenderTarget::new(N / 2, N / 2, depth_buffer=false, data_type=textures::DataType::HalfFloatType)
+  let vs = "varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }"
+  let blur_u : Map[String, materials::UniformValue] = Map::new()
+  blur_u.set("tDiffuse", materials::UniformValue::Texture(Some(hdr.texture)))
+  let blur = core::Scene::new()
+  blur.add(
+    shader_quad(
+      vs,
+      "uniform sampler2D tDiffuse;\nvarying vec2 vUv;\nvoid main() { gl_FragColor = 0.5 * ( texture2D( tDiffuse, vUv + vec2( 0.03, 0.0 ) ) + texture2D( tDiffuse, vUv - vec2( 0.03, 0.0 ) ) ); }",
+      blur_u,
+    ),
+  )
+  let comp_u : Map[String, materials::UniformValue] = Map::new()
+  comp_u.set("tBlur", materials::UniformValue::Texture(Some(half.texture)))
+  comp_u.set("tSharp", materials::UniformValue::Texture(Some(msaa.texture)))
+  let comp = core::Scene::new()
+  comp.add(
+    shader_quad(
+      vs,
+      "uniform sampler2D tBlur;\nuniform sampler2D tSharp;\nvarying vec2 vUv;\nvoid main() { gl_FragColor = vec4( texture2D( tSharp, vUv ).rgb + 0.5 * texture2D( tBlur, vUv ).rgb, 1.0 );\n#include <colorspace_fragment>\n}",
+      comp_u,
+    ),
+  )
+  let passes = [(scene, cam, Some(hdr)), (scene, cam, Some(msaa)), (blur, cam, Some(half)), (comp, cam, None)]
+  (passes, hidden, hidden_sm)
+}
+
+///| Renders every pass in order; the bytes each 8-bit target holds afterwards (half-float
+///| targets cannot be read back: their passes show in the passes that sample them).
+fn run_passes(r : WebGLRenderer, passes : Array[(core::Object3D, core::Object3D, Option[textures::RenderTarget])]) -> Array[Bytes] {
+  let out : Array[Bytes] = []
+  for p in passes {
+    let (scene, cam, target) = p
+    r.set_render_target(target?=target)
+    ok(r.render(scene, cam))
+    let byte_target = match target {
+      Some(t) => t.texture.image.format.data_type() is UnsignedByteType
+      None => true
+    }
+    out.push(if byte_target { read(r) } else { Bytes::new(0) })
+  }
+  r.set_render_target()
+  out
+}
+
+test "compile_passes compiles a multi-target chain in one device call and renders like lazy creation" {
+  let (passes, hidden, hidden_sm) = pass_chain()
+  let r = renderer(N, N)
+  r.shadow_map_enabled = true
+  // A bound target with its own viewport and scissor survives the call.
+  let (_, _, bound) = passes[1]
+  r.set_render_target(target?=bound)
+  r.set_viewport(Some((1, 2, 3, 4)))
+  r.set_scissor_test(true)
+  ok(r.compile_passes(passes))
+  if r.pipeline_calls != 1 {
+    panic("compile_passes made \{r.pipeline_calls} device calls")
+  }
+  let compiled = r.resource_counts().pipelines
+  // scene (hdr) + scene (msaa) + blur + composite, shadow depth passes included.
+  if compiled < 4 {
+    panic("compile_passes created only \{compiled} pipelines")
+  }
+  match (r.render_target, bound) {
+    (Some(t), Some(b)) => if t.texture.id != b.texture.id { panic("compile_passes changed the render target") }
+    _ => panic("compile_passes unbound the render target")
+  }
+  if r.rt_viewport != Some((1, 2, 3, 4)) || !r.rt_scissor_test {
+    panic("compile_passes changed the bound target's viewport or scissor test")
+  }
+  // (set_scissor_test / set_viewport also set the drawing buffer's.)
+  r.set_scissor_test(false)
+  r.set_viewport(None)
+  r.set_render_target()
+  // Hidden objects were prepared too: showing them creates nothing.
+  hidden.visible = true
+  hidden_sm.visible = true
+  let px = run_passes(r, passes)
+  if r.resource_counts().pipelines != compiled {
+    panic("rendering the passes after compile_passes created \{r.resource_counts().pipelines - compiled} pipelines")
+  }
+  // Pass by pass, compile one pass at a time: the same pipelines, one call per pass.
+  let serial = renderer(N, N)
+  serial.shadow_map_enabled = true
+  for p in passes {
+    let (scene, cam, target) = p
+    serial.set_render_target(target?=target)
+    ok(serial.compile(scene, cam))
+  }
+  serial.set_render_target()
+  if serial.resource_counts().pipelines != compiled || serial.pipeline_calls < 3 {
+    panic("serial compile: \{serial.resource_counts().pipelines} pipelines in \{serial.pipeline_calls} calls")
+  }
+  serial.dispose()
+  let lazy = renderer(N, N)
+  lazy.shadow_map_enabled = true
+  let want = run_passes(lazy, passes)
+  for i, b in want {
+    if px[i] != b {
+      panic("pass \{i}: compile_passes changed the rendered pixels")
+    }
+  }
+  if lazy.resource_counts().pipelines != compiled {
+    panic("lazy rendering needed \{lazy.resource_counts().pipelines} pipelines, compile_passes made \{compiled}")
+  }
+  // The composite reads both chains: the drawing buffer is not the clear color.
+  if count_px(px[3], N, N, 0, 0, 0) == N * N {
+    panic("the chain drew nothing")
+  }
+  lazy.dispose()
+  r.dispose()
+}
+
+test "compile_passes refuses a broken pass, creates nothing and restores the target" {
+  let r = renderer(N, N)
+  let good = core::Scene::new()
+  good.add(quad(0x00ff00, 2.0, 2.0, 0.0, 0.0, 0.0))
+  let rt = textures::RenderTarget::new(N, N)
+  r.set_render_target(target=rt)
+  match r.compile_passes([(good, ortho(), None), (good, core::Scene::new(), Some(rt))]) {
+    Ok(_) => panic("compile_passes accepted a camera that is not one")
+    Err(e) => if !e.contains("pass 1") || !e.contains("not a camera") { panic(e) }
+  }
+  if r.resource_counts().pipelines != 0 || r.pipeline_calls != 0 {
+    panic("a refused batch created pipelines")
+  }
+  match r.render_target {
+    Some(t) => if t.texture.id != rt.texture.id { panic("target changed") }
+    None => panic("target unbound")
+  }
+  let bad = core::Scene::new()
+  bad.add(shader_quad(QUAD_VS, "void main() { gl_FragColor = vec4( undefinedThing ); }", Map::new()))
+  match r.compile_passes([(good, ortho(), None), (bad, ortho(), None)]) {
+    Ok(_) => panic("compile_passes accepted a broken shader")
+    Err(e) => if !e.contains("ShaderMaterial") { panic(e) }
+  }
+  if r.resource_counts().pipelines != 0 {
+    panic("a refused shader left \{r.resource_counts().pipelines} pipelines")
+  }
+  // An empty batch is a no-op.
+  ok(r.compile_passes([]))
+  if r.pipeline_calls != 0 {
+    panic("an empty batch called the device")
+  }
+  r.set_render_target()
+  ok(r.compile_passes([(good, ortho(), Some(rt)), (good, ortho(), None)]))
+  let n = r.resource_counts().pipelines
+  expect_all(draw(r, good, ortho()), N, N, 0, 255, 0, "drawing buffer after compile_passes")
+  r.set_render_target(target=rt)
+  let _ = draw(r, good, ortho())
+  if r.resource_counts().pipelines != n {
+    panic("rendering after compile_passes created pipelines")
+  }
+  r.dispose()
+}
+
+test "sprites face the camera: center, rotation, size attenuation, depth and sorting" {
+  let r = renderer(N, N)
+  // Ortho, center (0, 0): the sprite's bottom-left corner sits at its position.
+  let scene = core::Scene::new()
+  let sp = core::Sprite::new(materials::SpriteMaterial::new(color=0xff0000))
+  match sp.sprite() {
+    Some(p) => p.center = math::Vector2::new(0.0, 0.0)
+    None => panic("not a sprite")
+  }
+  scene.add(sp)
+  let px = draw(r, scene, ortho())
+  if count_px(px, N, N, 255, 0, 0) != 64 {
+    panic("center (0, 0): \{count_px(px, N, N, 255, 0, 0)} pixels")
+  }
+  expect_px(px, N, 12, 3, 255, 0, 0, "upper-right quadrant")
+  expect_px(px, N, 3, 3, 0, 0, 0, "upper-left quadrant")
+  // rotation = pi / 2 turns it about its position into the upper-left quadrant.
+  match sp.drawable() {
+    Some(d) => d.material.rotation = math::PI / 2.0
+    None => panic("no drawable")
+  }
+  let rot = draw(r, scene, ortho())
+  expect_px(rot, N, 3, 3, 255, 0, 0, "rotated")
+  expect_px(rot, N, 12, 3, 0, 0, 0, "rotated away")
+  // Perspective without sizeAttenuation: the same screen size at any distance.
+  let cam = core::PerspectiveCamera::new(fov=90.0, aspect=1.0, near=0.1, far=100.0)
+  cam.set_position(0.0, 0.0, 5.0)
+  let fixed = core::Scene::new()
+  let s2 = core::Sprite::new(materials::SpriteMaterial::new(color=0x00ff00, size_attenuation=false))
+  s2.set_scale(0.5, 0.5, 1.0)
+  fixed.add(s2)
+  let near_n = count_px(draw(r, fixed, cam), N, N, 0, 255, 0)
+  s2.set_position(0.0, 0.0, -10.0)
+  let far_n = count_px(draw(r, fixed, cam), N, N, 0, 255, 0)
+  if near_n != 16 || far_n != 16 {
+    panic("sizeAttenuation false: \{near_n} and \{far_n} pixels, want 16")
+  }
+  // With sizeAttenuation the far one shrinks.
+  match s2.drawable() {
+    Some(d) => d.material.size_attenuation = true
+    None => ()
+  }
+  s2.set_scale(4.0, 4.0, 1.0)
+  let att = count_px(draw(r, fixed, cam), N, N, 0, 255, 0)
+  if att >= 16 || att == 0 {
+    panic("sizeAttenuation true at distance 15: \{att} pixels")
+  }
+  // Depth: a sprite behind an opaque quad is hidden; transparent sprites blend back to front.
+  let layered = core::Scene::new()
+  layered.add(quad(0x0000ff, 1.0, 2.0, -0.5, 0.0, 0.5))
+  let back = core::Sprite::new(materials::SpriteMaterial::new(color=0xff0000, opacity=0.5))
+  back.set_scale(2.0, 2.0, 1.0)
+  back.set_position(0.0, 0.0, -1.0)
+  let front = core::Sprite::new(materials::SpriteMaterial::new(color=0x00ff00, opacity=0.5))
+  front.set_scale(2.0, 2.0, 1.0)
+  layered.add(front)
+  layered.add(back)
+  let lp = draw(r, layered, ortho())
+  expect_px(lp, N, 3, 8, 0, 0, 255, "opaque quad in front of the sprites")
+  // Green (front, drawn last) over red over black: 0.5 green + 0.25 red in linear, sRGB out.
+  let i = (8 * N + 12) * 4
+  if lp[i + 1].to_int() <= lp[i].to_int() || lp[i].to_int() == 0 {
+    panic("back-to-front blend: \{lp[i].to_int()},\{lp[i + 1].to_int()}")
+  }
+  r.dispose()
+}
+
+test "compile prepares sprites and a SpriteMaterial pipeline is shared by every sprite" {
+  let scene = core::Scene::new()
+  for k in 0..3 {
+    let s = core::Sprite::new(materials::SpriteMaterial::new(color=0x808080 + k))
+    s.set_position(-0.5 + 0.5 * k.to_double(), 0.0, 0.0)
+    scene.add(s)
+  }
+  let hidden = core::Sprite::new(materials::SpriteMaterial::new(color=0xffffff, alpha_test=0.5))
+  hidden.visible = false
+  scene.add(hidden)
+  let r = renderer(N, N)
+  ok(r.compile(scene, ortho()))
+  let n = r.resource_counts().pipelines
+  hidden.visible = true
+  let _ = draw(r, scene, ortho())
+  if r.resource_counts().pipelines != n {
+    panic("render after compile created pipelines")
+  }
+  // One shared geometry: one buffer set for four sprites.
+  if r.resource_counts().geometries != 1 {
+    panic("\{r.resource_counts().geometries} geometry buffer sets")
+  }
+  r.dispose()
+}

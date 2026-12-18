@@ -155,6 +155,8 @@ pub enum MaterialKind {
   Physical
   ///| `ShaderMaterial` / `RawShaderMaterial` (user GLSL in `Material.shader`).
   Shader
+  ///| `SpriteMaterial`: an unlit quad that faces the camera.
+  Sprite
 }
 
 ///|
@@ -170,6 +172,7 @@ pub fn MaterialKind::to_int(self : MaterialKind) -> Int {
     Points => 7
     Physical => 8
     Shader => 9
+    Sprite => 10
   }
 }
 
@@ -186,6 +189,7 @@ pub fn MaterialKind::type_name(self : MaterialKind) -> String {
     Points => "PointsMaterial"
     Physical => "MeshPhysicalMaterial"
     Shader => "ShaderMaterial"
+    Sprite => "SpriteMaterial"
   }
 }
 
@@ -246,6 +250,8 @@ pub struct Material {
   mut linewidth : Double
   mut size : Double
   mut size_attenuation : Bool
+  ///| `SpriteMaterial.rotation` (radians, counter-clockwise on screen).
+  mut rotation : Double
   // CustomBlending (Material.blendSrc ...; `None` alpha values use the color ones).
   mut blend_src : BlendingFactor
   mut blend_dst : BlendingFactor
@@ -316,6 +322,7 @@ fn base(kind : MaterialKind) -> Material {
     linewidth: 1.0,
     size: 1.0,
     size_attenuation: true,
+    rotation: 0.0,
     blend_src: SrcAlphaFactor,
     blend_dst: OneMinusSrcAlphaFactor,
     blend_equation: AddEquation,
@@ -704,6 +711,38 @@ pub fn PointsMaterial::new(
   m.map = map
   m.vertex_colors = vertex_colors.unwrap_or(false)
   apply_common(m, opacity, transparent, None, None, None, None, None)
+}
+
+///| Namespace for `SpriteMaterial::new`.
+pub struct SpriteMaterial {}
+
+///| `new SpriteMaterial({ color, map, alphaMap, rotation, sizeAttenuation, ... })`: white,
+///| `transparent` and fogged by default (r187 `SpriteMaterial`).
+pub fn SpriteMaterial::new(
+  into color? : math::Color,
+  map? : textures::Texture,
+  alpha_map? : textures::Texture,
+  rotation? : Double,
+  size_attenuation? : Bool,
+  opacity? : Double,
+  transparent? : Bool,
+  alpha_test? : Double,
+  blending? : Blending,
+  depth_test? : Bool,
+  depth_write? : Bool,
+  fog? : Bool,
+) -> Material {
+  let m = base(Sprite)
+  m.transparent = true
+  m.fog = fog.unwrap_or(true)
+  if color is Some(c) {
+    m.color = c
+  }
+  m.map = map
+  m.alpha_map = alpha_map
+  m.rotation = rotation.unwrap_or(0.0)
+  m.size_attenuation = size_attenuation.unwrap_or(true)
+  apply_common(m, opacity, transparent, None, blending, depth_test, depth_write, alpha_test)
 }
 
 ///| Marks the material for a program / state refresh (`material.needsUpdate = true`).

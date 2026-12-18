@@ -252,6 +252,7 @@ pub fn pack_object(
   normal_matrix : math::Matrix3,
   material : materials::Material,
   pixel_ratio~ : Double = 1.0,
+  sprite_center~ : math::Vector2 = math::Vector2::new(0.5, 0.5),
 ) -> FixedArray[Float] {
   let buf : FixedArray[Float] = FixedArray::make(OBJECT_FLOATS, 0.0)
   put_mat4(buf, 0, model_view)
@@ -275,9 +276,15 @@ pub fn pack_object(
   let (point_size, attenuate) = if is_points { (material.size * pixel_ratio, material.size_attenuation) } else { (1.0, false) }
   // emissive.w: sizeAttenuation.
   put4(buf, 52, e.r, e.g, e.b, if attenuate { 1.0 } else { 0.0 })
-  let s = material.specular
-  // refreshUniformsPhong: shininess = max(shininess, 1e-4) to prevent pow(0, 0).
-  put4(buf, 56, s.r, s.g, s.b, material.shininess.max(1.0e-4))
+  if material.kind is Sprite {
+    // refreshUniformsSprites: rotation; setProgram: `center` from the sprite (its default
+    // (0.5, 0.5) for any other object); USE_SIZEATTENUATION.
+    put4(buf, 56, material.rotation, sprite_center.x, sprite_center.y, if material.size_attenuation { 1.0 } else { 0.0 })
+  } else {
+    let s = material.specular
+    // refreshUniformsPhong: shininess = max(shininess, 1e-4) to prevent pow(0, 0).
+    put4(buf, 56, s.r, s.g, s.b, material.shininess.max(1.0e-4))
+  }
   // params.w: refreshUniformsPoints size = material.size * pixelRatio.
   put4(buf, 60, material.roughness, material.metalness, material.alpha_test, point_size)
   buf

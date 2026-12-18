@@ -364,6 +364,27 @@ pub fn RenderTarget::new(
   RenderTarget::{ width, height, texture: tex, depth_buffer: depth_buffer || depth_texture is Some(_), samples, depth_texture }
 }
 
+///| `renderTarget.clone()`: a new target of the same size and options (its own texture
+///| with the same filtering, wrapping and color space; a `DepthTexture` is not shared).
+pub fn RenderTarget::clone(self : RenderTarget) -> RenderTarget {
+  let t = self.texture
+  let rt = RenderTarget::new(
+    self.width,
+    self.height,
+    depth_buffer=self.depth_buffer,
+    samples=self.samples,
+    data_type=t.image.format.data_type(),
+    generate_mipmaps=t.generate_mipmaps,
+    min_filter=t.min_filter,
+  )
+  rt.texture.name = t.name
+  rt.texture.mag_filter = t.mag_filter
+  rt.texture.wrap_s = t.wrap_s
+  rt.texture.wrap_t = t.wrap_t
+  rt.texture.color_space = t.color_space
+  rt
+}
+
 ///|
 pub fn RenderTarget::set_size(self : RenderTarget, width : Int, height : Int) -> Unit {
   self.width = width

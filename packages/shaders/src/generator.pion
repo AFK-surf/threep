@@ -1081,11 +1081,27 @@ pub fn generate_wgsl(key_in : ProgramKey) -> String {
   }
   // begin_vertex / project_vertex
   w("  let transformed = i.position;\n")
-  w("  var mv_position = vec4f(transformed, 1.0);\n")
-  if key.instancing {
-    w("  mv_position = instance_matrix * mv_position;\n")
+  if key.kind is Sprite {
+    // sprite_vert: the quad around the object's view-space origin, scaled by the model's
+    // x / y scale (times -mvPosition.z without sizeAttenuation under a perspective
+    // projection), shifted by `center` and rotated by `rotation` on screen. Object block:
+    // specular = (rotation, center.x, center.y, sizeAttenuation).
+    w("  var mv_position = object.model_view[3];\n")
+    w("  var scale = vec2f(length(object.model[0].xyz), length(object.model[1].xyz));\n")
+    w("  if (object.specular.w < 0.5 && frame.flags.x < 0.5) {\n    scale = scale * -mv_position.z;\n  }\n")
+    w("  let aligned_position = (i.position.xy - (object.specular.yz - vec2f(0.5))) * scale;\n")
+    w("  let rotation = object.specular.x;\n")
+    w(
+      "  let rotated_position = vec2f(cos(rotation) * aligned_position.x - sin(rotation) * aligned_position.y, sin(rotation) * aligned_position.x + cos(rotation) * aligned_position.y);\n",
+    )
+    w("  mv_position = vec4f(mv_position.xy + rotated_position, mv_position.zw);\n")
+  } else {
+    w("  var mv_position = vec4f(transformed, 1.0);\n")
+    if key.instancing {
+      w("  mv_position = instance_matrix * mv_position;\n")
+    }
+    w("  mv_position = object.model_view * mv_position;\n")
   }
-  w("  mv_position = object.model_view * mv_position;\n")
   w("  o.position = frame.projection * mv_position;\n")
   if key.sprite {
     // points_vert: gl_PointSize = size (x pixel ratio), times scale / -mvPosition.z with
