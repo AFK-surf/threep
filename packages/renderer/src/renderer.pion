@@ -1320,7 +1320,9 @@ fn WebGLRenderer::target_for(self : WebGLRenderer, rt : textures::RenderTarget) 
   }
   // textureNeedsGenerateMipmaps: generateMipmaps with a mipmapped min filter.
   let mipmaps = rt.texture.generate_mipmaps && rt.texture.min_filter.uses_mipmaps() && samples == 1
-  let want_depth_tex = rt.depth_texture is Some(_) && samples == 1
+  // A multisampled target resolves its depth into the texture after every pass, like
+  // its color; a device that cannot resolve multisampled depth refuses it below.
+  let want_depth_tex = rt.depth_texture is Some(_)
   if self.targets.get(id) is Some(e) && e.width == rt.width && e.height == rt.height && e.samples == samples &&
   e.depth == rt.depth_buffer &&
   e.hdr == hdr &&
@@ -1369,7 +1371,7 @@ fn WebGLRenderer::target_for(self : WebGLRenderer, rt : textures::RenderTarget) 
       Err(e) => {
         self.device.destroy_texture(tex)
         self.device.destroy_render_target(t)
-        return Err(e.message())
+        return Err("render target \{id}: depth texture (\{samples}x): " + e.message())
       }
     }
   } else {

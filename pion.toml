@@ -28,15 +28,15 @@ oracle_scenes = { path = "tools/oracle/scenes" }
 threep = { path = "packages/threep" }
 
 # pion-packages, pinned to one revision.
-css_color = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "cc26eec6cdaab9fa9f5d694805697d6d5d2ad269", subdir = "packages/css_color" }
-wgsl = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "cc26eec6cdaab9fa9f5d694805697d6d5d2ad269", subdir = "packages/wgsl" }
-png = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "cc26eec6cdaab9fa9f5d694805697d6d5d2ad269", subdir = "packages/png" }
-jpeg = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "cc26eec6cdaab9fa9f5d694805697d6d5d2ad269", subdir = "packages/jpeg" }
-webp = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "cc26eec6cdaab9fa9f5d694805697d6d5d2ad269", subdir = "packages/webp" }
-bmp = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "cc26eec6cdaab9fa9f5d694805697d6d5d2ad269", subdir = "packages/bmp" }
-gif = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "cc26eec6cdaab9fa9f5d694805697d6d5d2ad269", subdir = "packages/gif" }
-rgbe = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "cc26eec6cdaab9fa9f5d694805697d6d5d2ad269", subdir = "packages/rgbe" }
-glsl = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "cc26eec6cdaab9fa9f5d694805697d6d5d2ad269", subdir = "packages/glsl" }
+css_color = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "8f1712699c0c1142345e63921bcc255f317930ab", subdir = "packages/css_color" }
+wgsl = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "8f1712699c0c1142345e63921bcc255f317930ab", subdir = "packages/wgsl" }
+png = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "8f1712699c0c1142345e63921bcc255f317930ab", subdir = "packages/png" }
+jpeg = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "8f1712699c0c1142345e63921bcc255f317930ab", subdir = "packages/jpeg" }
+webp = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "8f1712699c0c1142345e63921bcc255f317930ab", subdir = "packages/webp" }
+bmp = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "8f1712699c0c1142345e63921bcc255f317930ab", subdir = "packages/bmp" }
+gif = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "8f1712699c0c1142345e63921bcc255f317930ab", subdir = "packages/gif" }
+rgbe = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "8f1712699c0c1142345e63921bcc255f317930ab", subdir = "packages/rgbe" }
+glsl = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "8f1712699c0c1142345e63921bcc255f317930ab", subdir = "packages/glsl" }
 
 # pion-native (native GPU device).
-gpu = { git = "https://github.com/AFK-surf/pion-native.git", rev = "c1775e9478eed5ae8d5954a7e1ecfff833f12b47", subdir = "packages/gpu" }
+gpu = { git = "https://github.com/AFK-surf/pion-native.git", rev = "44e50879d5336996400a13a1ee668c51afa59a8d", subdir = "packages/gpu" }
