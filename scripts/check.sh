@@ -84,11 +84,14 @@ step "fmt, check, hygiene"
 rc=0
 run_json "pionc fmt --check" 0 fmt --check --json . &
 p1=$!
+run_json "invar_viewer fmt --check" 0 fmt --check --json examples/invar_viewer &
+p1b=$!
 run_json "pionc check" 0 check --include-tests --json . &
 p2=$!
 python3 scripts/check_hygiene.py &
 p3=$!
 wait $p1 || rc=1
+wait $p1b || rc=1
 wait $p2 || rc=1
 wait $p3 || rc=1
 [ "$rc" -eq 0 ] || exit 1
@@ -96,6 +99,10 @@ echo "ok"
 
 step "unit tests (offscreen GPU)"
 run_json "pionc test" 1 test --json .
+
+# Run standalone examples/invar_viewer tests in parallel with oracle renders and pixel gates.
+run_json "invar_viewer test" 1 test --json examples/invar_viewer >"$OUT/invar-viewer.txt" 2>&1 &
+p_invar=$!
 
 step "oracle renders"
 "$PIONC" run tools/oracle/render -- "$OUT/threep"
@@ -116,6 +123,9 @@ cat "$OUT/test-compare.txt"
 for g in $THREEP_GATES; do
 	cat "$OUT/compare-$g.txt"
 done
+step "examples/invar_viewer tests"
+wait "$p_invar" || rc=1
+cat "$OUT/invar-viewer.txt"
 [ "$rc" -eq 0 ] || exit 1
 
 step "clean worktree"

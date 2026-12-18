@@ -427,6 +427,7 @@ pub fn OrbitControls::on_pointer_down(
   match action {
     MouseAction::Dolly => {
       if !self.enable_zoom {
+        self.state = OrbitState::Idle
         return
       }
       self.pointer_start = math::Vector2::new(x, y)
@@ -435,12 +436,14 @@ pub fn OrbitControls::on_pointer_down(
     MouseAction::Rotate => {
       if modifier {
         if !self.enable_pan {
+          self.state = OrbitState::Idle
           return
         }
         self.pointer_start = math::Vector2::new(x, y)
         self.state = OrbitState::Pan
       } else {
         if !self.enable_rotate {
+          self.state = OrbitState::Idle
           return
         }
         self.pointer_start = math::Vector2::new(x, y)
@@ -450,12 +453,14 @@ pub fn OrbitControls::on_pointer_down(
     MouseAction::Pan => {
       if modifier {
         if !self.enable_rotate {
+          self.state = OrbitState::Idle
           return
         }
         self.pointer_start = math::Vector2::new(x, y)
         self.state = OrbitState::Rotate
       } else {
         if !self.enable_pan {
+          self.state = OrbitState::Idle
           return
         }
         self.pointer_start = math::Vector2::new(x, y)
