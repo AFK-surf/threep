@@ -149,3 +149,64 @@ test "nan poisoning: zero-length keys, zero time scale, degenerate quaternions" 
     }
   }
 }
+
+test "zero-duration clip stays finite across LoopRepeat, LoopPingPong and LoopOnce" {
+  let inf = 1.0 / 0.0
+  for mode in [LoopRepeat, LoopPingPong, LoopOnce] {
+    let root = core::Object3D::new()
+    let node = core::Object3D::new()
+    node.name = "pose"
+    root.add(node)
+    let clip = AnimationClip::new("static", [ok_track(VectorKeyframeTrack::new("pose.position", [0.0], [3.0, 4.0, 5.0]))])
+    near(clip.duration, 0.0, 0.0, "duration")
+    let mixer = AnimationMixer::new(root)
+    let action = mixer.clip_action(clip)
+    action.set_loop(mode, if mode is LoopOnce { 1.0 } else { inf }) |> ignore
+    action.clamp_when_finished = true
+    action.time_scale = 1.0
+    action.play() |> ignore
+    for dt in [0.1, -0.1] {
+      mixer.update(dt)
+      if action.time.is_nan() || action.time != 0.0 {
+        panic("zero-duration action.time=\{action.time}")
+      }
+      near(node.position.x, 3.0, 1.0e-12, "pose x")
+      near(node.position.y, 4.0, 1.0e-12, "pose y")
+      near(node.position.z, 5.0, 1.0e-12, "pose z")
+    }
+    if mode is LoopOnce && !action.paused {
+      panic("LoopOnce zero-duration should pause when clamp_when_finished")
+    }
+  }
+}
+
+test "smooth duplicate timestamps, cubic-spline mode lock, and degenerate slerp_flat" {
+  let s = ok_track(NumberKeyframeTrack::new(".x", [0.0, 0.0, 1.0], [1.0, 2.0, 4.0], interpolation=InterpolateSmooth))
+  let v = s.evaluate(0.5)[0]
+  if v.is_nan() || v.is_inf() {
+    panic("smooth duplicate timestamp produced \{v}")
+  }
+  let s2 = ok_track(NumberKeyframeTrack::new(".x", [0.0, 1.0, 1.0], [1.0, 3.0, 4.0], interpolation=InterpolateSmooth))
+  let v2 = s2.evaluate(0.5)[0]
+  if v2.is_nan() || v2.is_inf() {
+    panic("smooth trailing duplicate timestamp produced \{v2}")
+  }
+  // Switching between CubicSpline and non-CubicSpline is ignored.
+  let lin = ok_track(NumberKeyframeTrack::new(".x", [0.0, 1.0], [0.0, 1.0], interpolation=InterpolateLinear))
+  lin.set_interpolation(InterpolateCubicSpline)
+  if lin.interpolation != InterpolateLinear || lin.sample_size() != 1 {
+    panic("linear track switched to cubic spline")
+  }
+  let cub = ok_track(NumberKeyframeTrack::new(".x", [0.0, 1.0], [0.0, 0.0, 0.0, 0.0, 1.0, 0.0], interpolation=InterpolateCubicSpline))
+  cub.set_interpolation(InterpolateLinear)
+  if cub.interpolation != InterpolateCubicSpline || cub.sample_size() != 1 {
+    panic("cubic spline track switched to linear")
+  }
+  // Cancelling quaternions in slerp_flat (dot >= 0.9995, linear blend == 0) fall back to identity without NaN.
+  let dst : FixedArray[Double] = FixedArray::make(4, 0.0)
+  let a : FixedArray[Double] = FixedArray::from_array([0.0, 0.0, 0.0, 2.0])
+  let b : FixedArray[Double] = FixedArray::from_array([0.0, 0.0, 0.0, 1.0])
+  slerp_flat(dst, 0, a, 0, b, 0, 2.0)
+  near(dst[0], 0.0, 0.0, "slerp fallback x")
+  near(dst[3], 1.0, 0.0, "slerp fallback w")
+}

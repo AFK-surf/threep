@@ -145,8 +145,14 @@ pub fn KeyframeTrack::sample_size(self : KeyframeTrack) -> Int {
   }
 }
 
-///| `setInterpolation(interpolation)`.
+///| `setInterpolation(interpolation)`. Switching between `InterpolateCubicSpline` and
+///| non-spline modes is ignored because their value array layouts differ.
 pub fn KeyframeTrack::set_interpolation(self : KeyframeTrack, interpolation : Interpolation) -> Unit {
+  let was_cubic = self.interpolation is InterpolateCubicSpline
+  let want_cubic = interpolation is InterpolateCubicSpline
+  if was_cubic != want_cubic {
+    return
+  }
   self.interpolation = match (self.track_type, interpolation) {
     (QuaternionTrack, InterpolateSmooth) => InterpolateLinear
     _ => interpolation
@@ -202,11 +208,19 @@ pub fn slerp_flat(
       y0 = y0 * s + y1 * t
       z0 = z0 * s + z1 * t
       w0 = w0 * s + w1 * t
-      let f = 1.0 / (x0 * x0 + y0 * y0 + z0 * z0 + w0 * w0).sqrt()
-      x0 *= f
-      y0 *= f
-      z0 *= f
-      w0 *= f
+      let norm = (x0 * x0 + y0 * y0 + z0 * z0 + w0 * w0).sqrt()
+      if norm == 0.0 {
+        x0 = 0.0
+        y0 = 0.0
+        z0 = 0.0
+        w0 = 1.0
+      } else {
+        let f = 1.0 / norm
+        x0 *= f
+        y0 *= f
+        z0 *= f
+        w0 *= f
+      }
     }
   }
   dst[dst_offset] = x0
@@ -327,8 +341,10 @@ pub fn KeyframeTrack::evaluate_into(
         t_next = pp[i_next]
       }
       let half_dt = (t1 - t0) * 0.5
-      let w_p = half_dt / (t0 - t_prev)
-      let w_n = half_dt / (t_next - t1)
+      let dp = t0 - t_prev
+      let dn = t_next - t1
+      let w_p = if dp == 0.0 { 0.0 } else { half_dt / dp }
+      let w_n = if dn == 0.0 { 0.0 } else { half_dt / dn }
       let o_p = i_prev * stride
       let o_n = i_next * stride
       let o1 = i1 * stride

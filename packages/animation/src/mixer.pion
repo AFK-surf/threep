@@ -635,6 +635,23 @@ fn AnimationAction::set_endings(self : AnimationAction, at_start : Bool, at_end 
 ///| `_updateTime(deltaTime)`: the clip time to evaluate (loops, ping-pong, finishing).
 fn AnimationAction::update_time(self : AnimationAction, delta_time : Double) -> Double {
   let duration = self.clip.duration
+  if duration <= 0.0 {
+    self.time = 0.0
+    if delta_time != 0.0 {
+      let finite = match self.loop {
+        LoopOnce => true
+        _ => self.repetitions < 1.0 / 0.0
+      }
+      if finite {
+        if self.clamp_when_finished {
+          self.paused = true
+        } else {
+          self.enabled = false
+        }
+      }
+    }
+    return 0.0
+  }
   let mut time = self.time + delta_time
   let mut loop_count = self.loop_count
   let ping_pong = self.loop is LoopPingPong
