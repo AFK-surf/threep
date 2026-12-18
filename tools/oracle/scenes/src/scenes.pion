@@ -210,11 +210,11 @@ fn shader_material_glsl() -> OracleScene {
   #|	gl_FragColor = vec4( c * ( 0.85 + 0.15 * s ), 1.0 );
   #|	#include <colorspace_fragment>
   #|}
-  let uniforms : Map[String, threep::UniformValue] = Map::new()
-  uniforms.set("map", threep::UniformValue::Texture(Some(tex)))
-  uniforms.set("tint", threep::UniformValue::Color(threep::Color::from_hex(0xffcc88)))
-  uniforms.set("time", threep::UniformValue::Float(0.75))
-  uniforms.set("lightDir", threep::UniformValue::Vec3(threep::Vector3::new(0.5, 0.8, 0.6).normalize()))
+  let uniforms : Map[String, threep::Uniform] = Map::new()
+  uniforms.set("map", threep::Uniform::new(threep::UniformValue::Texture(Some(tex))))
+  uniforms.set("tint", threep::Uniform::new(threep::UniformValue::Color(threep::Color::from_hex(0xffcc88))))
+  uniforms.set("time", threep::Uniform::new(threep::UniformValue::Float(0.75)))
+  uniforms.set("lightDir", threep::Uniform::new(threep::UniformValue::Vec3(threep::Vector3::new(0.5, 0.8, 0.6).normalize())))
   let defines : Map[String, String] = Map::new()
   defines.set("STRIPES", "6")
   let sphere = threep::Mesh::new(
@@ -306,9 +306,9 @@ fn shader_material_glsl() -> OracleScene {
   #|void main() {
   #|	gl_FragColor = vec4( mix( colorA, colorB, vShade ), 1.0 );
   #|}
-  let raw_uniforms : Map[String, threep::UniformValue] = Map::new()
-  raw_uniforms.set("colorA", threep::UniformValue::Color(threep::Color::from_hex(0x2040a0)))
-  raw_uniforms.set("colorB", threep::UniformValue::Color(threep::Color::from_hex(0xf0a020)))
+  let raw_uniforms : Map[String, threep::Uniform] = Map::new()
+  raw_uniforms.set("colorA", threep::Uniform::new(threep::UniformValue::Color(threep::Color::from_hex(0x2040a0))))
+  raw_uniforms.set("colorB", threep::Uniform::new(threep::UniformValue::Color(threep::Color::from_hex(0xf0a020))))
   let raw = threep::Mesh::new(
     plane,
     threep::RawShaderMaterial::new(vertex_shader=raw_vs, fragment_shader=raw_fs, uniforms=raw_uniforms, side=.DoubleSide),
@@ -336,8 +336,8 @@ fn shader_material_glsl() -> OracleScene {
   #|void main() {
   #|	gl_FragColor = vec4( color * ( 0.5 + 0.5 * vUv.x ), 1.0 );
   #|}
-  let quad_uniforms : Map[String, threep::UniformValue] = Map::new()
-  quad_uniforms.set("color", threep::UniformValue::Color(threep::Color::from_hex(0x80e0ff)))
+  let quad_uniforms : Map[String, threep::Uniform] = Map::new()
+  quad_uniforms.set("color", threep::Uniform::new(threep::UniformValue::Color(threep::Color::from_hex(0x80e0ff))))
   let quads = threep::Mesh::new(quad, threep::ShaderMaterial::new(vertex_shader=quads_vs, fragment_shader=quads_fs, uniforms=quad_uniforms))
   quads.set_position(0.75, -0.75, 0.0)
   scene.add(quads)

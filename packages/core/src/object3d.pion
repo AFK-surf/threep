@@ -74,6 +74,8 @@ pub struct Camera {
   mut projection_matrix : math::Matrix4
   mut projection_matrix_inverse : math::Matrix4
   mut matrix_world_inverse : math::Matrix4
+  ///| The camera node's `matrixWorld` (kept in step with it by `update_matrix_world`).
+  mut matrix_world : math::Matrix4
 }
 
 ///|
@@ -340,6 +342,7 @@ pub fn Object3D::update_matrix(self : Object3D) -> Unit {
 
 fn after_world_update(self : Object3D) -> Unit {
   if self.kind is CameraNode(cam) {
+    cam.matrix_world = self.matrix_world
     // Exclude scale from the view matrix (glTF convention, `Camera.updateMatrixWorld`).
     let d = self.matrix_world.decompose()
     cam.matrix_world_inverse = if d.scale.x == 1.0 && d.scale.y == 1.0 && d.scale.z == 1.0 {
@@ -587,11 +590,41 @@ fn new_camera(kind : CameraKind) -> Camera {
     projection_matrix: math::Matrix4::identity(),
     projection_matrix_inverse: math::Matrix4::identity(),
     matrix_world_inverse: math::Matrix4::identity(),
+    matrix_world: math::Matrix4::identity(),
   }
 }
 
-///| `updateProjectionMatrix()`.
-pub fn Camera::update_projection_matrix(self : Camera) -> Unit {
+///| `vector.project(camera)`: world space to normalized device coordinates
+///| (`applyMatrix4(camera.matrixWorldInverse).applyMatrix4(camera.projectionMatrix)`).
+pub fn Camera::project(self : Camera, v : math::Vector3) -> math::Vector3 {
+  v.apply_matrix4(self.matrix_world_inverse).apply_matrix4(self.projection_matrix)
+}
+
+///| `vector.unproject(camera)`: normalized device coordinates to world space
+///| (`applyMatrix4(camera.projectionMatrixInverse).applyMatrix4(camera.matrixWorld)`).
+pub fn Camera::unproject(self : Camera, v : math::Vector3) -> math::Vector3 {
+  v.apply_matrix4(self.projection_matrix_inverse).apply_matrix4(self.matrix_world)
+}
+
+///| `vector.project(camera)` for a camera node; other nodes return `v` unchanged.
+pub fn project(v : math::Vector3, camera : Object3D) -> math::Vector3 {
+  match camera.kind {
+    CameraNode(c) => c.project(v)
+    _ => v
+  }
+}
+
+///| `vector.unproject(camera)` for a camera node; other nodes return `v` unchanged.
+pub fn unproject(v : math::Vector3, camera : Object3D) -> math::Vector3 {
+  match camera.kind {
+    CameraNode(c) => c.unproject(v)
+    _ => v
+  }
+}
+
+///| The projection matrix `update_projection_matrix` would compute for clip-space
+///| convention `cs`, without changing the camera.
+pub fn Camera::projection_for(self : Camera, cs : math::CoordinateSystem) -> math::Matrix4 {
   match self.kind {
     Perspective => {
       let near = self.near
@@ -599,14 +632,14 @@ pub fn Camera::update_projection_matrix(self : Camera) -> Unit {
       let height = 2.0 * top
       let width = self.aspect * height
       let left = -0.5 * width
-      self.projection_matrix = math::Matrix4::make_perspective(
+      math::Matrix4::make_perspective(
         left,
         left + width,
         top,
         top - height,
         near,
         self.far,
-        coordinate_system=self.coordinate_system,
+        coordinate_system=cs,
         reversed_depth=self.reversed_depth,
       )
     }
@@ -615,18 +648,33 @@ pub fn Camera::update_projection_matrix(self : Camera) -> Unit {
       let dy = (self.top - self.bottom) / (2.0 * self.zoom)
       let cx = (self.right + self.left) / 2.0
       let cy = (self.top + self.bottom) / 2.0
-      self.projection_matrix = math::Matrix4::make_orthographic(
+      math::Matrix4::make_orthographic(
         cx - dx,
         cx + dx,
         cy + dy,
         cy - dy,
         self.near,
         self.far,
-        coordinate_system=self.coordinate_system,
+        coordinate_system=cs,
         reversed_depth=self.reversed_depth,
       )
     }
   }
+}
+
+///| The camera's projection matrix in clip-space convention `cs`: its own
+///| `projection_matrix` when that is its convention, else computed for `cs` (renderers
+///| use this so drawing never changes the caller's camera).
+pub fn Camera::projection_matrix_in(self : Camera, cs : math::CoordinateSystem) -> math::Matrix4 {
+  match (cs, self.coordinate_system) {
+    (WebGL, WebGL) | (WebGPU, WebGPU) => self.projection_matrix
+    _ => self.projection_for(cs)
+  }
+}
+
+///| `updateProjectionMatrix()`.
+pub fn Camera::update_projection_matrix(self : Camera) -> Unit {
+  self.projection_matrix = self.projection_for(self.coordinate_system)
   self.projection_matrix_inverse = self.projection_matrix.invert()
 }
 

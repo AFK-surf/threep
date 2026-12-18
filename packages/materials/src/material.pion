@@ -746,12 +746,64 @@ pub enum UniformValue {
   Vec3Array(Array[math::Vector3])
 }
 
+///| A uniform cell (`IUniform`: `{ value }`). Materials holding the same `Uniform`
+///| read its current `value` every frame, like a uniform object shared between
+///| Three.js materials.
+pub struct Uniform {
+  mut value : UniformValue
+}
+
+///| `{ value }`.
+pub fn Uniform::new(value : UniformValue) -> Uniform {
+  Uniform::{ value }
+}
+
+///| `uniform.value = value`.
+pub fn Uniform::set(self : Uniform, value : UniformValue) -> Unit {
+  self.value = value
+}
+
+///| `uniform.value`.
+pub fn Uniform::get(self : Uniform) -> UniformValue {
+  self.value
+}
+
+///| `{ ...base, ...extra }`: a new map with `base`'s entries (the same `Uniform`
+///| cells, not copies) followed by `extra`, whose entries replace equal names.
+pub fn share_uniforms(base : Map[String, Uniform], extra : Array[(String, Uniform)]) -> Map[String, Uniform] {
+  let out : Map[String, Uniform] = Map::new()
+  for k in base.keys() {
+    match base.get(k) {
+      Some(u) => out.set(k, u)
+      None => ()
+    }
+  }
+  for kv in extra {
+    out.set(kv.0, kv.1)
+  }
+  out
+}
+
+///| `ShaderMaterial.share_uniforms`: see `share_uniforms`.
+pub fn ShaderMaterial::share_uniforms(base : Map[String, Uniform], extra : Array[(String, Uniform)]) -> Map[String, Uniform] {
+  share_uniforms(base, extra)
+}
+
+///| Current value of uniform `name`.
+pub fn ShaderSource::uniform_value(self : ShaderSource, name : String) -> Option[UniformValue] {
+  match self.uniforms.get(name) {
+    Some(u) => Some(u.value)
+    None => None
+  }
+}
+
 ///| GLSL sources, uniforms and defines of a `ShaderMaterial` / `RawShaderMaterial`.
 pub struct ShaderSource {
   mut vertex_shader : String
   mut fragment_shader : String
-  ///| `material.uniforms`, by name (insertion order kept).
-  uniforms : Map[String, UniformValue]
+  ///| `material.uniforms`, by name (insertion order kept): shared `Uniform` cells, so
+  ///| materials built from one map (`share_uniforms`) see every `value` change.
+  uniforms : Map[String, Uniform]
   ///| `material.defines` (`#define NAME VALUE` before the user code).
   defines : Map[String, String]
   ///| `RawShaderMaterial`: no built-in prefix (uniforms, attributes, precision).
@@ -766,7 +818,7 @@ pub struct ShaderMaterial {}
 pub fn ShaderMaterial::new(
   vertex_shader~ : String = DEFAULT_VERTEX_SHADER,
   fragment_shader~ : String = DEFAULT_FRAGMENT_SHADER,
-  uniforms? : Map[String, UniformValue],
+  uniforms? : Map[String, Uniform],
   defines? : Map[String, String],
   transparent? : Bool,
   side? : Side,
@@ -786,7 +838,7 @@ pub struct RawShaderMaterial {}
 pub fn RawShaderMaterial::new(
   vertex_shader~ : String,
   fragment_shader~ : String,
-  uniforms? : Map[String, UniformValue],
+  uniforms? : Map[String, Uniform],
   defines? : Map[String, String],
   transparent? : Bool,
   side? : Side,
@@ -800,7 +852,7 @@ pub fn RawShaderMaterial::new(
 fn shader_material(
   vs : String,
   fs : String,
-  uniforms : Option[Map[String, UniformValue]],
+  uniforms : Option[Map[String, Uniform]],
   defines : Option[Map[String, String]],
   is_raw : Bool,
   transparent : Option[Bool],
@@ -830,15 +882,34 @@ pub let DEFAULT_VERTEX_SHADER : String = "\nvoid main() {\n\tgl_Position = proje
 ///| `ShaderMaterial` default fragment shader (r187 `default_fragment`).
 pub let DEFAULT_FRAGMENT_SHADER : String = "\nvoid main() {\n\tgl_FragColor = vec4( 1.0, 0.0, 0.0, 1.0 );\n}\n"
 
-///| Sets (or replaces) a `ShaderMaterial` uniform; no effect on other materials.
+///| `material.uniforms[name].value = value`: updates the existing cell in place (every
+///| material sharing it changes too), or adds a new cell.
 pub fn Material::set_uniform(self : Material, name : String, value : UniformValue) -> Unit {
   if self.shader is Some(sh) {
-    sh.uniforms.set(name, value)
+    match sh.uniforms.get(name) {
+      Some(u) => u.value = value
+      None => sh.uniforms.set(name, Uniform::new(value))
+    }
   }
 }
 
-///| A `ShaderMaterial` uniform by name.
+///| `material.uniforms[name] = u`: attaches a (possibly shared) cell.
+pub fn Material::set_uniform_ref(self : Material, name : String, u : Uniform) -> Unit {
+  if self.shader is Some(sh) {
+    sh.uniforms.set(name, u)
+  }
+}
+
+///| Current value of a `ShaderMaterial` uniform.
 pub fn Material::get_uniform(self : Material, name : String) -> Option[UniformValue] {
+  match self.shader {
+    Some(sh) => sh.uniform_value(name)
+    None => None
+  }
+}
+
+///| The `Uniform` cell of a `ShaderMaterial` uniform.
+pub fn Material::get_uniform_ref(self : Material, name : String) -> Option[Uniform] {
   match self.shader {
     Some(sh) => sh.uniforms.get(name)
     None => None

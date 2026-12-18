@@ -831,7 +831,20 @@ test "InstancedMesh draws every instance with its matrix and color" {
   r.dispose()
 }
 
-fn shader_quad(vs : String, fs : String, uniforms : Map[String, materials::UniformValue]) -> core::Object3D {
+///| One `Uniform` cell per value.
+fn cells(values : Map[String, materials::UniformValue]) -> Map[String, materials::Uniform] {
+  let out : Map[String, materials::Uniform] = Map::new()
+  for k in values.keys() {
+    match values.get(k) {
+      Some(v) => out.set(k, materials::Uniform::new(v))
+      None => ()
+    }
+  }
+  out
+}
+
+fn shader_quad(vs : String, fs : String, values : Map[String, materials::UniformValue]) -> core::Object3D {
+  let uniforms = cells(values)
   core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), materials::ShaderMaterial::new(vertex_shader=vs, fragment_shader=fs, uniforms~))
 }
 
@@ -1368,6 +1381,353 @@ test "an empty attribute stream is refused before any stream is uploaded" {
   r.dispose_geometry(g)
   if r.resource_counts().attribute_buffers != 0 {
     panic("attribute buffers left after dispose_geometry")
+  }
+  r.dispose()
+}
+
+fn glass(color : Int, w : Double, x : Double, z : Double) -> core::Object3D {
+  let m = core::Mesh::new(
+    geometries::PlaneGeometry::new(width=w, height=2.0),
+    materials::MeshBasicMaterial::new(color~, transparent=true, opacity=0.5),
+  )
+  m.set_position(x, 0.0, z)
+  m
+}
+
+test "ShaderMaterials built with share_uniforms change together when the shared cell changes" {
+  let r = renderer(N, N)
+  let fs = "uniform vec3 uColor;\nuniform float uGain;\nvoid main() { gl_FragColor = vec4( uColor * uGain, 1.0 ); }"
+  let u_color = materials::Uniform::new(materials::UniformValue::Color(math::Color::from_hex(0xff0000)))
+  let base : Map[String, materials::Uniform] = Map::new()
+  base.set("uColor", u_color)
+  let ma = materials::ShaderMaterial::new(
+    vertex_shader=QUAD_VS,
+    fragment_shader=fs,
+    uniforms=materials::share_uniforms(base, [("uGain", materials::Uniform::new(materials::UniformValue::Float(1.0)))]),
+  )
+  let mb = materials::ShaderMaterial::new(
+    vertex_shader=QUAD_VS,
+    fragment_shader=fs,
+    uniforms=materials::ShaderMaterial::share_uniforms(base, [("uGain", materials::Uniform::new(materials::UniformValue::Float(1.0)))]),
+  )
+  if base.contains("uGain") || base.length() != 1 {
+    panic("share_uniforms changed its base")
+  }
+  let a = core::Mesh::new(geometries::PlaneGeometry::new(width=1.0, height=2.0), ma)
+  a.set_position(-0.5, 0.0, 0.0)
+  let b = core::Mesh::new(geometries::PlaneGeometry::new(width=1.0, height=2.0), mb)
+  b.set_position(0.5, 0.0, 0.0)
+  let scene = core::Scene::new()
+  scene.add(a)
+  scene.add(b)
+  expect_all(draw(r, scene, ortho()), N, N, 255, 0, 0, "shared red")
+  // One write to the shared cell: both materials change on the next frame.
+  u_color.value = materials::UniformValue::Color(math::Color::from_hex(0x00ff00))
+  expect_all(draw(r, scene, ortho()), N, N, 0, 255, 0, "shared green")
+  // set_uniform edits the existing cell in place, so the other material follows.
+  ma.set_uniform("uColor", materials::UniformValue::Color(math::Color::from_hex(0x0000ff)))
+  if !(u_color.get() is Color(c) && c.get_hex() == 0x0000ff) {
+    panic("set_uniform replaced the shared cell")
+  }
+  expect_all(draw(r, scene, ortho()), N, N, 0, 0, 255, "shared blue")
+  // The per-material entries stay per material.
+  mb.set_uniform("uGain", materials::UniformValue::Float(0.0))
+  let px = draw(r, scene, ortho())
+  expect_px(px, N, 3, 8, 0, 0, 255, "material a keeps its gain")
+  expect_px(px, N, 12, 8, 0, 0, 0, "material b gain 0")
+  // set_uniform_ref attaches another cell to b only.
+  mb.set_uniform("uGain", materials::UniformValue::Float(1.0))
+  mb.set_uniform_ref("uColor", materials::Uniform::new(materials::UniformValue::Color(math::Color::from_hex(0xffffff))))
+  u_color.set(materials::UniformValue::Color(math::Color::from_hex(0xff0000)))
+  let px2 = draw(r, scene, ortho())
+  expect_px(px2, N, 3, 8, 255, 0, 0, "a still shares the cell")
+  expect_px(px2, N, 12, 8, 255, 255, 255, "b has its own cell")
+  match (ma.get_uniform_ref("uColor"), ma.get_uniform("uColor"), mb.get_uniform_ref("missing")) {
+    (Some(cell), Some(Color(c)), None) =>
+    if !physical_equal(cell, u_color) || c.get_hex() != 0xff0000 {
+      panic("get_uniform_ref / get_uniform")
+    }
+    _ => panic("get_uniform_ref / get_uniform")
+  }
+  r.dispose()
+}
+
+test "auto_clear = false draws a second scene over the first, on screen and into a render target" {
+  let r = renderer(N, N)
+  if !r.auto_clear || !r.auto_clear_color || !r.auto_clear_depth {
+    panic("r187 defaults")
+  }
+  // Red left half; then a half-transparent green band over x in [-0.25, 0.75].
+  let bg = core::Scene::new()
+  bg.add(quad(0xff0000, 1.0, 2.0, -0.5, 0.0, 0.0))
+  let overlay = core::Scene::new()
+  overlay.add(glass(0x00ff00, 1.0, 0.25, 0.1))
+  let check = fn(px : Bytes, what : String) {
+    expect_px(px, N, 1, 8, 255, 0, 0, what + ": red kept")
+    expect_px(px, N, 7, 8, 128, 128, 0, what + ": green over red")
+    expect_px(px, N, 11, 8, 0, 128, 0, what + ": green over the clear color")
+    expect_px(px, N, 15, 8, 0, 0, 0, what + ": untouched")
+  }
+  let _ = draw(r, bg, ortho())
+  r.auto_clear = false
+  check(draw(r, overlay, ortho()), "screen")
+  // The same into a render target.
+  let rt = textures::RenderTarget::new(N, N)
+  r.set_render_target(target=rt)
+  r.auto_clear = true
+  let _ = draw(r, bg, ortho())
+  r.auto_clear = false
+  check(draw(r, overlay, ortho()), "render target")
+  // clear() works on the render target as well.
+  r.set_clear_color(0x0000ff)
+  match r.clear() {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  match r.read_pixels_rgba() {
+    Ok(px) => expect_all(px, N, N, 0, 0, 255, "render target cleared")
+    Err(e) => panic(e)
+  }
+  r.set_render_target()
+  r.dispose_render_target(rt)
+  r.dispose()
+}
+
+test "clear(color, depth) clears only what it is asked to; auto_clear_color / auto_clear_depth" {
+  let r = renderer(N, N)
+  let bg = core::Scene::new()
+  bg.add(quad(0xff0000, 1.0, 2.0, -0.5, 0.0, 0.0))
+  let behind = core::Scene::new()
+  behind.add(quad(0x0000ff, 2.0, 2.0, 0.0, 0.0, -1.0))
+  let _ = draw(r, bg, ortho())
+  r.auto_clear = false
+  // Color cleared, depth kept: the far blue quad stays hidden where red wrote depth.
+  r.set_clear_color(0x000000)
+  match r.clear(color=true, depth=false) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  match r.read_pixels_rgba() {
+    Ok(px) => expect_all(px, N, N, 0, 0, 0, "color cleared")
+    Err(e) => panic(e)
+  }
+  let px = draw(r, behind, ortho())
+  expect_px(px, N, 3, 8, 0, 0, 0, "depth kept: hidden")
+  expect_px(px, N, 12, 8, 0, 0, 255, "no depth there: drawn")
+  // Depth cleared, color kept: now the far quad shows everywhere.
+  r.set_clear_color(0xffffff)
+  match r.clear(color=false, depth=true) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  expect_all(draw(r, behind, ortho()), N, N, 0, 0, 255, "depth cleared, color kept")
+  // auto_clear with auto_clear_color = false: color kept, depth cleared each frame.
+  r.auto_clear = true
+  r.auto_clear_color = false
+  let _ = draw(r, bg, ortho())
+  let px2 = draw(r, behind, ortho())
+  expect_all(px2, N, N, 0, 0, 255, "auto_clear_color off")
+  // auto_clear_depth = false: color cleared, depth kept.
+  r.auto_clear_color = true
+  r.auto_clear_depth = false
+  let _ = draw(r, bg, ortho())
+  let px3 = draw(r, behind, ortho())
+  expect_px(px3, N, 3, 8, 255, 255, 255, "auto_clear_depth off: hidden behind old depth")
+  r.auto_clear_depth = true
+  // A Color background still clears with auto_clear = false (WebGLBackground forceClear).
+  r.auto_clear = false
+  let colored = core::Scene::new()
+  colored.set_background(color=0x00ff00)
+  expect_all(draw(r, colored, ortho()), N, N, 0, 255, 0, "background clears")
+  r.dispose()
+}
+
+test "auto_clear = false with the scissor test draws no clear quad" {
+  let r = renderer(N, N)
+  let red = core::Scene::new()
+  red.add(quad(0xff0000, 2.0, 2.0, 0.0, 0.0, 0.0))
+  let _ = draw(r, red, ortho())
+  r.set_scissor(Some((8, 8, 8, 8)))
+  r.set_scissor_test(true)
+  r.set_clear_color(0xffffff)
+  r.auto_clear = false
+  let px = draw(r, core::Scene::new(), ortho())
+  expect_all(px, N, N, 255, 0, 0, "nothing cleared")
+  // clear() honours the scissor box.
+  match r.clear(color=true, depth=false) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  match r.read_pixels_rgba() {
+    Ok(px2) => {
+      expect_px(px2, N, 12, 3, 255, 255, 255, "cleared inside the box")
+      expect_px(px2, N, 3, 12, 255, 0, 0, "kept outside the box")
+    }
+    Err(e) => panic(e)
+  }
+  // auto_clear back on: the box is cleared by render again.
+  r.auto_clear = true
+  r.set_clear_color(0x0000ff)
+  let px3 = draw(r, core::Scene::new(), ortho())
+  expect_px(px3, N, 12, 3, 0, 0, 255, "auto clear inside the box")
+  expect_px(px3, N, 3, 12, 255, 0, 0, "kept outside the box")
+  r.dispose()
+}
+
+test "item_size <= 0 attributes are refused with an error, not a division by zero" {
+  let r = renderer(N, N)
+  let g = geometries::PlaneGeometry::new(width=2.0, height=2.0)
+  g.set_attribute("aW", core::BufferAttribute::float32([1.0], 0))
+  let vs = "attribute float aW;\nvoid main() { gl_Position = projectionMatrix * modelViewMatrix * vec4( position * aW, 1.0 ); }"
+  let scene = core::Scene::new()
+  scene.add(core::Mesh::new(g, materials::ShaderMaterial::new(vertex_shader=vs)))
+  match r.render(scene, ortho()) {
+    Ok(_) => panic("item_size 0 accepted")
+    Err(e) => if !e.contains("aW") || !e.contains("item size 0") { panic(e) }
+  }
+  // Built-in materials: positions with item_size 0 are no positions.
+  let bad = core::BufferGeometry::new()
+  bad.set_attribute("position", core::BufferAttribute::float32([1.0, 2.0, 3.0], 0))
+  let s2 = core::Scene::new()
+  s2.add(core::Mesh::new(bad, materials::MeshBasicMaterial::new()))
+  if r.render(s2, ortho()) is Ok(_) {
+    panic("position item_size 0 accepted")
+  }
+  r.dispose()
+}
+
+fn read(r : WebGLRenderer) -> Bytes {
+  match r.read_pixels_rgba() {
+    Ok(b) => b
+    Err(e) => panic("read: \{e}")
+  }
+}
+
+fn ok(res : Result[Unit, String]) -> Unit {
+  match res {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+}
+
+test "scissor and viewport set while a render target is bound apply to clear and render in it" {
+  let r = renderer(N, N)
+  let rt = textures::RenderTarget::new(N, N)
+  // The drawing buffer's own scissor state must not leak into the target.
+  r.set_scissor(Some((0, 0, 4, 4)))
+  r.set_scissor_test(true)
+  r.set_render_target(target=rt)
+  r.set_clear_color(0xff0000)
+  ok(r.clear())
+  expect_all(read(r), N, N, 255, 0, 0, "bound target starts with the scissor test off")
+  // Bottom-left 8 x 8 box of the target (target pixels, bottom-left origin).
+  r.set_scissor(Some((0, 0, 8, 8)))
+  r.set_scissor_test(true)
+  r.set_clear_color(0x0000ff)
+  ok(r.clear(color=true, depth=false))
+  let px = read(r)
+  expect_px(px, N, 3, 12, 0, 0, 255, "cleared inside the box")
+  expect_px(px, N, 12, 12, 255, 0, 0, "kept right of the box")
+  expect_px(px, N, 3, 3, 255, 0, 0, "kept above the box")
+  // Depth survives a color-only scissored clear: a near quad's depth hides a far one.
+  r.set_scissor_test(false)
+  r.set_clear_color(0x000000)
+  let near_q = core::Scene::new()
+  near_q.add(quad(0x00ff00, 2.0, 2.0, 0.0, 0.0, 0.5))
+  let _ = draw(r, near_q, ortho())
+  r.set_scissor_test(true)
+  r.set_clear_color(0x0000ff)
+  ok(r.clear(color=true, depth=false))
+  r.auto_clear = false
+  let far_q = core::Scene::new()
+  far_q.add(quad(0xffffff, 2.0, 2.0, 0.0, 0.0, -1.0))
+  r.set_scissor_test(false)
+  let px2 = draw(r, far_q, ortho())
+  expect_px(px2, N, 3, 12, 0, 0, 255, "depth kept inside the box: far quad hidden")
+  expect_px(px2, N, 12, 3, 0, 255, 0, "depth kept outside the box")
+  // render() honours the target's scissor box too.
+  r.auto_clear = true
+  r.set_scissor_test(true)
+  r.set_clear_color(0xffff00)
+  let px3 = draw(r, core::Scene::new(), ortho())
+  expect_px(px3, N, 3, 12, 255, 255, 0, "render clears inside the box")
+  expect_px(px3, N, 12, 3, 0, 255, 0, "render keeps outside the box")
+  // And the target's viewport: the right half of the target.
+  r.set_scissor_test(false)
+  r.set_viewport(Some((8, 0, 8, 16)))
+  r.set_clear_color(0x000000)
+  let full = core::Scene::new()
+  full.add(quad(0xff00ff, 2.0, 2.0, 0.0, 0.0, 0.0))
+  let px4 = draw(r, full, ortho())
+  expect_px(px4, N, 12, 8, 255, 0, 255, "inside the target viewport")
+  expect_px(px4, N, 3, 8, 0, 0, 0, "outside the target viewport")
+  // Binding the target again starts over: whole target, scissor test off.
+  r.set_render_target(target=rt)
+  r.set_clear_color(0x00ffff)
+  ok(r.clear())
+  expect_all(read(r), N, N, 0, 255, 255, "rebinding resets the target state")
+  // Back on the drawing buffer: its own state (the last set_* calls) applies.
+  r.set_render_target()
+  r.set_viewport(None)
+  r.set_scissor(Some((0, 0, 8, 8)))
+  r.set_scissor_test(true)
+  r.set_clear_color(0xff0000)
+  let _ = draw(r, core::Scene::new(), ortho())
+  r.set_scissor_test(false)
+  r.dispose_render_target(rt)
+  r.dispose()
+}
+
+test "render never changes the caller's camera matrices (both clip conventions)" {
+  let r = renderer(N, N)
+  let persp = core::PerspectiveCamera::new(fov=60.0, aspect=1.0, near=0.5, far=20.0)
+  let orth = core::OrthographicCamera::new(left=-1.0, right=1.0, top=1.0, bottom=-1.0, near=0.5, far=20.0)
+  for node in [persp, orth] {
+    let snapshot = fn() -> (Double, Double, math::Vector3, math::Matrix4, math::Matrix4) {
+      let c = match node.camera() {
+        Some(c) => c
+        None => panic("not a camera")
+      }
+      let n = core::project(math::Vector3::new(0.1, 0.1, -0.5), node)
+      let f = core::project(math::Vector3::new(0.1, 0.1, -20.0), node)
+      (n.z, f.z, core::unproject(math::Vector3::new(0.2, -0.3, 0.4), node), c.projection_matrix, c.projection_matrix_inverse)
+    }
+    let before = snapshot()
+    if (before.0 + 1.0).abs() > 1.0e-9 || (before.1 - 1.0).abs() > 1.0e-9 {
+      panic("WebGL clip z: near \{before.0}, far \{before.1}")
+    }
+    ok(r.render(core::Scene::new(), node))
+    let after = snapshot()
+    if after.0 != before.0 || after.1 != before.1 || after.2.distance_to(before.2) != 0.0 || !after.3.equals(before.3) || !after.4.equals(before.4) {
+      panic("render changed the camera: near \{before.0} -> \{after.0}, far \{before.1} -> \{after.1}")
+    }
+    match node.camera() {
+      Some(c) => if !(c.coordinate_system is WebGL) { panic("coordinate system changed") }
+      None => ()
+    }
+  }
+  r.dispose()
+}
+
+test "built-in attributes given with item_size <= 0 are errors, not zeros" {
+  let r = renderer(N, N)
+  let fs = "varying vec2 vUv;\nvoid main() { gl_FragColor = vec4( vUv, 0.0, 1.0 ); }"
+  let vs = "varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }"
+  let g = geometries::PlaneGeometry::new(width=2.0, height=2.0)
+  g.set_attribute("uv", core::BufferAttribute::float32([1.0], 0))
+  let s1 = core::Scene::new()
+  s1.add(core::Mesh::new(g, materials::ShaderMaterial::new(vertex_shader=vs, fragment_shader=fs)))
+  match r.render(s1, ortho()) {
+    Ok(_) => panic("ShaderMaterial: uv item_size 0 accepted")
+    Err(e) => if !e.contains("uv") || !e.contains("item size 0") { panic(e) }
+  }
+  let g2 = geometries::PlaneGeometry::new(width=2.0, height=2.0)
+  g2.set_attribute("uv", core::BufferAttribute::float32([1.0], 0))
+  let s2 = core::Scene::new()
+  s2.add(core::Mesh::new(g2, materials::MeshBasicMaterial::new()))
+  match r.render(s2, ortho()) {
+    Ok(_) => panic("built-in material: uv item_size 0 accepted")
+    Err(e) => if !e.contains("uv") { panic(e) }
   }
   r.dispose()
 }

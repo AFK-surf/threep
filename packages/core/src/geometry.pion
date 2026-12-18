@@ -91,8 +91,13 @@ pub fn BufferAttribute::length(self : BufferAttribute) -> Int {
 }
 
 ///| Number of items (`array.length / itemSize`).
+///| An attribute with `item_size <= 0` has no items.
 pub fn BufferAttribute::count(self : BufferAttribute) -> Int {
-  self.length() / self.item_size
+  if self.item_size <= 0 {
+    0
+  } else {
+    self.length() / self.item_size
+  }
 }
 
 ///| Component `k` of item `i`.
@@ -336,7 +341,8 @@ pub fn BufferGeometry::compute_bounding_sphere(self : BufferGeometry) -> Unit {
 
 ///| `computeVertexNormals`: area-weighted face normals summed per vertex
 ///| (accumulated through the float32 normal attribute, like Three.js).
-///| Degenerate triangles add nothing; isolated vertices keep a zero normal.
+///| Degenerate triangles and triangles with out-of-range indices add nothing;
+///| isolated vertices keep a zero normal.
 pub fn BufferGeometry::compute_vertex_normals(self : BufferGeometry) -> Unit {
   let pos = match self.attributes.get("position") {
     Some(p) => p
@@ -369,6 +375,11 @@ pub fn BufferGeometry::compute_vertex_normals(self : BufferGeometry) -> Unit {
         let va = index.get_index(i)
         let vb = index.get_index(i + 1)
         let vc = index.get_index(i + 2)
+        // Triangles naming a vertex that does not exist add nothing.
+        if va < 0 || vb < 0 || vc < 0 || va >= n || vb >= n || vc >= n {
+          i += 3
+          continue
+        }
         let cb = face(va, vb, vc)
         let na = normal.get_vector3(va).add(cb)
         let nb = normal.get_vector3(vb).add(cb)
@@ -489,4 +500,84 @@ pub fn BufferGeometry::copy(self : BufferGeometry, source : BufferGeometry) -> B
   self.name = source.name
   self.version = self.version + 1
   self
+}
+
+///| `toNonIndexed()` (r187 `BufferGeometry.js`): every attribute expanded so vertex
+///| `i` is the vertex the index's entry `i` named, with the groups and draw range
+///| kept and no index. Index entries outside an attribute read as zeros, and
+///| per-instance attributes are copied unchanged. Without an index the result is a
+///| copy with its own attribute storage.
+pub fn BufferGeometry::to_non_indexed(self : BufferGeometry) -> BufferGeometry {
+  let out = BufferGeometry::new()
+  let indices : Array[Int] = []
+  let indexed = match self.index_ {
+    Some(idx) => {
+      for i in 0..idx.length() {
+        indices.push(idx.get_index(i))
+      }
+      true
+    }
+    None => false
+  }
+  for name in self.attributes.keys() {
+    match self.attributes.get(name) {
+      Some(a) => {
+        let b = if indexed && !a.instanced { a.gather(indices) } else { a.clone() }
+        out.attributes.set(name, b)
+      }
+      None => ()
+    }
+  }
+  for g in self.groups {
+    out.groups.push(g)
+  }
+  out.draw_start = self.draw_start
+  out.draw_count = self.draw_count
+  out.is_instanced = self.is_instanced
+  out.instance_count = self.instance_count
+  out
+}
+
+///| `convertBufferAttribute`: items `indices[0], indices[1], ...` of `self`, in the
+///| same storage type, item size and normalization; items that do not exist are zeros.
+fn BufferAttribute::gather(self : BufferAttribute, indices : Array[Int]) -> BufferAttribute {
+  let sz = self.item_size.max(0)
+  let n = self.count()
+  let len = indices.length() * sz
+  let array = match self.array {
+    Float32(a) => {
+      let o : FixedArray[Float] = FixedArray::make(len, 0.0)
+      for i, v in indices {
+        if v >= 0 && v < n {
+          for k in 0..sz {
+            o[i * sz + k] = a[v * sz + k]
+          }
+        }
+      }
+      Float32(o)
+    }
+    Uint16(a) => {
+      let o : FixedArray[Int] = FixedArray::make(len, 0)
+      for i, v in indices {
+        if v >= 0 && v < n {
+          for k in 0..sz {
+            o[i * sz + k] = a[v * sz + k]
+          }
+        }
+      }
+      Uint16(o)
+    }
+    Uint32(a) => {
+      let o : FixedArray[Int] = FixedArray::make(len, 0)
+      for i, v in indices {
+        if v >= 0 && v < n {
+          for k in 0..sz {
+            o[i * sz + k] = a[v * sz + k]
+          }
+        }
+      }
+      Uint32(o)
+    }
+  }
+  BufferAttribute::{ ..self, id: NEXT_ATTRIBUTE_ID.fetch_add(1), array, version: 0 }
 }

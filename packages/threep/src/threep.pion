@@ -73,6 +73,8 @@ pub use core::InstancedBufferAttribute
 pub use core::InstancedBufferGeometry
 pub use core::InstancedMesh
 pub use core::Instances
+pub use core::project
+pub use core::unproject
 
 pub use geometries::BoxGeometry
 pub use geometries::PlaneGeometry
@@ -130,6 +132,8 @@ pub use materials::ShaderMaterial
 pub use materials::RawShaderMaterial
 pub use materials::ShaderSource
 pub use materials::UniformValue
+pub use materials::Uniform
+pub use materials::share_uniforms
 pub use materials::BlendingFactor
 pub use materials::BlendingEquation
 
