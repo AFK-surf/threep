@@ -38,6 +38,16 @@ fn must_compile(key : ProgramKey) -> CompiledProgram {
           panic("\{key.cache_key()}: vector relational operator `\{bad}` in GLSL")
         }
       }
+      // Metal accepts one [[position]] per stage input: the fragment entry reads it
+      // from its stage_in struct only.
+      let fs_at = p.msl_source.index_of("fragment ")
+      if fs_at >= 0 {
+        let sig = p.msl_source.slice(fs_at, p.msl_source.length())
+        let line_end = sig.index_of("\n")
+        if line_end > 0 && sig.slice(0, line_end).contains("[[position]]") {
+          panic("\{key.cache_key()}: MSL fragment entry takes a second [[position]]")
+        }
+      }
       if !p.msl_source.contains("vertex ") || !p.msl_source.contains("fragment ") {
         panic("\{key.cache_key()}: MSL lacks entry points")
       }
@@ -147,6 +157,9 @@ test "uniform packing layout" {
     viewport_width: 640,
     viewport_height: 480,
     point_scale: 240.0,
+    target_width: 640,
+    target_height: 480,
+    shadows: [],
   }
   let f = pack_frame(fv)
   let l = FRAME_LIGHTS_OFFSET
@@ -181,6 +194,9 @@ fn frame_with_dirs(n : Int) -> FrameValues {
     viewport_width: 1,
     viewport_height: 1,
     point_scale: 0.5,
+    target_width: 1,
+    target_height: 1,
+    shadows: [],
   }
 }
 
@@ -269,5 +285,56 @@ test "dfg lut matches the r187 data" {
     if d.is_nan() || d < 0.0 || d > 1.0 {
       panic("lut value \{h}")
     }
+  }
+}
+
+test "m2 variants translate: maps, physical layers, env, shadows, instancing, depth only" {
+  let base = ProgramKey::{
+    ..ProgramKey::new(.Physical),
+    num_dir: 2,
+    num_spot: 1,
+    num_point: 1,
+    num_hemi: 1,
+    use_map: true,
+    use_alpha_map: true,
+    use_ao_map: true,
+    use_emissive_map: true,
+    use_normal_map: true,
+    use_roughness_map: true,
+    use_metalness_map: true,
+    map_flips: 5,
+    clearcoat: true,
+    sheen: true,
+    env_map: true,
+    env_max_lod: 5,
+    env_size: 256,
+    shadow_type: 2,
+    num_dir_shadows: 1,
+    num_spot_shadows: 1,
+    has_normal: true,
+    instancing: true,
+    instancing_color: true,
+    double_sided: true,
+  }
+  let _ = must_compile(base)
+  let _ = must_compile(ProgramKey::{ ..base, shadow_type: 1, use_tangent: true })
+  let _ = must_compile(ProgramKey::{ ..base, kind: .Standard, clearcoat: false, sheen: false, flat_shading: true })
+  for kind in [materials::MaterialKind::Lambert, .Phong, .Basic] {
+    let _ = must_compile(ProgramKey::{ ..base, kind, env_map: false, clearcoat: false, sheen: false })
+  }
+  let _ = must_compile(ProgramKey::{ ..ProgramKey::new(.Depth), depth_only: true, instancing: true })
+  let _ = must_compile(ProgramKey::{ ..ProgramKey::new(.Depth), depth_only: true })
+  // An alpha-tested shadow caster: map and alphaMap read in the depth pass.
+  let cut = must_compile(ProgramKey::{
+    ..ProgramKey::new(.Depth),
+    depth_only: true,
+    alpha_test: true,
+    use_map: true,
+    map_flip_y: true,
+    use_alpha_map: true,
+    instancing: true,
+  })
+  if cut.textures.length() != 2 || !cut.glsl_fragment.contains("discard") {
+    panic("alpha-tested depth pass: \{cut.textures.length()} textures")
   }
 }

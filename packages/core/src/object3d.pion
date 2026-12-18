@@ -5,6 +5,7 @@
 
 import "math"
 import "materials"
+import "textures"
 
 ///| Linear (`Fog`) or exponential squared (`FogExp2`) fog.
 pub enum Fog {
@@ -27,6 +28,14 @@ pub struct SceneProps {
   mut background : Option[math::Color]
   mut fog : Option[Fog]
   mut override_material : Option[materials::Material]
+  ///| `scene.environment`: the default `env_map` of every `MeshStandardMaterial`
+  ///| (a `PMREMGenerator` result, or an equirectangular texture the renderer
+  ///| converts once).
+  mut environment : Option[textures::Texture]
+  ///| `scene.environmentIntensity` (multiplies `env_map_intensity` for `environment`).
+  mut environment_intensity : Double
+  ///| `scene.environmentRotation` (radians, XYZ).
+  mut environment_rotation : math::Euler
 }
 
 ///| Geometry + material of a `Mesh`, `Line` or `Points`.
@@ -76,6 +85,27 @@ pub enum LightKind {
   Spot
 }
 
+///| `LightShadow` (r187): `DirectionalLightShadow` (orthographic camera -5..5,
+///| near 0.5, far 500) or `SpotLightShadow` (perspective camera fov 50, near 0.5,
+///| far 500, set from the light every frame).
+pub struct LightShadow {
+  mut camera : Object3D
+  mut intensity : Double
+  mut bias : Double
+  mut normal_bias : Double
+  mut radius : Double
+  ///| `mapSize` (width, height) in texels.
+  mut map_width : Int
+  mut map_height : Int
+  ///| `SpotLightShadow.focus` / `.aspect`.
+  mut focus : Double
+  mut aspect : Double
+  ///| `shadow.matrix`: world space to shadow map texture coordinates.
+  mut matrix : math::Matrix4
+  mut auto_update : Bool
+  mut needs_update : Bool
+}
+
 ///| Light properties (`AmbientLight` ... `SpotLight`). Directional and spot lights
 ///| shine from the node's world position toward `target`'s world position.
 pub struct Light {
@@ -93,6 +123,8 @@ pub struct Light {
   ///| Spot penumbra fraction `[0, 1]`.
   mut penumbra : Double
   mut target : Object3D
+  ///| `light.shadow` (directional and spot lights).
+  mut shadow : Option[LightShadow]
 }
 
 ///| What a node is.
@@ -103,6 +135,8 @@ pub enum Kind {
   Mesh(Drawable)
   Line(Drawable, LineMode)
   Points(Drawable)
+  ///| `InstancedMesh`: a mesh drawn `count` times with per-instance matrices / colors.
+  InstancedMesh(Drawable, Instances)
   CameraNode(Camera)
   LightNode(Light)
 }
@@ -421,7 +455,7 @@ pub fn Object3D::get_object_by_name(self : Object3D, name : String) -> Option[Ob
 pub fn Object3D::drawable(self : Object3D) -> Option[Drawable] {
   match self.kind {
     Mesh(d) | Points(d) => Some(d)
-    Line(d, _) => Some(d)
+    Line(d, _) | InstancedMesh(d, _) => Some(d)
     _ => None
   }
 }
@@ -463,7 +497,16 @@ pub struct Scene {}
 
 ///| `new Scene()`.
 pub fn Scene::new() -> Object3D {
-  Object3D::with_kind(Scene(SceneProps::{ background: None, fog: None, override_material: None }))
+  Object3D::with_kind(
+    Scene(SceneProps::{
+      background: None,
+      fog: None,
+      override_material: None,
+      environment: None,
+      environment_intensity: 1.0,
+      environment_rotation: math::Euler::zero(),
+    }),
+  )
 }
 
 ///| `scene.background = color` (no-op on non-scene nodes).
@@ -642,7 +685,83 @@ pub fn Light::node(kind : LightKind, into color : math::Color, intensity : Doubl
       angle: math::PI / 3.0,
       penumbra: 0.0,
       target: Object3D::new(),
+      shadow: match kind {
+        Directional => {
+          let cam = OrthographicCamera::new(left=-5.0, right=5.0, top=5.0, bottom=-5.0, near=0.5, far=500.0)
+          Some(LightShadow::new(cam))
+        }
+        Spot => Some(LightShadow::new(PerspectiveCamera::new(fov=50.0, aspect=1.0, near=0.5, far=500.0)))
+        _ => None
+      },
     }),
   )
   o
+}
+
+///| A `LightShadow` around `camera` with r187 defaults (intensity 1, bias 0,
+///| normalBias 0, radius 1, 512 x 512).
+pub fn LightShadow::new(camera : Object3D) -> LightShadow {
+  LightShadow::{
+    camera,
+    intensity: 1.0,
+    bias: 0.0,
+    normal_bias: 0.0,
+    radius: 1.0,
+    map_width: 512,
+    map_height: 512,
+    focus: 1.0,
+    aspect: 1.0,
+    matrix: math::Matrix4::identity(),
+    auto_update: true,
+    needs_update: false,
+  }
+}
+
+///| `LightShadow.updateMatrices(light)` (+ `SpotLightShadow` camera update): the
+///| shadow camera at the light looking at its target, and `matrix` mapping world
+///| positions to `[0, 1]` shadow map coordinates and depth.
+pub fn LightShadow::update_matrices(self : LightShadow, light_node : Object3D) -> Unit {
+  let light = match light_node.light() {
+    Some(l) => l
+    None => return
+  }
+  let cam = match self.camera.camera() {
+    Some(c) => c
+    None => return
+  }
+  if light.kind.to_int() == LightKind::Spot.to_int() {
+    let fov = math::RAD2DEG * 2.0 * light.angle * self.focus
+    let aspect = self.map_width.to_double() / self.map_height.to_double() * self.aspect
+    let far = if light.distance != 0.0 { light.distance } else { cam.far }
+    if fov != cam.fov || aspect != cam.aspect || far != cam.far {
+      cam.fov = fov
+      cam.aspect = aspect
+      cam.far = far
+      cam.update_projection_matrix()
+    }
+  }
+  let pos = math::Vector3::from_matrix_position(light_node.matrix_world)
+  self.camera.position = pos
+  let target = math::Vector3::from_matrix_position(light.target.matrix_world)
+  self.camera.look_at(target)
+  self.camera.update_matrix_world()
+  let proj_screen = cam.projection_matrix.multiply(cam.matrix_world_inverse)
+  let bias = match cam.coordinate_system {
+    WebGPU =>
+    math::Matrix4::set(0.5, 0.0, 0.0, 0.5, 0.0, 0.5, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    WebGL =>
+    math::Matrix4::set(0.5, 0.0, 0.0, 0.5, 0.0, 0.5, 0.0, 0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0)
+  }
+  self.matrix = bias.multiply(proj_screen)
+}
+
+///| `LightKind` as an integer.
+pub fn LightKind::to_int(self : LightKind) -> Int {
+  match self {
+    Ambient => 0
+    Hemisphere => 1
+    Directional => 2
+    Point => 3
+    Spot => 4
+  }
 }

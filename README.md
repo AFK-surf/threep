@@ -2,21 +2,24 @@
 
 ThreeP is a 3D engine written in 100% pure [Pion](https://github.com/AFK-surf/pion) whose API follows [Three.js](https://threejs.org) r187 and whose output is checked pixel by pixel against real Three.js r187 renders.
 
-- **Same API shape as Three.js**: `Scene`, `Object3D`, `PerspectiveCamera`, `BufferGeometry`, `Mesh*Material`, lights, fog and tone mapping, with right-handed Y-up coordinates, radians, column-major matrices and Linear-sRGB color management.
-- **Same pixels as Three.js**: shading follows the r187 `ShaderChunk` sources line by line, written once as WGSL and translated to GLSL ES 3.00 and MSL 2.x.
-- **No duplicated wheels**: WGSL translation, color parsing and image codecs come from [`pion-packages`](https://github.com/AFK-surf/pion-packages) (`wgsl`, `css_color`, `png`, `jpeg`, `webp`, ...); the native GPU layer (EGL/GLES3 and Metal, offscreen) comes from [`pion-native`](https://github.com/AFK-surf/pion-native) `gpu`; windows and input come from [`invar`](https://github.com/AFK-surf/invar). This repository contains no C, Objective-C or windowing code.
+- **Same API shape as Three.js**: `Scene`, `Object3D`, `PerspectiveCamera`, `BufferGeometry`, `Mesh*Material`, `ShaderMaterial`, lights and shadows, fog, image-based lighting and tone mapping, with right-handed Y-up coordinates, radians, column-major matrices and Linear-sRGB color management.
+- **Same pixels as Three.js**: shading follows the r187 `ShaderChunk` sources line by line, written once as WGSL and translated to GLSL ES 3.00 and MSL 2.x; user GLSL (`ShaderMaterial` / `RawShaderMaterial`) is compiled to both by `pion-packages` `glsl`.
+- **No duplicated wheels**: WGSL translation, color parsing and image codecs come from [`pion-packages`](https://github.com/AFK-surf/pion-packages) (`wgsl`, `glsl`, `rgbe`, `css_color`, `png`, `jpeg`, `webp`, ...); the native GPU layer (EGL/GLES3 and Metal, offscreen) comes from [`pion-native`](https://github.com/AFK-surf/pion-native) `gpu`; windows and input come from [`invar`](https://github.com/AFK-surf/invar). This repository contains no C, Objective-C or windowing code.
 
 ## Layout
 
 ```text
 packages/math        Vector2/3/4, Matrix3/4, Quaternion, Euler, Color, Box3, Sphere, Plane, Frustum, Ray, MathUtils
-packages/core        Object3D, Scene, Group, BufferAttribute, BufferGeometry, cameras, Raycaster, Clock
-packages/geometries  Box, Sphere, Plane, Cylinder, Cone, Torus, TorusKnot, Circle, Ring, Icosahedron
-packages/textures    Texture, DataTexture, RenderTarget, TextureLoader
-packages/materials   Basic, Normal, Depth, Lambert, Phong, Standard, LineBasic, Points
+packages/core        Object3D, Scene, Group, BufferAttribute, BufferGeometry, Instanced*, cameras, Raycaster, Clock
+packages/geometries  Box, Sphere, Plane, Cylinder, Cone, Torus, TorusKnot, Circle, Ring, Icosahedron, Extrude,
+                     Tube, RoundedBox; Shape, Path, curves, CatmullRomCurve3, earcut
+packages/textures    Texture, DataTexture (8-bit, half and float; RGBA, RG, Red), DepthTexture, RenderTarget,
+                     TextureLoader, HDRLoader / RGBELoader
+packages/materials   Basic, Normal, Depth, Lambert, Phong, Standard, Physical, LineBasic, Points, Shader, RawShader
 packages/lights      Ambient, Hemisphere, Directional, Point, Spot
 packages/shaders     WGSL shader generator (r187 ShaderChunk semantics)
-packages/renderer    WebGLRenderer-compatible renderer on the pion-native gpu device
+packages/renderer    WebGLRenderer-compatible renderer on the pion-native gpu device: shadow maps, PMREMGenerator,
+                     instancing, ShaderMaterial
 packages/threep      Facade: `import "threep"` (consumer/: its tests, as a downstream package sees it)
 tools/oracle         Three.js r187 reference renders and pixel comparison
 ```
@@ -31,7 +34,7 @@ The unit tests render on the real device: EGL/GLES3 (Mesa llvmpipe on headless L
 
 ## Three.js r187 parity
 
-`tools/oracle` renders the ten benchmark scenes with real Three.js `0.187.0` in headless Chromium (WebGL2, `antialias: false`, 512×512); `pionc run tools/oracle/render -- <dir>` renders the same scenes (`tools/oracle/scenes`, identical parameters and creation order) with ThreeP. Two references are kept, each with a `manifest.json` naming the browser and GL renderer:
+`tools/oracle` renders the sixteen benchmark scenes with real Three.js `0.187.0` in headless Chromium (WebGL2, `antialias: false`, 512×512); `pionc run tools/oracle/render -- <dir>` renders the same scenes (`tools/oracle/scenes`, identical parameters and creation order) with ThreeP. Two references are kept, each with a `manifest.json` naming the browser and GL renderer:
 
 | Reference | Command (in `tools/oracle`, after `npm ci`) | Gate (`compare.py --gate`) |
 |---|---|---|
@@ -46,8 +49,10 @@ Interior pixels exclude 1-pixel edges (silhouettes, nearest-filtered texel bound
 - Points are drawn as screen-space squares of `size` pixels (times the pixel ratio, with `sizeAttenuation` under a perspective camera), expanded in the vertex shader: neither WGSL nor Metal can size point primitives.
 - Lights share 256 `vec4` uniform slots (directional 2, point 2, spot 4, hemisphere 3 each; for example 128 directional lights). Lights past that are dropped in slot order, the same way for the program and the uniform block.
 - Line width is always 1 pixel (as in WebGL on most platforms).
-- Not supported yet by the `gpu` device (pion-native `gpu` 0.1), to be added upstream in M2: `material.polygon_offset` and the `NearestMipmapNearest` / `LinearMipmapNearest` / `NearestMipmapLinear` minification filters. `render` returns an error for them instead of drawing without them.
-- A `Points` object is always drawn as sprites: with a `PointsMaterial` of its `size`, with any other material (for example `scene.override_material`) of 1 pixel. A points geometry with a `uv` attribute samples its map at that uv (`USE_POINTS_UV`), otherwise across the sprite (`gl_PointCoord`).
+- A `Points` object with a built-in material is drawn as sprites: with a `PointsMaterial` of its `size`, with any other material (for example `scene.override_material`) of 1 pixel. A points geometry with a `uv` attribute samples its map at that uv (`USE_POINTS_UV`), otherwise across the sprite (`gl_PointCoord`). With a `ShaderMaterial` it is drawn as `GL_POINTS` sized by the shader's `gl_PointSize`.
+- `PMREMGenerator` follows r187 (cube faces, GGX importance sampling, the blur levels) on 2D atlases: the `gpu` device has no cube textures, so each level is a row of six bordered faces sampled as a seamless cube.
+- `ShaderMaterial` / `RawShaderMaterial`: GLSL ES 1.00 / 3.00 through `glsl::compile_program_with_options`, with the r187 `WebGLProgram` prefix (built-in uniforms and attributes, `USE_INSTANCING`, `USE_COLOR`, ..., `linearToOutputTexel`, `toneMapping`), `gl_FragCoord` / `dFdy` with WebGL's bottom-left origin and `flipY` images sampled upright. Supported `#include`s: `colorspace_fragment`, `tonemapping_fragment`, `colorspace_pars_fragment`, `tonemapping_pars_fragment`; other chunks, `samplerCube` uniforms and geometry attributes the shader names but the geometry lacks are reported by `render` as errors.
+- The `gpu` device rasterizes with a top-left origin, WebGL on GLES bottom-up: the same triangles are set up mirrored, so a nearest texel boundary or a mip level chosen exactly on a tie can round the other way. `13_custom_blend_polygon_offset` repeats its six filter textures twice (at four repeats 142 nearest-filtered pixels hit such ties) and `14_shader_material_glsl` samples its sphere texture without mipmaps (13 silhouette pixels picked another level).
 
 ## License
 

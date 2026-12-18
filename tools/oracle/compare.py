@@ -49,6 +49,12 @@ SCENES = [
     "06_phong_specular",
     "07_alpha_fog",
     "08_pbr_direct_tonemap",
+    "09_pbr_maps_physical",
+    "10_shadows_pcfsoft",
+    "11_ibl_hdr_tonemapping",
+    "12_instanced_geometries",
+    "13_custom_blend_polygon_offset",
+    "14_shader_material_glsl",
 ]
 
 # Largest neighbour difference (levels) a pixel may have and still be interior.

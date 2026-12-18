@@ -8,6 +8,7 @@ import "jpeg"
 import "webp"
 import "bmp"
 import "gif"
+import "rgbe"
 
 ///|
 pub enum Wrapping {
@@ -34,7 +35,21 @@ pub fn Filter::uses_mipmaps(self : Filter) -> Bool {
   }
 }
 
-///| Pixel layout of the texture data.
+///| `texture.format` (r187 `RGBAFormat`, `RGFormat`, `RedFormat`).
+pub enum PixelFormat {
+  RGBAFormat
+  RGFormat
+  RedFormat
+}
+
+///| `texture.type` (r187 `UnsignedByteType`, `HalfFloatType`, `FloatType`).
+pub enum DataType {
+  UnsignedByteType
+  HalfFloatType
+  FloatType
+}
+
+///| Pixel layout of the texture data: a `PixelFormat` + `DataType` pair.
 pub enum TextureFormat {
   ///| 4 x 8-bit unsigned normalized (`RGBAFormat` + `UnsignedByteType`).
   Rgba8
@@ -42,14 +57,120 @@ pub enum TextureFormat {
   Rg16Float
   ///| 4 x IEEE half float bit patterns (`RGBAFormat` + `HalfFloatType`).
   Rgba16Float
+  ///| 4 x little-endian float32 (`RGBAFormat` + `FloatType`).
+  Rgba32Float
+  ///| 2 x 8-bit unsigned normalized (`RGFormat` + `UnsignedByteType`).
+  Rg8
+  ///| 2 x little-endian float32 (`RGFormat` + `FloatType`).
+  Rg32Float
+  ///| 1 x 8-bit unsigned normalized (`RedFormat` + `UnsignedByteType`).
+  R8
+  ///| 1 x IEEE half float bit pattern (`RedFormat` + `HalfFloatType`).
+  R16Float
+  ///| 1 x little-endian float32 (`RedFormat` + `FloatType`).
+  R32Float
+}
+
+///| The layout of a `format` / `type` pair.
+pub fn TextureFormat::of(format : PixelFormat, data_type : DataType) -> TextureFormat {
+  match (format, data_type) {
+    (RGBAFormat, UnsignedByteType) => Rgba8
+    (RGBAFormat, HalfFloatType) => Rgba16Float
+    (RGBAFormat, FloatType) => Rgba32Float
+    (RGFormat, UnsignedByteType) => Rg8
+    (RGFormat, HalfFloatType) => Rg16Float
+    (RGFormat, FloatType) => Rg32Float
+    (RedFormat, UnsignedByteType) => R8
+    (RedFormat, HalfFloatType) => R16Float
+    (RedFormat, FloatType) => R32Float
+  }
+}
+
+///| `texture.format`.
+pub fn TextureFormat::pixel_format(self : TextureFormat) -> PixelFormat {
+  match self {
+    Rgba8 | Rgba16Float | Rgba32Float => RGBAFormat
+    Rg8 | Rg16Float | Rg32Float => RGFormat
+    R8 | R16Float | R32Float => RedFormat
+  }
+}
+
+///| `texture.type`.
+pub fn TextureFormat::data_type(self : TextureFormat) -> DataType {
+  match self {
+    Rgba8 | Rg8 | R8 => UnsignedByteType
+    Rgba16Float | Rg16Float | R16Float => HalfFloatType
+    Rgba32Float | Rg32Float | R32Float => FloatType
+  }
+}
+
+///| Components per texel.
+pub fn TextureFormat::components(self : TextureFormat) -> Int {
+  match self.pixel_format() {
+    RGBAFormat => 4
+    RGFormat => 2
+    RedFormat => 1
+  }
+}
+
+///| Bytes per component.
+pub fn TextureFormat::component_bytes(self : TextureFormat) -> Int {
+  match self.data_type() {
+    UnsignedByteType => 1
+    HalfFloatType => 2
+    FloatType => 4
+  }
 }
 
 ///| Bytes per texel.
 pub fn TextureFormat::bytes_per_texel(self : TextureFormat) -> Int {
-  match self {
-    Rgba8 => 4
-    Rg16Float => 4
-    Rgba16Float => 8
+  self.components() * self.component_bytes()
+}
+
+///| The data expanded to the device format that holds it: `Rg16Float` is kept, every
+///| other one- and two-component layout becomes four components with the missing
+///| ones filled as a WebGL 2 sampler reads them (`G = B = 0`, `A = 1`), so `.r` /
+///| `.rg` / `.rgba` sample exactly what `RedFormat` / `RGFormat` would give.
+pub fn expand_to_device(format : TextureFormat, data : Bytes, texels : Int) -> (TextureFormat, Bytes) {
+  match format {
+    Rgba8 | Rgba16Float | Rgba32Float | Rg16Float => (format, data)
+    R8 | Rg8 => {
+      let c = format.components()
+      let out = Bytes::new(texels * 4)
+      for i in 0..texels {
+        out[i * 4] = data[i * c]
+        if c == 2 {
+          out[i * 4 + 1] = data[i * c + 1]
+        }
+        out[i * 4 + 3] = b'\xFF'
+      }
+      (Rgba8, out)
+    }
+    R16Float => {
+      let out = Bytes::new(texels * 8)
+      for i in 0..texels {
+        out[i * 8] = data[i * 2]
+        out[i * 8 + 1] = data[i * 2 + 1]
+        // half 1.0 = 0x3C00, little-endian
+        out[i * 8 + 7] = b'\x3C'
+      }
+      (Rgba16Float, out)
+    }
+    R32Float | Rg32Float => {
+      let c = format.components()
+      let out = Bytes::new(texels * 16)
+      for i in 0..texels {
+        for k in 0..c {
+          for j in 0..4 {
+            out[i * 16 + k * 4 + j] = data[(i * c + k) * 4 + j]
+          }
+        }
+        // float 1.0 = 0x3F800000, little-endian
+        out[i * 16 + 14] = b'\x80'
+        out[i * 16 + 15] = b'\x3F'
+      }
+      (Rgba32Float, out)
+    }
   }
 }
 
@@ -82,8 +203,29 @@ pub struct Texture {
   mut center : math::Vector2
   mut matrix_auto_update : Bool
   mut matrix : math::Matrix3
+  ///| A `DepthTexture`: the depth attachment of the render target it is set on.
+  mut is_depth_texture : Bool
+  ///| `texture.mapping`: how an environment map is addressed.
+  mut mapping : Mapping
   ///| Bumped by `needs_update()`; renderers re-upload when it changes.
   mut version : Int
+}
+
+///| `texture.mapping` (r187 `UVMapping`, `EquirectangularReflectionMapping`,
+///| `CubeUVReflectionMapping`: a `PMREMGenerator` result).
+pub enum Mapping {
+  UVMapping
+  EquirectangularReflectionMapping
+  CubeUVReflectionMapping
+}
+
+///|
+pub fn Mapping::eq(self : Mapping, o : Mapping) -> Bool {
+  match (self, o) {
+    (UVMapping, UVMapping) | (EquirectangularReflectionMapping, EquirectangularReflectionMapping) | (CubeUVReflectionMapping, CubeUVReflectionMapping) =>
+    true
+    _ => false
+  }
 }
 
 ///| `Texture` defaults: clamp, linear / trilinear filtering, mipmaps, `flip_y = true`.
@@ -106,6 +248,8 @@ pub fn Texture::new(image : TextureImage) -> Texture {
     center: math::Vector2::zero(),
     matrix_auto_update: true,
     matrix: math::Matrix3::identity(),
+    is_depth_texture: false,
+    mapping: UVMapping,
     version: 0,
   }
 }
@@ -123,6 +267,31 @@ pub fn DataTexture::new(data : Bytes, width : Int, height : Int, format~ : Textu
   t.generate_mipmaps = false
   t.unpack_alignment = 1
   t.version = 1
+  t
+}
+
+///| `DataTexture` of float32 values (`FloatType`): `values` holds `width * height`
+///| texels of `format`'s components.
+pub fn DataTexture::from_floats(values : FixedArray[Float], width : Int, height : Int, format~ : PixelFormat = RGBAFormat) -> Texture {
+  let b = Bytes::new(values.length() * 4)
+  for i, v in values {
+    b.write_f32_le(i * 4, v)
+  }
+  DataTexture::new(b, width, height, format=TextureFormat::of(format, FloatType))
+}
+
+///| Namespace for the `DepthTexture` constructor.
+pub struct DepthTexture {}
+
+///| `new DepthTexture(width, height)`: set it as a render target's `depth_texture`
+///| and the target's depth buffer becomes sampleable (nearest filtering, no flip).
+pub fn DepthTexture::new(width : Int, height : Int) -> Texture {
+  let t = Texture::new(TextureImage::{ width, height, format: R32Float, data: Bytes::new(0) })
+  t.mag_filter = Nearest
+  t.min_filter = Nearest
+  t.flip_y = false
+  t.generate_mipmaps = false
+  t.is_depth_texture = true
   t
 }
 
@@ -169,24 +338,42 @@ pub struct RenderTarget {
   mut texture : Texture
   mut depth_buffer : Bool
   mut samples : Int
+  ///| `depthTexture`: the depth buffer as a sampleable `DepthTexture`.
+  mut depth_texture : Option[Texture]
 }
 
-///|
-pub fn RenderTarget::new(width : Int, height : Int, depth_buffer~ : Bool = true, samples~ : Int = 0) -> RenderTarget {
-  let tex = Texture::new(TextureImage::{ width, height, format: Rgba8, data: Bytes::new(0) })
-  tex.generate_mipmaps = false
-  tex.min_filter = Linear
+///| `new WebGLRenderTarget(width, height, { type, depthBuffer, depthTexture, samples,
+///| generateMipmaps, minFilter })`: `data_type` `UnsignedByteType` (RGBA8) or
+///| `HalfFloatType` (RGBA16F).
+pub fn RenderTarget::new(
+  width : Int,
+  height : Int,
+  depth_buffer~ : Bool = true,
+  samples~ : Int = 0,
+  data_type~ : DataType = UnsignedByteType,
+  depth_texture? : Texture,
+  generate_mipmaps~ : Bool = false,
+  min_filter~ : Filter = Linear,
+) -> RenderTarget {
+  let format = TextureFormat::of(RGBAFormat, data_type)
+  let tex = Texture::new(TextureImage::{ width, height, format, data: Bytes::new(0) })
+  tex.generate_mipmaps = generate_mipmaps
+  tex.min_filter = min_filter
   // RenderTarget.js: the texture options default to flipY = false.
   tex.flip_y = false
-  RenderTarget::{ width, height, texture: tex, depth_buffer, samples }
+  RenderTarget::{ width, height, texture: tex, depth_buffer: depth_buffer || depth_texture is Some(_), samples, depth_texture }
 }
 
 ///|
 pub fn RenderTarget::set_size(self : RenderTarget, width : Int, height : Int) -> Unit {
   self.width = width
   self.height = height
-  self.texture.image = TextureImage::{ width, height, format: Rgba8, data: Bytes::new(0) }
+  self.texture.image = TextureImage::{ width, height, format: self.texture.image.format, data: Bytes::new(0) }
   self.texture.needs_update()
+  if self.depth_texture is Some(d) {
+    d.image = TextureImage::{ width, height, format: d.image.format, data: Bytes::new(0) }
+    d.needs_update()
+  }
 }
 
 ///| Image container formats recognized by `TextureLoader`.
@@ -293,4 +480,64 @@ pub fn TextureLoader::parse(self : TextureLoader, data : Bytes) -> Result[Textur
     }
     Err(e) => Err(e)
   }
+}
+
+///| `HDRLoader` (r187 `examples/jsm/loaders/HDRLoader.js`; `RGBELoader` is its
+///| deprecated alias): decodes Radiance `.hdr` bytes with `pion-packages` `rgbe`
+///| into a linear-sRGB `DataTexture` of `HalfFloatType` (default) or `FloatType`,
+///| linear filtering, no mipmaps, `flip_y = true`.
+pub struct HDRLoader {
+  mut data_type : DataType
+}
+
+///| Namespace for `RGBELoader::new` (deprecated alias of `HDRLoader` in r187).
+pub struct RGBELoader {}
+
+///| `new RGBELoader()`: an `HDRLoader`.
+pub fn RGBELoader::new() -> HDRLoader {
+  HDRLoader::new()
+}
+
+///|
+pub fn HDRLoader::new() -> HDRLoader {
+  HDRLoader::{ data_type: HalfFloatType }
+}
+
+///| `setDataType(type)`: `HalfFloatType` or `FloatType`.
+pub fn HDRLoader::set_data_type(self : HDRLoader, data_type : DataType) -> HDRLoader {
+  self.data_type = data_type
+  self
+}
+
+///| Decodes `data` (`loader.parse(buffer)` + `DataTextureLoader` defaults).
+pub fn HDRLoader::parse(self : HDRLoader, data : Bytes) -> Result[Texture, String] {
+  let limits = rgbe::DecodeLimits::default()
+  let (w, h, bytes, format) = match self.data_type {
+    FloatType =>
+    match rgbe::decode_with_limits(data, limits) {
+      Ok(img) => {
+        let b = Bytes::new(img.rgba32f.length() * 4)
+        for i, v in img.rgba32f {
+          b.write_f32_le(i * 4, v)
+        }
+        (img.width, img.height, b, Rgba32Float)
+      }
+      Err(e) => return Err("hdr: " + e.to_string())
+    }
+    _ =>
+    match rgbe::decode_to_rgba16f(data, limits) {
+      Ok((w, h, b)) => (w, h, b, Rgba16Float)
+      Err(e) => return Err("hdr: " + e.to_string())
+    }
+  }
+  let t = DataTexture::new(bytes, w, h, format~)
+  t.color_space = .LinearSRGB
+  // FloatType: NearestFilter, the only filtering the device has for float32 textures
+  // (`PMREMGenerator` filters such a source through a half-float copy).
+  let filter : Filter = if format is Rgba32Float { Nearest } else { Linear }
+  t.mag_filter = filter
+  t.min_filter = filter
+  t.generate_mipmaps = false
+  t.flip_y = true
+  Ok(t)
 }

@@ -14,8 +14,8 @@ import "gpu"
 import "png"
 
 ///| Floats per interleaved vertex: position (3), normal (3), uv (2), color (4),
-///| point sprite corner (2).
-let VERTEX_FLOATS : Int = 14
+///| point sprite corner (2), tangent (4).
+let VERTEX_FLOATS : Int = 18
 
 ///| Geometry modes, each with its own buffers (`geometry_key`): one geometry drawn
 ///| as a mesh, a wireframe, lines and points in one frame keeps all of them.
@@ -34,6 +34,21 @@ let SPRITE_CORNERS : FixedArray[Double] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0
 
 fn geometry_key(g : core::BufferGeometry, mode : Int) -> Int {
   g.id * MODE_COUNT + mode
+}
+
+///| A vertex buffer uploaded from one attribute (instanced or a `ShaderMaterial`
+///| attribute stream), shared by every geometry / instanced mesh using it.
+struct AttributeBuffer {
+  version : Int
+  repeat : Int
+  buffer : gpu::Buffer
+  ///| Geometry ids (>= 0) and instanced meshes (`object_owner`) using the buffer.
+  owners : Array[Int]
+}
+
+///| Owner key of an instanced mesh's buffers (geometry ids are >= 0).
+fn object_owner(obj : core::Object3D) -> Int {
+  -1 - obj.id
 }
 
 struct GeometryBuffers {
@@ -64,9 +79,30 @@ struct RenderTargetEntry {
   height : Int
   samples : Int
   depth : Bool
+  hdr : Bool
+  mipmaps : Bool
   target : gpu::RenderTarget
   ///| The target's color texture handle (owned by the target).
   texture : gpu::Texture
+  ///| The depth buffer as a texture (`renderTarget.depthTexture`), owned by the target.
+  depth_texture : Option[gpu::Texture]
+  ///| Id of the `DepthTexture` currently mapped to `depth_texture` (-1: none).
+  mut depth_texture_id : Int
+}
+
+///| A light's shadow map (`shadow.map` with its `DepthTexture`).
+struct ShadowMapEntry {
+  width : Int
+  height : Int
+  target : gpu::RenderTarget
+  depth_texture : gpu::Texture
+}
+
+///| `renderer.shadowMap.type` (r187: `PCFSoftShadowMap` is drawn as `PCFShadowMap`).
+pub enum ShadowMapType {
+  BasicShadowMap
+  PCFShadowMap
+  PCFSoftShadowMap
 }
 
 ///| One entry of the render list (`renderItem`).
@@ -102,6 +138,8 @@ pub struct WebGLRenderer {
   priv geometries : Map[Int, GeometryBuffers]
   priv textures : Map[Int, TextureEntry]
   priv targets : Map[Int, RenderTargetEntry]
+  ///| `DepthTexture` id -> id of the render target (color texture id) it belongs to.
+  priv depth_textures : Map[Int, Int]
   priv mut object_buffers : Array[gpu::Buffer]
   priv mut frame_buffer : Option[gpu::Buffer]
   priv mut dfg : Option[TextureEntry]
@@ -117,6 +155,21 @@ pub struct WebGLRenderer {
   priv mut clear_frame : Option[gpu::Buffer]
   priv mut clear_object : Option[gpu::Buffer]
   priv mut clear_quad : Option[gpu::Buffer]
+  ///| `renderer.shadowMap.enabled` / `.type`.
+  mut shadow_map_enabled : Bool
+  mut shadow_map_type : ShadowMapType
+  priv shadow_maps : Map[Int, ShadowMapEntry]
+  ///| Per-instance vertex buffers of `InstancedMesh` / instanced attributes, by
+  ///| attribute id: (byte size, buffer).
+  priv instance_buffers : Map[Int, AttributeBuffer]
+  ///| Attribute ids each owner (geometry id / `object_owner`) has buffers for.
+  priv owner_attrs : Map[Int, Array[Int]]
+  ///| PMREM atlases generated for equirectangular `scene.environment` / `env_map`
+  ///| textures: texture id -> (texture version, PMREM render target).
+  priv env_cache : Map[Int, (Int, textures::RenderTarget)]
+  priv mut shadow_frame : Array[gpu::Buffer]
+  ///| Compiled `ShaderMaterial` programs by prefix flags and sources.
+  priv glsl_programs : Map[String, GlslProgram]
 }
 
 ///| `new WebGLRenderer({ antialias })` with a `width` x `height` drawing buffer.
@@ -154,6 +207,7 @@ pub fn WebGLRenderer::new(width : Int, height : Int, antialias~ : Bool = false) 
     geometries: Map::new(),
     textures: Map::new(),
     targets: Map::new(),
+    depth_textures: Map::new(),
     object_buffers: [],
     frame_buffer: None,
     dfg: None,
@@ -167,6 +221,14 @@ pub fn WebGLRenderer::new(width : Int, height : Int, antialias~ : Bool = false) 
     clear_frame: None,
     clear_object: None,
     clear_quad: None,
+    shadow_map_enabled: false,
+    shadow_map_type: PCFShadowMap,
+    shadow_maps: Map::new(),
+    instance_buffers: Map::new(),
+    owner_attrs: Map::new(),
+    env_cache: Map::new(),
+    glsl_programs: Map::new(),
+    shadow_frame: [],
   })
 }
 
@@ -260,6 +322,26 @@ pub fn WebGLRenderer::dispose_geometry(self : WebGLRenderer, g : core::BufferGeo
       self.geometries.remove(k)
     }
   }
+  // Attribute streams: released unless another geometry still uses them.
+  self.release_owner(g.id)
+}
+
+///| Releases an `InstancedMesh`'s instance matrix / color buffers (`dispose()`).
+pub fn WebGLRenderer::dispose_instanced_mesh(self : WebGLRenderer, obj : core::Object3D) -> Unit {
+  self.release_owner(object_owner(obj))
+}
+
+///| Releases a light's shadow map (`light.shadow.dispose()`); it is created again
+///| if the light casts shadows in a later frame.
+pub fn WebGLRenderer::dispose_light_shadow(self : WebGLRenderer, light : core::Object3D) -> Unit {
+  match self.shadow_maps.get(light.id) {
+    Some(e) => {
+      self.device.destroy_texture(e.depth_texture)
+      self.device.destroy_render_target(e.target)
+      self.shadow_maps.remove(light.id)
+    }
+    None => ()
+  }
 }
 
 ///| `texture.dispose()`: frees the GPU texture of `t` (samplers are shared and stay).
@@ -268,21 +350,71 @@ pub fn WebGLRenderer::dispose_texture(self : WebGLRenderer, t : textures::Textur
     self.device.destroy_texture(e.texture)
     self.textures.remove(t.id)
   }
+  // The PMREM atlas converted from it as an environment.
+  match self.env_cache.get(t.id) {
+    Some((_, rt)) => {
+      self.dispose_render_target(rt)
+      self.env_cache.remove(t.id)
+    }
+    None => ()
+  }
 }
 
 ///| `renderTarget.dispose()`: frees the GPU target of `rt` and its texture handle.
 pub fn WebGLRenderer::dispose_render_target(self : WebGLRenderer, rt : textures::RenderTarget) -> Unit {
   if self.targets.get(rt.texture.id) is Some(e) {
-    self.device.destroy_texture(e.texture)
-    self.device.destroy_render_target(e.target)
+    self.destroy_target_entry(e)
     self.targets.remove(rt.texture.id)
+  }
+  self.unmap_depth_textures(rt.texture.id)
+}
+
+///| Forgets every `DepthTexture` mapped to the render target `id`.
+fn WebGLRenderer::unmap_depth_textures(self : WebGLRenderer, id : Int) -> Unit {
+  let stale : Array[Int] = []
+  for k in self.depth_textures.keys() {
+    if self.depth_textures.get(k) == Some(id) {
+      stale.push(k)
+    }
+  }
+  for k in stale {
+    self.depth_textures.remove(k)
   }
 }
 
-///| GPU objects the renderer currently holds: (geometry buffer sets, textures, render
-///| targets, samplers). For tests and leak checks.
-pub fn WebGLRenderer::resource_counts(self : WebGLRenderer) -> (Int, Int, Int, Int) {
-  (self.geometries.length(), self.textures.length(), self.targets.length(), self.samplers.length())
+///| A texture the renderer draws into (a render target's color or depth texture):
+///| its row 0 is the top, so it is sampled with v flipped, like a flipY image.
+fn WebGLRenderer::is_target_texture(self : WebGLRenderer, t : textures::Texture) -> Bool {
+  self.targets.contains(t.id) || t.is_depth_texture && self.depth_textures.contains(t.id)
+}
+
+///| GPU objects the renderer currently holds, by kind. For tests and leak checks.
+pub fn WebGLRenderer::resource_counts(self : WebGLRenderer) -> ResourceCounts {
+  ResourceCounts::{
+    geometries: self.geometries.length(),
+    textures: self.textures.length(),
+    render_targets: self.targets.length(),
+    samplers: self.samplers.length(),
+    attribute_buffers: self.instance_buffers.length(),
+    shadow_maps: self.shadow_maps.length(),
+    environments: self.env_cache.length(),
+  }
+}
+
+///| `resource_counts`: GPU objects the renderer holds, by kind.
+#derive(Eq)
+pub val struct ResourceCounts {
+  ///| Geometry buffer sets (one per geometry and drawing mode).
+  geometries : Int
+  textures : Int
+  ///| Render targets, PMREM atlases included.
+  render_targets : Int
+  samplers : Int
+  ///| Instanced and `ShaderMaterial` attribute vertex buffers.
+  attribute_buffers : Int
+  shadow_maps : Int
+  ///| PMREM atlases converted from equirectangular environment textures.
+  environments : Int
 }
 
 fn WebGLRenderer::destroy_geometry_buffers(self : WebGLRenderer, e : GeometryBuffers) -> Unit {
@@ -360,7 +492,7 @@ fn iota(n : Int) -> Array[Int] {
 ///| an edited one another version.
 fn attribute_version(g : core::BufferGeometry) -> String {
   let sb = StringBuilder::new()
-  for name in ["position", "normal", "uv", "color"] {
+  for name in ["position", "normal", "uv", "color", "tangent"] {
     match g.get_attribute(name) {
       Some(a) => sb.write_string("\{a.id}.\{a.version},")
       None => sb.write_string("-,")
@@ -417,6 +549,7 @@ fn WebGLRenderer::geometry_buffers(self : WebGLRenderer, g : core::BufferGeometr
   let nrm = g.get_attribute("normal")
   let uv = g.get_attribute("uv")
   let col = g.get_attribute("color")
+  let tan = g.get_attribute("tangent")
   let base : Array[Int] = []
   match g.get_index() {
     Some(idx) => { for i in 0..idx.count() { base.push(idx.get_index(i)) } }
@@ -442,6 +575,9 @@ fn WebGLRenderer::geometry_buffers(self : WebGLRenderer, g : core::BufferGeometr
       if mode == MODE_POINTS {
         data[o + 12] = SPRITE_CORNERS[c * 2].to_float()
         data[o + 13] = SPRITE_CORNERS[c * 2 + 1].to_float()
+      }
+      for k in 0..4 {
+        data[o + 14 + k] = attr_get(tan, i, k, if k == 3 { 1.0 } else { 0.0 }).to_float()
       }
     }
   }
@@ -527,39 +663,38 @@ fn WebGLRenderer::sampler_for(self : WebGLRenderer, t : textures::Texture, mipma
     Nearest | NearestMipmapNearest | NearestMipmapLinear => .Nearest
     _ => .Linear
   }
+  // Without a mip chain a mipmapped filter reads level 0 with its in-level filter.
   let min : gpu::FilterMode = match t.min_filter {
     Nearest => .Nearest
     Linear => .Linear
     LinearMipmapLinear => if mipmaps { .LinearMipmapLinear } else { .Linear }
-    // The gpu device (pion-native gpu 0.1) has trilinear filtering only; refuse the
-    // other mipmap filters instead of drawing with another one.
-    NearestMipmapNearest | NearestMipmapLinear | LinearMipmapNearest =>
-    return Err("texture \{t.id}: minFilter \{min_filter_name(t.min_filter)} is not supported yet (only LinearMipmapLinear among the mipmap filters)")
+    NearestMipmapNearest => if mipmaps { .NearestMipmapNearest } else { .Nearest }
+    NearestMipmapLinear => if mipmaps { .NearestMipmapLinear } else { .Nearest }
+    LinearMipmapNearest => if mipmaps { .LinearMipmapNearest } else { .Linear }
   }
   let ws = address(t.wrap_s)
   let wt = address(t.wrap_t)
-  // One sampler per distinct description, shared by every texture that uses it.
-  let key = "\{address_name(ws)}\{address_name(wt)}\{filter_name(mag)}\{filter_name(min)}"
+  self.sampler_desc(gpu::SamplerDesc::{ wrap_s: ws, wrap_t: wt, mag_filter: mag, min_filter: min, compare: .None })
+}
+
+///| One sampler per distinct description, shared by every texture that uses it.
+fn WebGLRenderer::sampler_desc(self : WebGLRenderer, d : gpu::SamplerDesc) -> Result[gpu::Sampler, String] {
+  let cmp = match d.compare {
+    None => "-"
+    LessEqual => "le"
+    GreaterEqual => "ge"
+    _ => "x"
+  }
+  let key = "\{address_name(d.wrap_s)}\{address_name(d.wrap_t)}\{filter_name(d.mag_filter)}\{filter_name(d.min_filter)}\{cmp}"
   if self.samplers.get(key) is Some(s) {
     return Ok(s)
   }
-  match self.device.create_sampler(gpu::SamplerDesc::{ wrap_s: ws, wrap_t: wt, mag_filter: mag, min_filter: min, compare: .None }) {
+  match self.device.create_sampler(d) {
     Ok(s) => {
       self.samplers.set(key, s)
       Ok(s)
     }
     Err(e) => Err(e.message())
-  }
-}
-
-fn min_filter_name(f : textures::Filter) -> String {
-  match f {
-    Nearest => "NearestFilter"
-    Linear => "LinearFilter"
-    NearestMipmapNearest => "NearestMipmapNearestFilter"
-    NearestMipmapLinear => "NearestMipmapLinearFilter"
-    LinearMipmapNearest => "LinearMipmapNearestFilter"
-    LinearMipmapLinear => "LinearMipmapLinearFilter"
   }
 }
 
@@ -576,14 +711,43 @@ fn filter_name(f : gpu::FilterMode) -> String {
     Nearest => "n"
     Linear => "l"
     LinearMipmapLinear => "t"
+    NearestMipmapNearest => "nn"
+    LinearMipmapNearest => "ln"
+    NearestMipmapLinear => "nl"
   }
 }
 
 fn WebGLRenderer::texture_entry(self : WebGLRenderer, t : textures::Texture) -> Result[TextureEntry, String] {
   // A render target's texture is sampled straight from the target.
   if self.targets.get(t.id) is Some(rt) {
-    let s = self.sampler_for(t, false)?
+    let s = self.sampler_for(t, rt.mipmaps)?
     return Ok(TextureEntry::{ version: t.version, texture: rt.texture, sampler: s })
+  }
+  // A `DepthTexture` is the depth buffer of the render target it was set on: depth
+  // reads need nearest filtering, single level.
+  if t.is_depth_texture {
+    match self.depth_textures.get(t.id) {
+      Some(rid) =>
+      match self.targets.get(rid) {
+        Some(rt) =>
+        match rt.depth_texture {
+          Some(d) => {
+            let s = self.sampler_desc(gpu::SamplerDesc::{
+              wrap_s: address(t.wrap_s),
+              wrap_t: address(t.wrap_t),
+              mag_filter: .Nearest,
+              min_filter: .Nearest,
+              compare: .None,
+            })?
+            return Ok(TextureEntry::{ version: t.version, texture: d, sampler: s })
+          }
+          None => ()
+        }
+        None => ()
+      }
+      None => ()
+    }
+    return Err("depth texture \{t.id}: not the depth texture of a rendered render target")
   }
   if self.textures.get(t.id) is Some(e) && e.version == t.version {
     return Ok(e)
@@ -591,15 +755,35 @@ fn WebGLRenderer::texture_entry(self : WebGLRenderer, t : textures::Texture) -> 
   if !t.is_valid() {
     return Err("texture \{t.id}: data does not cover \{t.image.width}x\{t.image.height}")
   }
-  let format : gpu::TextureFormat = match t.image.format {
-    Rgba8 => if t.color_space.eq(.SRGB) { .Rgba8UnormSrgb } else { .Rgba8Unorm }
-    Rg16Float => .Rg16Float
+  let texels = t.image.width * t.image.height
+  let n = texels * t.image.format.bytes_per_texel()
+  let raw = if t.image.data.length() == n { t.image.data } else { t.image.data.slice(0, n) }
+  // RedFormat / RGFormat expand to four components (G = B = 0, A = 1 as sampled).
+  let (dev_format, data) = textures::expand_to_device(t.image.format, raw, texels)
+  let format : gpu::TextureFormat = match dev_format {
     Rgba16Float => .Rgba16Float
+    Rg16Float => .Rg16Float
+    Rgba32Float => .Rgba32Float
+    _ => if t.color_space.eq(.SRGB) { .Rgba8UnormSrgb } else { .Rgba8Unorm }
   }
   // `textureNeedsGenerateMipmaps`: generateMipmaps with a mipmapped min filter.
-  let mipmaps = t.generate_mipmaps && t.min_filter.uses_mipmaps()
-  let n = t.image.width * t.image.height * t.image.format.bytes_per_texel()
-  let data = if t.image.data.length() == n { t.image.data } else { t.image.data.slice(0, n) }
+  let float32 = match format {
+    Rgba32Float => true
+    _ => false
+  }
+  let mipmaps = t.generate_mipmaps && t.min_filter.uses_mipmaps() && !float32
+  if float32 {
+    // The device samples float32 textures unfiltered only.
+    let nearest = fn(f : textures::Filter) -> Bool {
+      match f {
+        Nearest | NearestMipmapNearest => true
+        _ => false
+      }
+    }
+    if !nearest(t.mag_filter) || !nearest(t.min_filter) {
+      return Err("texture \{t.id}: FloatType textures are sampled with NearestFilter only (use HalfFloatType to filter)")
+    }
+  }
   // Everything that can refuse the texture runs before anything is allocated; the
   // cached texture is replaced only once the new one exists, and released after
   // the frame's pass (an earlier draw of this frame may still sample it).
@@ -661,7 +845,74 @@ fn blend_state(m : materials::Material) -> gpu::BlendState {
     // Three.js requires premultipliedAlpha for these two; use the premultiplied factors.
     SubtractiveBlending => mk(.Zero, .OneMinusSrcColor, .Zero, .One)
     MultiplyBlending => mk(.DstColor, .OneMinusSrcAlpha, .Zero, .One)
+    // setBlending(CustomBlending): alpha factors / equation default to the color ones.
+    CustomBlending =>
+    gpu::BlendState::{
+      enabled: true,
+      src_rgb: blend_factor(m.blend_src),
+      dst_rgb: blend_factor(m.blend_dst),
+      op_rgb: blend_op(m.blend_equation),
+      src_alpha: blend_factor(m.blend_src_alpha.unwrap_or(m.blend_src)),
+      dst_alpha: blend_factor(m.blend_dst_alpha.unwrap_or(m.blend_dst)),
+      op_alpha: blend_op(m.blend_equation_alpha.unwrap_or(m.blend_equation)),
+    }
   }
+}
+
+fn blend_factor(f : materials::BlendingFactor) -> gpu::BlendFactor {
+  match f {
+    ZeroFactor => .Zero
+    OneFactor => .One
+    SrcColorFactor => .SrcColor
+    OneMinusSrcColorFactor => .OneMinusSrcColor
+    SrcAlphaFactor => .SrcAlpha
+    OneMinusSrcAlphaFactor => .OneMinusSrcAlpha
+    DstAlphaFactor => .DstAlpha
+    OneMinusDstAlphaFactor => .OneMinusDstAlpha
+    DstColorFactor => .DstColor
+    OneMinusDstColorFactor => .OneMinusDstColor
+  }
+}
+
+fn blend_op(e : materials::BlendingEquation) -> gpu::BlendOp {
+  match e {
+    AddEquation => .Add
+    SubtractEquation => .Subtract
+    ReverseSubtractEquation => .ReverseSubtract
+    MinEquation => .Min
+    MaxEquation => .Max
+  }
+}
+
+///| Pipeline cache key part of the blend state.
+fn blend_key(b : gpu::BlendState) -> String {
+  if !b.enabled {
+    return "off"
+  }
+  let f = fn(x : gpu::BlendFactor) -> String {
+    match x {
+      Zero => "0"
+      One => "1"
+      SrcColor => "2"
+      OneMinusSrcColor => "3"
+      SrcAlpha => "4"
+      OneMinusSrcAlpha => "5"
+      DstColor => "6"
+      OneMinusDstColor => "7"
+      DstAlpha => "8"
+      OneMinusDstAlpha => "9"
+    }
+  }
+  let o = fn(x : gpu::BlendOp) -> String {
+    match x {
+      Add => "a"
+      Subtract => "s"
+      ReverseSubtract => "r"
+      Min => "m"
+      Max => "x"
+    }
+  }
+  f(b.src_rgb) + f(b.dst_rgb) + o(b.op_rgb) + f(b.src_alpha) + f(b.dst_alpha) + o(b.op_alpha)
 }
 
 fn depth_compare(f : materials::DepthFunc) -> gpu::CompareFunc {
@@ -677,6 +928,18 @@ fn depth_compare(f : materials::DepthFunc) -> gpu::CompareFunc {
   }
 }
 
+fn WebGLRenderer::program(self : WebGLRenderer, key : shaders::ProgramKey) -> Result[shaders::CompiledProgram, String] {
+  let ck = key.cache_key()
+  match self.programs.get(ck) {
+    Some(p) => Ok(p)
+    None => {
+      let p = shaders::compile(key)?
+      self.programs.set(ck, p)
+      Ok(p)
+    }
+  }
+}
+
 fn WebGLRenderer::pipeline(
   self : WebGLRenderer,
   key : shaders::ProgramKey,
@@ -687,7 +950,7 @@ fn WebGLRenderer::pipeline(
   points : Bool,
   pass : PassFormat,
 ) -> Result[gpu::Pipeline, String] {
-  let blend = blend_state(m)
+  let blend = if pass.depth_only { blend_state(materials::MeshBasicMaterial::new(blending=.NoBlending)) } else { blend_state(m) }
   // Point sprites face the camera; they are never culled.
   let cull : gpu::CullMode = if points {
     .None
@@ -706,21 +969,16 @@ fn WebGLRenderer::pipeline(
   let samples = pass.samples
   let depth_test = m.depth_test && pass.depth
   let depth_write = m.depth_write && pass.depth
-  let pkey = key.cache_key() + "|b\{m.blending.to_int()}\{bit(m.transparent)}\{bit(m.premultiplied_alpha)}\{bit(m.color_write)}" +
+  // WebGLState.setPolygonOffset: glPolygonOffset(factor, units) while enabled.
+  let po = m.polygon_offset && !pass.depth_only
+  let pkey = key.cache_key() + "|b" + blend_key(blend) +
+  "|o\{bit(po)}" + (if po { "\{m.polygon_offset_factor}/\{m.polygon_offset_units}" } else { "" }) +
   "|s\{side.to_int()}\{bit(front_cw)}\{bit(points)}|d\{bit(depth_test)}\{bit(depth_write)}\{m.depth_func.to_int()}|t\{topo}" +
-  "|n\{samples}\{bit(pass.depth)}"
+  "|n\{samples}\{bit(pass.depth)}\{bit(pass.depth_only)}\{bit(pass.hdr)}"
   if self.pipelines.get(pkey) is Some(p) {
     return Ok(p)
   }
-  let ck = key.cache_key()
-  let prog = match self.programs.get(ck) {
-    Some(p) => p
-    None => {
-      let p = shaders::compile(key)?
-      self.programs.set(ck, p)
-      p
-    }
-  }
+  let prog = self.program(key)?
   let attrs : Array[gpu::VertexAttr] = [gpu::VertexAttr::{ location: 0, format: .Float32x3, offset: 0 }]
   if key.needs_normal() {
     attrs.push(gpu::VertexAttr::{ location: 1, format: .Float32x3, offset: 12 })
@@ -734,12 +992,30 @@ fn WebGLRenderer::pipeline(
   if key.sprite {
     attrs.push(gpu::VertexAttr::{ location: 4, format: .Float32x2, offset: 48 })
   }
-  let tex_bindings : Array[(Int, Int, String)] = []
-  if key.use_map {
-    tex_bindings.push((shaders::BIND_MAP, shaders::BIND_MAP_SAMPLER, "t_map"))
+  if key.needs_tangent() {
+    attrs.push(gpu::VertexAttr::{ location: 5, format: .Float32x4, offset: 56 })
   }
-  if key.kind.to_int() == materials::MaterialKind::Standard.to_int() {
-    tex_bindings.push((shaders::BIND_DFG, shaders::BIND_DFG_SAMPLER, "t_dfg"))
+  let tex_bindings : Array[(Int, Int, String)] = []
+  for t in prog.textures {
+    tex_bindings.push((t.1, t.2, t.3))
+  }
+  let vertex_layout = gpu::VertexBufferLayout::{ stride: VERTEX_FLOATS * 4, attrs }
+  let streams : Array[gpu::VertexStream] = []
+  if key.instancing {
+    // instanceMatrix: four vec4 columns of a 64-byte per-instance stream.
+    streams.push(gpu::VertexStream::{ stride: VERTEX_FLOATS * 4, step_mode: .Vertex, attrs })
+    let im : Array[gpu::VertexAttr] = []
+    for c in 0..4 {
+      im.push(gpu::VertexAttr::{ location: shaders::LOC_INSTANCE_MATRIX + c, format: .Float32x4, offset: c * 16 })
+    }
+    streams.push(gpu::VertexStream::{ stride: 64, step_mode: .Instance, attrs: im })
+    if key.instancing_color && !key.depth_only {
+      streams.push(gpu::VertexStream::{
+        stride: 12,
+        step_mode: .Instance,
+        attrs: [gpu::VertexAttr::{ location: shaders::LOC_INSTANCE_COLOR, format: .Float32x3, offset: 0 }],
+      })
+    }
   }
   let desc = gpu::PipelineDesc::{
     glsl_vertex: prog.glsl_vertex,
@@ -747,10 +1023,10 @@ fn WebGLRenderer::pipeline(
     msl_source: prog.msl_source,
     msl_vertex_entry: prog.msl_vertex_entry,
     msl_fragment_entry: prog.msl_fragment_entry,
-    uniform_blocks: [(shaders::BIND_FRAME, "_U_frame"), (shaders::BIND_OBJECT, "_U_object")],
+    uniform_blocks: prog.uniform_blocks,
     texture_bindings: tex_bindings,
-    vertex_layout: gpu::VertexBufferLayout::{ stride: VERTEX_FLOATS * 4, attrs },
-    color_format: .Rgba8Unorm,
+    vertex_layout,
+    color_format: if pass.depth_only { SHADOW_DEPTH_FORMAT } else if pass.hdr { .Rgba16Float } else { .Rgba8Unorm },
     has_depth: pass.depth,
     sample_count: samples,
     topology,
@@ -765,12 +1041,19 @@ fn WebGLRenderer::pipeline(
     },
     blend_state: blend,
   }
-  match self.device.create_pipeline(desc) {
+  let opts = gpu::PipelineOptions::{
+    ..gpu::PipelineOptions::default(),
+    polygon_offset_enabled: po,
+    polygon_offset_factor: if po { m.polygon_offset_factor.to_float() } else { (0.0).to_float() },
+    polygon_offset_units: if po { m.polygon_offset_units.to_float() } else { (0.0).to_float() },
+    vertex_streams: streams,
+  }
+  match self.device.create_pipeline_with(desc, opts) {
     Ok(p) => {
       self.pipelines.set(pkey, p)
       Ok(p)
     }
-    Err(e) => Err("pipeline \{ck}: \{e.message()}")
+    Err(e) => Err("pipeline \{key.cache_key()}: \{e.message()}")
   }
 }
 
@@ -786,7 +1069,14 @@ fn bit(b : Bool) -> Int {
 struct PassFormat {
   samples : Int
   depth : Bool
+  ///| A depth-only shadow map pass.
+  depth_only : Bool
+  ///| An `Rgba16Float` color target (`HalfFloatType` render targets).
+  hdr : Bool
 }
+
+///| Depth format of shadow maps (`DepthTexture` with `UnsignedIntType`: 24-bit depth).
+let SHADOW_DEPTH_FORMAT : gpu::TextureFormat = gpu::TextureFormat::Depth24Stencil8
 
 fn painter_less(a : RenderItem, b : RenderItem) -> Bool {
   if a.group_order != b.group_order {
@@ -852,12 +1142,22 @@ fn project_object(
   match if on_layer { obj.kind } else { core::Kind::Plain } {
     Group => group_order = obj.render_order
     LightNode(_) => lights_out.push(obj)
-    Mesh(d) | Points(d) | Line(d, _) => {
+    Mesh(d) | Points(d) | Line(d, _) | InstancedMesh(d, _) => {
       let g = d.geometry
-      if g.bounding_sphere is None {
-        g.compute_bounding_sphere()
+      // InstancedMesh: the union of the instances' spheres (object.boundingSphere).
+      let sphere = match obj.kind {
+        InstancedMesh(_, inst) =>
+        match inst.bounding_sphere {
+          Some(s) => s
+          None => inst.compute_bounding_sphere(g)
+        }
+        _ => {
+          if g.bounding_sphere is None {
+            g.compute_bounding_sphere()
+          }
+          g.bounding_sphere.unwrap_or(math::Sphere::new(math::Vector3::zero(), 0.0))
+        }
       }
-      let sphere = g.bounding_sphere.unwrap_or(math::Sphere::new(math::Vector3::zero(), 0.0))
       let visible = !obj.frustum_culled || frustum.intersects_sphere(sphere.apply_matrix4(obj.matrix_world))
       if visible {
         let z = if sort {
@@ -970,16 +1270,45 @@ fn target_samples(rt : textures::RenderTarget) -> Int {
 fn WebGLRenderer::target_for(self : WebGLRenderer, rt : textures::RenderTarget) -> Result[RenderTargetEntry, String] {
   let id = rt.texture.id
   let samples = target_samples(rt)
-  if self.targets.get(id) is Some(e) && e.width == rt.width && e.height == rt.height && e.samples == samples && e.depth == rt.depth_buffer {
+  let hdr = match rt.texture.image.format.data_type() {
+    UnsignedByteType => false
+    _ => true
+  }
+  // textureNeedsGenerateMipmaps: generateMipmaps with a mipmapped min filter.
+  let mipmaps = rt.texture.generate_mipmaps && rt.texture.min_filter.uses_mipmaps() && samples == 1
+  let want_depth_tex = rt.depth_texture is Some(_) && samples == 1
+  if self.targets.get(id) is Some(e) && e.width == rt.width && e.height == rt.height && e.samples == samples &&
+  e.depth == rt.depth_buffer &&
+  e.hdr == hdr &&
+  e.mipmaps == mipmaps &&
+  (e.depth_texture is Some(_)) == want_depth_tex {
+    // Another `DepthTexture` set on the same target takes over its depth buffer.
+    match rt.depth_texture {
+      Some(dt) =>
+      if want_depth_tex && e.depth_texture_id != dt.id {
+        self.unmap_depth_textures(id)
+        self.depth_textures.set(dt.id, id)
+        e.depth_texture_id = dt.id
+      }
+      None => ()
+    }
     return Ok(e)
   }
-  // Resized or reconfigured: free the old target (and its texture handle) first.
+  // Resized or reconfigured: free the old target (and its texture handles) first.
   if self.targets.get(id) is Some(old) {
-    self.device.destroy_texture(old.texture)
-    self.device.destroy_render_target(old.target)
+    self.destroy_target_entry(old)
     self.targets.remove(id)
   }
-  let t = match self.device.create_render_target(rt.width, rt.height, .Rgba8Unorm, rt.depth_buffer, samples) {
+  self.unmap_depth_textures(id)
+  let desc = gpu::RenderTargetDesc::{
+    width: rt.width,
+    height: rt.height,
+    color_format: Some(if hdr { gpu::TextureFormat::Rgba16Float } else { .Rgba8Unorm }),
+    depth_format: if rt.depth_buffer { Some(SHADOW_DEPTH_FORMAT) } else { None },
+    sample_count: samples,
+    mipmaps,
+  }
+  let t = match self.device.create_render_target_ex(desc) {
     Ok(t) => t
     Err(e) => return Err(e.message())
   }
@@ -990,9 +1319,48 @@ fn WebGLRenderer::target_for(self : WebGLRenderer, rt : textures::RenderTarget) 
       return Err(e.message())
     }
   }
-  let e = RenderTargetEntry::{ width: rt.width, height: rt.height, samples, depth: rt.depth_buffer, target: t, texture: tex }
+  let depth_texture = if want_depth_tex {
+    match self.device.render_target_depth_texture(t) {
+      Ok(x) => Some(x)
+      Err(e) => {
+        self.device.destroy_texture(tex)
+        self.device.destroy_render_target(t)
+        return Err(e.message())
+      }
+    }
+  } else {
+    None
+  }
+  let e = RenderTargetEntry::{
+    width: rt.width,
+    height: rt.height,
+    samples,
+    depth: rt.depth_buffer,
+    hdr,
+    mipmaps,
+    target: t,
+    texture: tex,
+    depth_texture,
+    depth_texture_id: -1,
+  }
   self.targets.set(id, e)
+  match rt.depth_texture {
+    Some(dt) =>
+    if want_depth_tex {
+      self.depth_textures.set(dt.id, id)
+      e.depth_texture_id = dt.id
+    }
+    None => ()
+  }
   Ok(e)
+}
+
+fn WebGLRenderer::destroy_target_entry(self : WebGLRenderer, e : RenderTargetEntry) -> Unit {
+  self.device.destroy_texture(e.texture)
+  if e.depth_texture is Some(d) {
+    self.device.destroy_texture(d)
+  }
+  self.device.destroy_render_target(e.target)
 }
 
 ///| A Three.js rectangle (CSS pixels, bottom-left origin) as device pixels from the
@@ -1062,6 +1430,9 @@ fn WebGLRenderer::clear_draw(
     viewport_width: 1,
     viewport_height: 1,
     point_scale: 0.0,
+    target_width: 1,
+    target_height: 1,
+    shadows: [],
   })
   let object = shaders::pack_object(ident, math::Matrix3::identity(), m)
   let fb = self.upload_uniform(self.clear_frame, frame)?
@@ -1123,6 +1494,496 @@ pub fn WebGLRenderer::render(self : WebGLRenderer, scene : core::Object3D, camer
   r
 }
 
+///| Lights in `WebGLLights.setup` order: shadow-casting lights first
+///| (`shadowCastingAndTexturingLightsFirst`, a stable sort).
+fn cast_shadow_first(lights : Array[core::Object3D]) -> Array[core::Object3D] {
+  let out : Array[core::Object3D] = []
+  for l in lights {
+    if l.cast_shadow {
+      out.push(l)
+    }
+  }
+  for l in lights {
+    if !l.cast_shadow {
+      out.push(l)
+    }
+  }
+  out
+}
+
+///| The shadows a frame's programs read: directional shadows, then spot shadows, each
+///| with its uniforms and its shadow map.
+struct ShadowState {
+  num_dir : Int
+  num_spot : Int
+  packed : Array[shaders::PackedShadow]
+  maps : Array[TextureEntry]
+}
+
+///| `gl_Position.y` negated: the shadow map then lies in memory exactly as WebGL
+///| stores it (the device flips GLES framebuffers to a top-left origin).
+let FLIP_Y : math::Matrix4 = math::Matrix4::make_scale(1.0, -1.0, 1.0)
+
+fn WebGLRenderer::shadow_map_for(self : WebGLRenderer, id : Int, w : Int, h : Int) -> Result[ShadowMapEntry, String] {
+  if self.shadow_maps.get(id) is Some(e) && e.width == w && e.height == h {
+    return Ok(e)
+  }
+  if self.shadow_maps.get(id) is Some(old) {
+    self.device.destroy_texture(old.depth_texture)
+    self.device.destroy_render_target(old.target)
+    self.shadow_maps.remove(id)
+  }
+  let t = match self.device.create_depth_render_target(w, h, SHADOW_DEPTH_FORMAT) {
+    Ok(t) => t
+    Err(e) => return Err("shadow map: " + e.message())
+  }
+  let d = match self.device.render_target_depth_texture(t) {
+    Ok(d) => d
+    Err(e) => {
+      self.device.destroy_render_target(t)
+      return Err("shadow map: " + e.message())
+    }
+  }
+  let e = ShadowMapEntry::{ width: w, height: h, target: t, depth_texture: d }
+  self.shadow_maps.set(id, e)
+  Ok(e)
+}
+
+///| Per-instance vertex buffer of a float attribute (re-uploaded every frame: Three.js
+///| uploads on `needsUpdate`, and `set_matrix_at` edits the data in place).
+fn WebGLRenderer::instance_buffer(
+  self : WebGLRenderer,
+  a : core::BufferAttribute,
+  repeat : Int,
+  owner : Int,
+) -> Result[gpu::Buffer, String] {
+  let r = repeat.max(1)
+  // Unchanged since the last upload (`needsUpdate` bumps `version`): reuse it.
+  match self.instance_buffers.get(a.id) {
+    Some(e) =>
+    if e.version == a.version && e.repeat == r {
+      if !e.owners.contains(owner) {
+        e.owners.push(owner)
+      }
+      self.note_owner(owner, a.id)
+      return Ok(e.buffer)
+    }
+    None => ()
+  }
+  let fl = match a.floats() {
+    Some(f) => f
+    None => return Err("attribute \{a.id} is not a float attribute")
+  }
+  // meshPerAttribute > 1: each element repeated for that many instances.
+  let data = if r == 1 {
+    to_bytes(fl)
+  } else {
+    let n = a.count()
+    let sz = a.item_size
+    let out : FixedArray[Float] = FixedArray::make(n * r * sz, 0.0)
+    for i in 0..n {
+      for j in 0..r {
+        for k in 0..sz {
+          out[(i * r + j) * sz + k] = fl[i * sz + k]
+        }
+      }
+    }
+    to_bytes(out)
+  }
+  if data.length() == 0 {
+    return Err("attribute \{a.id} is empty")
+  }
+  // The new buffer exists before the cached one is replaced; the old one is
+  // released after the frame's pass (an earlier draw of this frame may read it).
+  let b = match self.device.create_buffer(.Vertex, data) {
+    Ok(b) => b
+    Err(e) => return Err(e.message())
+  }
+  let owners : Array[Int] = [owner]
+  match self.instance_buffers.get(a.id) {
+    Some(old) => {
+      self.retired.push(old.buffer)
+      for o in old.owners {
+        if !owners.contains(o) {
+          owners.push(o)
+        }
+      }
+    }
+    None => ()
+  }
+  self.instance_buffers.set(a.id, AttributeBuffer::{ version: a.version, repeat: r, buffer: b, owners })
+  // Recorded at once, so a later stream of the same draw failing leaves nothing
+  // its owner's dispose cannot find.
+  self.note_owner(owner, a.id)
+  Ok(b)
+}
+
+fn WebGLRenderer::note_owner(self : WebGLRenderer, owner : Int, id : Int) -> Unit {
+  match self.owner_attrs.get(owner) {
+    Some(ids) => if !ids.contains(id) { ids.push(id) }
+    None => self.owner_attrs.set(owner, [id])
+  }
+}
+
+///| Records that `owner` now holds buffers for `current` attribute ids: ids it held
+///| before that are no longer among them (an attribute replaced with
+///| `set_attribute`, a removed instance color) are released.
+fn WebGLRenderer::bind_owner_attributes(self : WebGLRenderer, owner : Int, current : Array[Int]) -> Unit {
+  let held : Array[Int] = []
+  match self.owner_attrs.get(owner) {
+    Some(old) => {
+      for id in old {
+        if current.contains(id) {
+          held.push(id)
+        } else {
+          self.release_attribute_buffer(id, owner, retire=true)
+        }
+      }
+    }
+    None => ()
+  }
+  // Ids it uploads are added by `instance_buffer` itself (`note_owner`).
+  self.owner_attrs.set(owner, held)
+}
+
+///| Releases every attribute buffer `owner` holds.
+fn WebGLRenderer::release_owner(self : WebGLRenderer, owner : Int) -> Unit {
+  match self.owner_attrs.get(owner) {
+    Some(ids) => {
+      for id in ids {
+        self.release_attribute_buffer(id, owner, retire=false)
+      }
+      self.owner_attrs.remove(owner)
+    }
+    None => ()
+  }
+}
+
+///| Drops `owner`'s use of attribute `id`'s buffer, destroying it once unused
+///| (`retire`: after the frame's pass, for a release in the middle of a frame).
+fn WebGLRenderer::release_attribute_buffer(self : WebGLRenderer, id : Int, owner : Int, retire~ : Bool) -> Unit {
+  match self.instance_buffers.get(id) {
+    Some(e) => {
+      let left : Array[Int] = []
+      for o in e.owners {
+        if o != owner {
+          left.push(o)
+        }
+      }
+      if left.length() == 0 {
+        if retire {
+          self.retired.push(e.buffer)
+        } else {
+          self.device.destroy_buffer(e.buffer)
+        }
+        self.instance_buffers.remove(id)
+      } else {
+        self.instance_buffers.set(id, AttributeBuffer::{ ..e, owners: left })
+      }
+    }
+    None => ()
+  }
+}
+
+///| Instance streams of an `InstancedMesh` draw: (matrix buffer, color buffer).
+fn WebGLRenderer::instanced_mesh_buffers(
+  self : WebGLRenderer,
+  inst : core::Instances,
+  with_color : Bool,
+  owner : Int,
+) -> Result[Array[gpu::Buffer], String] {
+  let out = [self.instance_buffer(inst.instance_matrix, 1, owner)?]
+  // The mesh's current instance attributes (a depth pass reads only the matrix
+  // but keeps the color).
+  let current = [inst.instance_matrix.id]
+  match inst.instance_color {
+    Some(c) => current.push(c.id)
+    None => ()
+  }
+  if with_color {
+    match inst.instance_color {
+      Some(c) => out.push(self.instance_buffer(c, 1, owner)?)
+      None => ()
+    }
+  }
+  self.bind_owner_attributes(owner, current)
+  Ok(out)
+}
+
+///| `WebGLShadowMap.render`: one depth pass per shadow-casting directional / spot
+///| light into its shadow map, with the depth material on the shadow side of every
+///| visible `castShadow` mesh in the light's frustum.
+fn WebGLRenderer::render_shadow_maps(
+  self : WebGLRenderer,
+  scene : core::Object3D,
+  camera_layers : Int,
+  lights : Array[core::Object3D],
+  cs : math::CoordinateSystem,
+) -> Result[ShadowState, String] {
+  let dirs : Array[(shaders::PackedShadow, TextureEntry)] = []
+  let spots : Array[(shaders::PackedShadow, TextureEntry)] = []
+  let pcf = match self.shadow_map_type {
+    BasicShadowMap => false
+    _ => true
+  }
+  let sampler = if pcf {
+    self.sampler_desc(gpu::SamplerDesc::{ wrap_s: .ClampToEdge, wrap_t: .ClampToEdge, mag_filter: .Linear, min_filter: .Linear, compare: .LessEqual })?
+  } else {
+    self.sampler_desc(gpu::SamplerDesc::{ wrap_s: .ClampToEdge, wrap_t: .ClampToEdge, mag_filter: .Nearest, min_filter: .Nearest, compare: .None })?
+  }
+  let mut nframe = 0
+  for node in lights {
+    if !node.cast_shadow {
+      continue
+    }
+    let l = match node.light() {
+      Some(l) => l
+      None => continue
+    }
+    let is_dir = l.kind.to_int() == core::LightKind::Directional.to_int()
+    let is_spot = l.kind.to_int() == core::LightKind::Spot.to_int()
+    if !is_dir && !is_spot {
+      continue
+    }
+    let shadow = match l.shadow {
+      Some(s) => s
+      None => continue
+    }
+    let scam = match shadow.camera.camera() {
+      Some(c) => c
+      None => continue
+    }
+    match (cs, scam.coordinate_system) {
+      (WebGPU, WebGL) | (WebGL, WebGPU) => {
+        scam.coordinate_system = cs
+        scam.update_projection_matrix()
+      }
+      _ => ()
+    }
+    let w = shadow.map_width.max(1)
+    let h = shadow.map_height.max(1)
+    let entry = self.shadow_map_for(node.id, w, h)?
+    shadow.update_matrices(node)
+    let sview = scam.matrix_world_inverse
+    let sproj = scam.projection_matrix
+    let frustum = math::Frustum::from_projection_matrix(sproj.multiply(sview), coordinate_system=cs)
+    let frame = shaders::pack_frame(shaders::FrameValues::{
+      projection: FLIP_Y.multiply(sproj),
+      view: sview,
+      is_orthographic: match scam.kind {
+        Orthographic => true
+        Perspective => false
+      },
+      tone_mapping_exposure: 1.0,
+      depth_zero_to_one: match cs {
+        WebGPU => true
+        WebGL => false
+      },
+      fog_color: (0.0, 0.0, 0.0),
+      fog_near: 0.0,
+      fog_far: 0.0,
+      fog_density: 0.0,
+      ambient: math::Color::black(),
+      directional: [],
+      point: [],
+      spot: [],
+      hemi: [],
+      viewport_width: w,
+      viewport_height: h,
+      point_scale: 0.0,
+      target_width: w,
+      target_height: h,
+      shadows: [],
+    })
+    let fb = if nframe < self.shadow_frame.length() {
+      self.upload_uniform(Some(self.shadow_frame[nframe]), frame)?
+    } else {
+      let b = self.upload_uniform(None, frame)?
+      self.shadow_frame.push(b)
+      b
+    }
+    nframe += 1
+    let draws : Array[gpu::InstancedDraw] = []
+    let nbuf : Array[Int] = [0]
+    let pass = PassFormat::{ samples: 1, depth: true, depth_only: true, hdr: false }
+    let visit : Array[core::Object3D] = [scene]
+    while visit.length() > 0 {
+      let obj = match visit.pop() {
+        Some(o) => o
+        None => break
+      }
+      if !obj.visible {
+        continue
+      }
+      // Children in scene order (the stack pops the last pushed first).
+      let mut c = obj.children.length() - 1
+      while c >= 0 {
+        visit.push(obj.children[c])
+        c -= 1
+      }
+      if !core::layers_test(obj.layers, camera_layers) || !obj.cast_shadow {
+        continue
+      }
+      let (d, inst) = match obj.kind {
+        Mesh(d) => (d, None)
+        InstancedMesh(d, i) => (d, Some(i))
+        _ => continue
+      }
+      let m = d.material
+      if !m.visible {
+        continue
+      }
+      let g = d.geometry
+      let sphere = match inst {
+        Some(i) =>
+        match i.bounding_sphere {
+          Some(s) => s
+          None => i.compute_bounding_sphere(g)
+        }
+        None => {
+          if g.bounding_sphere is None {
+            g.compute_bounding_sphere()
+          }
+          g.bounding_sphere.unwrap_or(math::Sphere::new(math::Vector3::zero(), 0.0))
+        }
+      }
+      if obj.frustum_culled && !frustum.intersects_sphere(sphere.apply_matrix4(obj.matrix_world)) {
+        continue
+      }
+      // shadowSide[ material.side ]: front faces cast from their back side.
+      let side : materials::Side = match m.side {
+        FrontSide => .BackSide
+        BackSide => .FrontSide
+        DoubleSide => .DoubleSide
+      }
+      let instancing = inst is Some(_)
+      // getDepthMaterial: the depth material takes the caster's map, alphaMap and
+      // alphaTest, so an alpha-tested caster casts its cut-out shape.
+      let depth_m = materials::MeshDepthMaterial::new()
+      let alpha_tested = m.alpha_test > 0.0
+      let usable = fn(t : Option[textures::Texture]) -> Option[textures::Texture] {
+        match t {
+          Some(x) => if alpha_tested && (x.is_valid() || self.is_target_texture(x)) { Some(x) } else { None }
+          None => None
+        }
+      }
+      let map = usable(m.map)
+      let alpha_map = usable(m.alpha_map)
+      depth_m.map = map
+      depth_m.alpha_map = alpha_map
+      depth_m.alpha_test = m.alpha_test
+      let flips = fn(t : Option[textures::Texture]) -> Bool {
+        match t {
+          Some(x) => self.is_target_texture(x) || x.flip_y
+          None => false
+        }
+      }
+      let key = shaders::ProgramKey::{
+        ..shaders::ProgramKey::new(.Depth),
+        depth_only: true,
+        instancing,
+        alpha_test: alpha_tested,
+        use_map: map is Some(_),
+        map_flip_y: flips(map),
+        use_alpha_map: alpha_map is Some(_),
+        map_flips: if flips(alpha_map) { 1 } else { 0 },
+      }
+      let wire = m.wireframe
+      // The y flip mirrors the winding.
+      let front_cw = !(obj.matrix_world.determinant() < 0.0)
+      let pipe = self.pipeline(key, depth_m, side, if wire { .LineList } else { .TriangleList }, front_cw, false, pass)?
+      let gb = self.geometry_buffers(g, MODE_TRIANGLES)?
+      let model_view = sview.multiply(obj.matrix_world)
+      let ob_data = shaders::pack_object(model_view, math::Matrix3::normal_matrix(model_view), depth_m)
+      shaders::pack_object_m2(ob_data, obj.matrix_world, depth_m)
+      let ob = self.object_buffer(nbuf[0], ob_data)?
+      nbuf[0] = nbuf[0] + 1
+      let (ibuf, u32, count, factor) = if wire {
+        (gb.wire_index, gb.wire_u32, gb.wire_count, 2)
+      } else {
+        (gb.index, gb.index_u32, gb.element_count, 1)
+      }
+      let (s0, e0) = g.draw_range_in(g.element_count())
+      let start = s0 * factor
+      let end = (e0 * factor).min(count)
+      if end <= start {
+        continue
+      }
+      let texs : Array[(Int, Int, gpu::Texture, gpu::Sampler)] = []
+      for t in self.program(key)?.textures {
+        let tex = if t.0 == "map" { map } else { alpha_map }
+        match tex {
+          Some(x) => {
+            let e = self.texture_entry(x)?
+            texs.push((t.1, t.2, e.texture, e.sampler))
+          }
+          None => return Err("shadow pass: texture role \{t.0} without a texture")
+        }
+      }
+      let (extra, n_inst) = match inst {
+        Some(i) => (self.instanced_mesh_buffers(i, false, object_owner(obj))?, i.count)
+        None => ([], if g.is_instanced { g.effective_instance_count() } else { 1 })
+      }
+      if n_inst <= 0 {
+        continue
+      }
+      draws.push(gpu::InstancedDraw::{
+        call: gpu::DrawCall::{
+          pipeline: pipe,
+          vertex_buffer: gb.vertex,
+          index_buffer: ibuf,
+          index_is_u32: u32,
+          count: end - start,
+          first: start,
+          uniforms: [(0, fb), (1, ob)],
+          textures: texs,
+          scissor: None,
+        },
+        extra_vertex_buffers: extra,
+        instance_count: n_inst,
+      })
+    }
+    let pass_desc = gpu::RenderPassDesc::{
+      clear_color: None,
+      clear_depth: Some((1.0).to_float()),
+      viewport_x: 0,
+      viewport_y: 0,
+      viewport_w: w,
+      viewport_h: h,
+    }
+    match self.device.render_pass_instanced(entry.target, pass_desc, draws) {
+      Ok(_) => ()
+      Err(e) => return Err("shadow pass: " + e.message())
+    }
+    let packed = shaders::PackedShadow::{
+      matrix: shadow.matrix,
+      intensity: shadow.intensity,
+      bias: shadow.bias,
+      normal_bias: shadow.normal_bias,
+      radius: shadow.radius,
+      map_width: w,
+      map_height: h,
+    }
+    let tex = TextureEntry::{ version: 0, texture: entry.depth_texture, sampler }
+    if is_dir {
+      dirs.push((packed, tex))
+    } else {
+      spots.push((packed, tex))
+    }
+  }
+  let packed : Array[shaders::PackedShadow] = []
+  let maps : Array[TextureEntry] = []
+  for x in dirs {
+    packed.push(x.0)
+    maps.push(x.1)
+  }
+  for x in spots {
+    packed.push(x.0)
+    maps.push(x.1)
+  }
+  Ok(ShadowState::{ num_dir: dirs.length(), num_spot: spots.length(), packed, maps })
+}
+
 fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, camera : core::Object3D) -> Result[Unit, String] {
   let cam = match camera.camera() {
     Some(c) => c
@@ -1132,9 +1993,15 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
   let (target, tw, th, pass) = match self.render_target {
     Some(rt) => {
       let e = self.target_for(rt)?
-      (e.target, rt.width, rt.height, PassFormat::{ samples: e.samples, depth: e.depth })
+      (e.target, rt.width, rt.height, PassFormat::{ samples: e.samples, depth: e.depth, depth_only: false, hdr: e.hdr })
     }
-    None => (self.target, self.target_w, self.target_h, PassFormat::{ samples: if self.antialias { 4 } else { 1 }, depth: true })
+    None =>
+    (
+      self.target,
+      self.target_w,
+      self.target_h,
+      PassFormat::{ samples: if self.antialias { 4 } else { 1 }, depth: true, depth_only: false, hdr: false },
+    )
   }
   // Viewport and scissor (screen only; a render target uses its whole area).
   let (vx, vy, vw, vh) = match (to_screen, self.viewport) {
@@ -1183,14 +2050,30 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     sort_items(opaque, painter_less)
     sort_items(transparent, reverse_painter_less)
   }
-  // Lights (WebGLLights.setup + setupView), limited to the uniform array.
-  let ls = lights::setup_lights(light_nodes, view)
+  // Lights (WebGLLights.setup + setupView), shadow casters first, limited to the
+  // uniform array.
+  let sorted_lights = cast_shadow_first(light_nodes)
+  let ls = lights::setup_lights(sorted_lights, view)
   let (num_dir, num_point, num_spot, num_hemi) = shaders::fit_lights(
     ls.directional.length(),
     ls.point.length(),
     ls.spot.length(),
     ls.hemi.length(),
   )
+  // Shadow maps (WebGLShadowMap.render) before the frame.
+  let shadows = if self.shadow_map_enabled {
+    self.render_shadow_maps(scene, camera.layers, sorted_lights, cs)?
+  } else {
+    ShadowState::{ num_dir: 0, num_spot: 0, packed: [], maps: [] }
+  }
+  let shadow_type = if self.shadow_map_enabled && shadows.packed.length() > 0 {
+    match self.shadow_map_type {
+      BasicShadowMap => 1
+      _ => 2
+    }
+  } else {
+    0
+  }
   let srgb_out = (if to_screen { self.output_color_space } else { math::ColorSpace::LinearSRGB }).eq(.SRGB)
   let fog = match scene_props {
     Some(s) => s.fog
@@ -1223,20 +2106,40 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     viewport_height: vh,
     // refreshUniformsPoints: scale = canvas height * 0.5 (CSS pixels).
     point_scale: self.height.to_double() * 0.5,
+    target_width: tw,
+    target_height: th,
+    shadows: shadows.packed,
   })
   let frame_buf = self.upload_uniform(self.frame_buffer, frame)?
   self.frame_buffer = Some(frame_buf)
-  let draws : Array[gpu::DrawCall] = []
+  let scene_env = match scene_props {
+    Some(s) => s.environment
+    None => None
+  }
+  let draws : Array[gpu::InstancedDraw] = []
   let nbuf : Array[Int] = [0]
+  let glsl_frame = GlslFrame::{
+    view,
+    projection: webgl_projection(cam.projection_matrix, metal),
+    camera_position: math::Vector3::from_matrix_position(camera.matrix_world),
+    is_orthographic: match cam.kind {
+      Orthographic => true
+      Perspective => false
+    },
+    exposure: self.tone_mapping_exposure,
+    target_height: th,
+  }
   let emit = fn(item : RenderItem, side : materials::Side) -> Result[Unit, String] {
     let m = item.material
     let d = item.drawable
     let obj = item.object
     let g = d.geometry
-    if m.polygon_offset {
-      // The gpu device (pion-native gpu 0.1) has no depth bias yet: refuse rather than
-      // draw without the offset.
-      return Err("material \{m.id}: polygonOffset is not supported yet")
+    if m.shader is Some(_) {
+      match self.shader_material_draw(obj, g, m, side, glsl_frame, pass, to_screen, srgb_out, scissor)? {
+        Some(dr) => draws.push(dr)
+        None => ()
+      }
+      return Ok(())
     }
     let (mode, topology, wire) : (Int, gpu::PrimitiveTopology, Bool) = match obj.kind {
       Line(_, Segments) => (MODE_TRIANGLES, .LineList, false)
@@ -1248,25 +2151,58 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     let points = mode == MODE_POINTS
     let gb = self.geometry_buffers(g, mode)?
     let lit = m.kind.is_lit()
-    let rt_map = match m.map {
-      Some(t) => self.targets.contains(t.id)
-      None => false
+    let is_rt = fn(t : textures::Texture) -> Bool { self.targets.contains(t.id) }
+    let usable = fn(t : Option[textures::Texture]) -> Bool {
+      match t {
+        Some(t) => t.is_valid() || is_rt(t) || t.is_depth_texture && self.depth_textures.contains(t.id)
+        None => false
+      }
     }
-    let has_map = match m.map {
-      Some(t) => t.is_valid() || rt_map
-      None => false
+    // A render target's row 0 is its top (v = 0) while a mesh's uv has v = 1 at the
+    // top (WebGL's render targets are bottom-up): sample it at (u, 1 - v), like an
+    // image uploaded with flipY.
+    let flips = fn(t : Option[textures::Texture]) -> Bool {
+      match t {
+        Some(t) => self.is_target_texture(t) || t.flip_y
+        None => false
+      }
     }
+    let has_map = usable(m.map)
+    let extra = [m.alpha_map, m.ao_map, m.emissive_map, m.normal_map, m.roughness_map, m.metalness_map]
+    let mut map_flips = 0
+    for k, t in extra {
+      if usable(t) && flips(t) {
+        map_flips = map_flips | (1 << k)
+      }
+    }
+    let standard = m.kind.is_standard()
+    let lit_maps = lit || m.kind.to_int() == materials::MaterialKind::Normal.to_int()
+    // Environment: material.envMap, else scene.environment (MeshStandardMaterial family).
+    let (env, env_intensity, env_rotation) = if standard {
+      match m.env_map {
+        Some(t) => (self.env_entry(t)?, m.env_map_intensity, math::Matrix3::identity())
+        None =>
+        match scene_env {
+          Some(t) => {
+            let (ei, er) = match scene_props {
+              Some(sp) =>
+              (sp.environment_intensity, math::Matrix3::from_matrix4(math::Matrix4::make_rotation_from_euler(sp.environment_rotation)).transpose())
+              None => (1.0, math::Matrix3::identity())
+            }
+            (self.env_entry(t)?, ei, er)
+          }
+          None => (None, 1.0, math::Matrix3::identity())
+        }
+      }
+    } else {
+      (None, 1.0, math::Matrix3::identity())
+    }
+    let inst = obj.instances()
     let base = shaders::ProgramKey::new(m.kind)
     let key = shaders::ProgramKey::{
       ..base,
       use_map: has_map,
-      // A render target's row 0 is its top (v = 0) while a mesh's uv has v = 1 at the
-      // top (WebGL's render targets are bottom-up): sample it at (u, 1 - v), like an
-      // image uploaded with flipY.
-      map_flip_y: match m.map {
-        Some(t) => if rt_map { true } else { t.flip_y }
-        None => false
-      },
+      map_flip_y: flips(m.map),
       vertex_colors: m.vertex_colors,
       vertex_alpha: m.vertex_colors && gb.vertex_alpha,
       flat_shading: m.flat_shading,
@@ -1285,26 +2221,77 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
       depth_packing: m.depth_packing,
       sprite: points,
       points_uv: points && has_map && g.get_attribute("uv") is Some(_),
+      use_alpha_map: usable(m.alpha_map) && !points,
+      use_ao_map: usable(m.ao_map) && !points,
+      use_emissive_map: usable(m.emissive_map) && lit,
+      use_normal_map: usable(m.normal_map) && lit_maps,
+      use_roughness_map: usable(m.roughness_map) && standard,
+      use_metalness_map: usable(m.metalness_map) && standard,
+      map_flips,
+      use_tangent: g.get_attribute("tangent") is Some(_),
+      has_normal: g.get_attribute("normal") is Some(_),
+      clearcoat: m.kind.to_int() == materials::MaterialKind::Physical.to_int() && m.clearcoat > 0.0,
+      sheen: m.kind.to_int() == materials::MaterialKind::Physical.to_int() && m.sheen > 0.0,
+      env_map: env is Some(_),
+      env_max_lod: match env {
+        Some(e) => e.max_lod
+        None => 0
+      },
+      env_size: match env {
+        Some(e) => e.size
+        None => 0
+      },
+      shadow_type: if lit { shadow_type } else { 0 },
+      num_dir_shadows: if lit { shadows.num_dir } else { 0 },
+      num_spot_shadows: if lit { shadows.num_spot } else { 0 },
+      instancing: inst is Some(_),
+      instancing_color: match inst {
+        Some(i) => i.instance_color is Some(_)
+        None => false
+      },
     }
     let front_cw = obj.matrix_world.determinant() < 0.0
     let pipe = self.pipeline(key, m, side, topology, front_cw, points, pass)?
+    let prog = self.program(key)?
     let model_view = view.multiply(obj.matrix_world)
     let normal_matrix = math::Matrix3::normal_matrix(model_view)
-    let ob = self.object_buffer(nbuf[0], shaders::pack_object(model_view, normal_matrix, m, pixel_ratio=self.pixel_ratio))?
+    let ob_data = shaders::pack_object(model_view, normal_matrix, m, pixel_ratio=self.pixel_ratio)
+    shaders::pack_object_m2(ob_data, obj.matrix_world, m, env_intensity~, env_rotation~, receive_shadow=obj.receive_shadow)
+    let ob = self.object_buffer(nbuf[0], ob_data)?
     nbuf[0] = nbuf[0] + 1
     let texs : Array[(Int, Int, gpu::Texture, gpu::Sampler)] = []
-    if has_map {
-      match m.map {
-        Some(t) => {
-          let e = self.texture_entry(t)?
-          texs.push((shaders::BIND_MAP, shaders::BIND_MAP_SAMPLER, e.texture, e.sampler))
+    for t in prog.textures {
+      let (role, tslot, sslot, _) = t
+      let entry = if role == "dfg" {
+        self.dfg_entry()?
+      } else if role == "env_map" {
+        match env {
+          Some(e) => e.entry
+          None => return Err("env_map without an environment")
         }
-        None => ()
+      } else if role.starts_with("shadow_") {
+        let mut k = 0
+        for i in 7..role.length() {
+          k = k * 10 + (role.code_unit_at(i) - 48)
+        }
+        shadows.maps[k]
+      } else {
+        let tex = match role {
+          "map" => m.map
+          "alpha_map" => m.alpha_map
+          "ao_map" => m.ao_map
+          "emissive_map" => m.emissive_map
+          "normal_map" => m.normal_map
+          "roughness_map" => m.roughness_map
+          "metalness_map" => m.metalness_map
+          _ => None
+        }
+        match tex {
+          Some(t) => self.texture_entry(t)?
+          None => return Err("texture role \{role} without a texture")
+        }
       }
-    }
-    if m.kind.to_int() == materials::MaterialKind::Standard.to_int() {
-      let e = self.dfg_entry()?
-      texs.push((shaders::BIND_DFG, shaders::BIND_DFG_SAMPLER, e.texture, e.sampler))
+      texs.push((tslot, sslot, entry.texture, entry.sampler))
     }
     // renderBufferDirect: the draw range in elements; a wireframe index holds 2 entries
     // per element (rangeFactor = 2), a sprite 6 vertices per point; line strips and
@@ -1325,16 +2312,28 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     if end <= start {
       return Ok(())
     }
-    draws.push(gpu::DrawCall::{
-      pipeline: pipe,
-      vertex_buffer: gb.vertex,
-      index_buffer: ibuf,
-      index_is_u32: u32,
-      count: end - start,
-      first: start,
-      uniforms: [(shaders::BIND_FRAME, frame_buf), (shaders::BIND_OBJECT, ob)],
-      textures: texs,
-      scissor,
+    let (extra_buffers, n_inst) = match inst {
+      Some(i) => (self.instanced_mesh_buffers(i, key.instancing_color, object_owner(obj))?, i.count)
+      None => ([], if g.is_instanced { g.effective_instance_count() } else { 1 })
+    }
+    if n_inst <= 0 {
+      return Ok(())
+    }
+    let (fslot, oslot) = (prog.uniform_blocks[0].0, prog.uniform_blocks[1].0)
+    draws.push(gpu::InstancedDraw::{
+      call: gpu::DrawCall::{
+        pipeline: pipe,
+        vertex_buffer: gb.vertex,
+        index_buffer: ibuf,
+        index_is_u32: u32,
+        count: end - start,
+        first: start,
+        uniforms: [(fslot, frame_buf), (oslot, ob)],
+        textures: texs,
+        scissor,
+      },
+      extra_vertex_buffers: extra_buffers,
+      instance_count: n_inst,
     })
     Ok(())
   }
@@ -1359,7 +2358,10 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     }
     None => (self.clear_color, self.clear_alpha)
   }
-  let (r, gg, b) = srgb3(bg, srgb_out)
+  // `WebGLState.ColorBuffer.setClear(r, g, b, a, premultipliedAlpha)`: the context is
+  // created with `premultipliedAlpha: true`, so the clear color is multiplied by alpha.
+  let (r0, g0, b0) = srgb3(bg, srgb_out)
+  let (r, gg, b) = (r0 * alpha, g0 * alpha, b0 * alpha)
   let pass_desc = gpu::RenderPassDesc::{
     clear_color: Some((r.to_float(), gg.to_float(), b.to_float(), alpha.to_float())),
     clear_depth: Some((1.0).to_float()),
@@ -1368,9 +2370,9 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     viewport_w: vw,
     viewport_h: vh,
   }
-  match scissor {
+  let result = match scissor {
     None =>
-    match self.device.render_pass(target, pass_desc, draws) {
+    match self.device.render_pass_instanced(target, pass_desc, draws) {
       Ok(_) => Ok(())
       Err(e) => Err("render pass: " + e.message())
     }
@@ -1383,12 +2385,30 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
         Ok(_) => ()
         Err(e) => return Err("clear pass: " + e.message())
       }
-      match self.device.render_pass(target, gpu::RenderPassDesc::{ ..pass_desc, clear_color: None, clear_depth: None }, draws) {
+      match self.device.render_pass_instanced(target, gpu::RenderPassDesc::{ ..pass_desc, clear_color: None, clear_depth: None }, draws) {
         Ok(_) => Ok(())
         Err(e) => Err("render pass: " + e.message())
       }
     }
   }
+  // generateMipmaps render targets: levels 1.. follow level 0 after every render.
+  if result is Ok(_) {
+    match self.render_target {
+      Some(rt) =>
+      match self.targets.get(rt.texture.id) {
+        Some(e) =>
+        if e.mipmaps {
+          match self.device.generate_mipmaps(e.texture) {
+            Ok(_) => ()
+            Err(err) => return Err("generate mipmaps: " + err.message())
+          }
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  result
 }
 
 ///| The drawing buffer (or current render target) as top-down RGBA8.

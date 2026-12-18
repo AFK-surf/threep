@@ -5,3 +5,4 @@ license = "MIT"
 
 [dependencies]
 threep = { workspace = true }
+rgbe = { workspace = true }

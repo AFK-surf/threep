@@ -12,6 +12,8 @@ lights = { workspace = true }
 shaders = { workspace = true }
 gpu = { workspace = true }
 png = { workspace = true }
+glsl = { workspace = true }
+rgbe = { workspace = true }
 
 [dev-dependencies]
 geometries = { workspace = true }

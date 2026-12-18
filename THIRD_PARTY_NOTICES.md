@@ -15,6 +15,14 @@ license follows. Ported material includes:
   the corresponding r187 classes (math types, `Object3D`, `BufferGeometry`,
   `Raycaster`, the geometry generators, `Texture`, materials, lights,
   `WebGLRenderer` / `WebGLLights` / `WebGLGeometries` / `WebGLState` behaviour).
+- `packages/geometries`: `ExtrudeGeometry`, `TubeGeometry`, `Shape` / `Path` /
+  curves (`extras/core`, `extras/curves`), `ShapeUtils` and
+  `examples/jsm/geometries/RoundedBoxGeometry.js`; `packages/renderer`:
+  `PMREMGenerator`, `WebGLShadowMap` and the GLSL the `ShaderMaterial` prefix
+  carries (`packages/renderer/src/glsl_chunks.pion`, generated from the r187
+  `ShaderChunk` by `tools/oracle/gen_glsl_chunks.mjs`).
+- `packages/geometries/src/earcut.pion`: a port of the earcut copy r187 bundles
+  (`src/extras/lib/earcut.js`, mapbox/earcut 3.0.2, ISC license below).
 - `tools/oracle`: the reference renders are produced by three.js `0.187.0`
   itself (installed from npm, not redistributed in this repository).
 
@@ -44,4 +52,26 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+```
+
+## earcut
+
+Source: https://github.com/mapbox/earcut (version 3.0.2, as bundled by three.js r187)
+
+```text
+ISC License
+
+Copyright (c) 2024, Mapbox
+
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
 ```

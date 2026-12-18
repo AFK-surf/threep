@@ -1,3 +1,4 @@
+import "rgbe"
 import "math"
 import "core"
 import "geometries"
@@ -265,7 +266,7 @@ test "one geometry drawn as a mesh and as a line loop in the same frame keeps bo
     panic("line loop over the mesh not drawn")
   }
   // Both modes stay cached for the same geometry.
-  let (geos, _, _, _) = r.resource_counts()
+  let geos = r.resource_counts().geometries
   if geos != 2 {
     panic("expected 2 geometry buffer sets, got \{geos}")
   }
@@ -311,12 +312,13 @@ test "render target texture is sampled upright and samplers are shared" {
     expect_px(px, N, 8, 2, 255, 0, 0, "top of the sampled target")
     expect_px(px, N, 8, 13, 0, 0, 255, "bottom of the sampled target")
   }
-  let (_, _, targets, samplers) = r.resource_counts()
+  let rc = r.resource_counts()
+  let (targets, samplers) = (rc.render_targets, rc.samplers)
   if targets != 1 || samplers != 1 {
     panic("leak: \{targets} targets, \{samplers} samplers after 40 frames")
   }
   r.dispose_render_target(rt)
-  let (_, _, targets2, _) = r.resource_counts()
+  let targets2 = r.resource_counts().render_targets
   if targets2 != 0 {
     panic("dispose_render_target")
   }
@@ -334,13 +336,15 @@ test "dispose_geometry and dispose_texture free the cached GPU objects" {
   let scene = core::Scene::new()
   scene.add(core::Mesh::new(g, materials::MeshBasicMaterial::new(map=tex)))
   expect_all(draw(r, scene, ortho()), N, N, 255, 255, 255, "textured")
-  let (geos, texs, _, _) = r.resource_counts()
+  let rc = r.resource_counts()
+  let (geos, texs) = (rc.geometries, rc.textures)
   if geos != 1 || texs != 1 {
     panic("cached \{geos} geometries, \{texs} textures")
   }
   r.dispose_geometry(g)
   r.dispose_texture(tex)
-  let (geos2, texs2, _, _) = r.resource_counts()
+  let rc2 = r.resource_counts()
+  let (geos2, texs2) = (rc2.geometries, rc2.textures)
   if geos2 != 0 || texs2 != 0 {
     panic("dispose left \{geos2} geometries, \{texs2} textures")
   }
@@ -699,29 +703,46 @@ test "viewport and scissor round like Three.js under a fractional pixel ratio" {
   r.dispose()
 }
 
-test "unsupported polygonOffset and mipmap filters are refused, not ignored" {
+test "polygonOffset moves a coplanar decal and every mipmap filter renders" {
   let r = renderer(N, N)
+  // Opaque draws go in material-id order: the base first, then the coplanar decal,
+  // which wins the LessEqual depth test unless polygonOffset pushes it away.
   let scene = core::Scene::new()
-  let q = quad(0xff0000, 2.0, 2.0, 0.0, 0.0, 0.0)
-  scene.add(q)
-  match q.drawable() {
-    Some(d) => d.material.polygon_offset = true
-    None => panic("quad")
-  }
-  match r.render(scene, ortho()) {
-    Ok(_) => panic("polygonOffset accepted")
-    Err(e) => if !e.contains("polygonOffset") { panic(e) }
-  }
-  let data = Bytes::new(4)
-  for f in [textures::Filter::NearestMipmapNearest, textures::Filter::LinearMipmapNearest, textures::Filter::NearestMipmapLinear] {
-    let tex = textures::DataTexture::new(data, 1, 1)
-    tex.min_filter = f
-    let s2 = core::Scene::new()
-    s2.add(core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), materials::MeshBasicMaterial::new(map=tex)))
-    match r.render(s2, ortho()) {
-      Ok(_) => panic("mipmap filter accepted")
-      Err(e) => if !e.contains("minFilter") { panic(e) }
+  scene.add(quad(0xff0000, 2.0, 2.0, 0.0, 0.0, 0.0))
+  let decal = quad(0x00ff00, 2.0, 2.0, 0.0, 0.0, 0.0)
+  scene.add(decal)
+  expect_all(draw(r, scene, ortho()), N, N, 0, 255, 0, "decal without offset")
+  match decal.drawable() {
+    Some(d) => {
+      d.material.polygon_offset = true
+      d.material.polygon_offset_factor = 1.0
+      d.material.polygon_offset_units = 4.0
     }
+    None => panic("decal")
+  }
+  expect_all(draw(r, scene, ortho()), N, N, 255, 0, 0, "decal pushed behind")
+  // Every filter on a mipmapped one-color texture reads that color.
+  let data = Bytes::new(4 * 4 * 4)
+  for i in 0..16 {
+    data[i * 4] = (0x20).to_byte()
+    data[i * 4 + 1] = (0x80).to_byte()
+    data[i * 4 + 2] = (0xe0).to_byte()
+    data[i * 4 + 3] = (255).to_byte()
+  }
+  let filters = [
+    textures::Filter::Nearest, textures::Filter::Linear, textures::Filter::NearestMipmapNearest, textures::Filter::LinearMipmapNearest,
+    textures::Filter::NearestMipmapLinear, textures::Filter::LinearMipmapLinear,
+  ]
+  for f in filters {
+    let tex = textures::DataTexture::new(data, 4, 4)
+    tex.min_filter = f
+    tex.generate_mipmaps = true
+    tex.color_space = .SRGB
+    tex.needs_update()
+    let s2 = core::Scene::new()
+    s2.add(core::Mesh::new(geometries::PlaneGeometry::new(width=0.5, height=0.5), materials::MeshBasicMaterial::new(map=tex)))
+    let px = draw(r, s2, ortho())
+    expect_px(px, N, 8, 8, 0x20, 0x80, 0xe0, "filter")
   }
   r.dispose()
 }
@@ -741,7 +762,7 @@ test "NaN poisoning: a zero-distance point light at the exact center of a 17 x 1
   r.dispose()
 }
 
-test "a refused texture update neither leaks nor damages the cached texture" {
+test "texture updates reuse the cached texture without leaking" {
   let r = renderer(N, N)
   let white = Bytes::new(4)
   for i in 0..4 {
@@ -751,24 +772,602 @@ test "a refused texture update neither leaks nor damages the cached texture" {
   let scene = core::Scene::new()
   scene.add(core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), materials::MeshBasicMaterial::new(map=tex)))
   expect_all(draw(r, scene, ortho()), N, N, 255, 255, 255, "valid texture")
-  // New content with an unsupported filter: refused every time. Each refusal used to
-  // leave a GPU texture behind; past the device's 16384 object slots the error would
-  // change to an allocation failure.
-  tex.image.data[0] = (0).to_byte()
-  tex.min_filter = .NearestMipmapNearest
-  tex.needs_update()
-  for i in 0..17000 {
-    match r.render(scene, ortho()) {
-      Ok(_) => panic("unsupported filter accepted")
-      Err(e) => if !e.contains("minFilter") { panic("refusal \{i}: \{e}") }
-    }
+  for i in 0..200 {
+    tex.image.data[0] = ((i + 1) % 2 * 255).to_byte()
+    tex.needs_update()
+    let _ = draw(r, scene, ortho())
   }
-  let (_, texs, _, _) = r.resource_counts()
+  let texs = r.resource_counts().textures
   if texs != 1 {
     panic("cached textures \{texs}")
   }
-  // A supported filter again: the new content (red channel 0 -> cyan) is drawn.
-  tex.min_filter = .Linear
+  // The last content (red channel 0 -> cyan) is drawn.
   expect_all(draw(r, scene, ortho()), N, N, 0, 255, 255, "updated texture")
+  r.dispose()
+}
+
+test "CustomBlending keeps the destination alpha with blendSrcAlpha Zero / blendDstAlpha One" {
+  let r = renderer(N, N)
+  r.set_clear_color(0x000000, alpha=0.5)
+  let scene = core::Scene::new()
+  let m = materials::MeshBasicMaterial::new(color=0xff0000, transparent=true, opacity=0.6, blending=.CustomBlending)
+  m.blend_src = .SrcAlphaFactor
+  m.blend_dst = .OneMinusSrcAlphaFactor
+  m.blend_src_alpha = Some(.ZeroFactor)
+  m.blend_dst_alpha = Some(.OneFactor)
+  scene.add(core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), m))
+  let px = draw(r, scene, ortho())
+  for i in 0..(N * N) {
+    let (cr, cg, cb, ca) = (px[i * 4].to_int(), px[i * 4 + 1].to_int(), px[i * 4 + 2].to_int(), px[i * 4 + 3].to_int())
+    // RGB: 1.0 * 0.6 + 0 * 0.4; alpha: 0.6 * 0 + 0.5 * 1.
+    if (cr - 153).abs() > 1 || cg != 0 || cb != 0 || (ca - 128).abs() > 1 {
+      panic("pixel \{i}: \{cr},\{cg},\{cb},\{ca}, want 153,0,0,128")
+    }
+  }
+  r.dispose()
+}
+
+test "InstancedMesh draws every instance with its matrix and color" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  let mesh = core::InstancedMesh::new(geometries::PlaneGeometry::new(width=0.5, height=0.5), materials::MeshBasicMaterial::new(color=0xffffff), 4)
+  let spots = [(-0.5, 0.5, 0xff0000), (0.5, 0.5, 0x00ff00), (-0.5, -0.5, 0x0000ff), (0.5, -0.5, 0xffff00)]
+  match mesh.instances() {
+    Some(inst) => {
+      for i, s in spots {
+        inst.set_matrix_at(i, math::Matrix4::make_translation(s.0, s.1, 0.0))
+        inst.set_color_at(i, math::Color::from_hex(s.2))
+      }
+    }
+    None => panic("not instanced")
+  }
+  scene.add(mesh)
+  let px = draw(r, scene, ortho())
+  expect_px(px, N, 4, 4, 255, 0, 0, "instance 0")
+  expect_px(px, N, 12, 4, 0, 255, 0, "instance 1")
+  expect_px(px, N, 4, 12, 0, 0, 255, "instance 2")
+  expect_px(px, N, 12, 12, 255, 255, 0, "instance 3")
+  expect_px(px, N, 8, 8, 0, 0, 0, "between instances")
+  r.dispose()
+}
+
+fn shader_quad(vs : String, fs : String, uniforms : Map[String, materials::UniformValue]) -> core::Object3D {
+  core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), materials::ShaderMaterial::new(vertex_shader=vs, fragment_shader=fs, uniforms~))
+}
+
+let QUAD_VS : String = "void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }"
+
+test "ShaderMaterial: uniforms, the colorspace include and gl_FragCoord" {
+  let r = renderer(N, N)
+  let u : Map[String, materials::UniformValue] = Map::new()
+  u.set("tint", materials::UniformValue::Color(math::Color::from_hex(0x336699)))
+  u.set("gain", materials::UniformValue::Float(1.0))
+  u.set("mode", materials::UniformValue::Int(2))
+  u.set("on", materials::UniformValue::Bool(true))
+  let fs = "uniform vec3 tint;\nuniform float gain;\nuniform int mode;\nuniform bool on;\nvoid main() {\n\tgl_FragColor = vec4( tint * gain, 1.0 );\n\tif ( mode != 2 || !on ) gl_FragColor = vec4( 1.0, 0.0, 1.0, 1.0 );\n\t#include <colorspace_fragment>\n}"
+  let scene = core::Scene::new()
+  scene.add(shader_quad(QUAD_VS, fs, u))
+  expect_all(draw(r, scene, ortho()), N, N, 0x33, 0x66, 0x99, "tint")
+  // gl_FragCoord is bottom-left based as in WebGL: the lower half is red.
+  let fs2 = "void main() { gl_FragColor = gl_FragCoord.y < 8.0 ? vec4( 1.0, 0.0, 0.0, 1.0 ) : vec4( 0.0, 0.0, 1.0, 1.0 ); }"
+  let s2 = core::Scene::new()
+  s2.add(shader_quad(QUAD_VS, fs2, Map::new()))
+  let px = draw(r, s2, ortho())
+  expect_px(px, N, 3, 2, 0, 0, 255, "top half")
+  expect_px(px, N, 3, 13, 255, 0, 0, "bottom half")
+  r.dispose()
+}
+
+test "ShaderMaterial: textures, custom and instanced attributes, raw shaders, points" {
+  let r = renderer(N, N)
+  // A 2 x 1 texture: left red, right green (DataTexture, flipY false).
+  let data = Bytes::new(8)
+  data[0] = (255).to_byte()
+  data[3] = (255).to_byte()
+  data[5] = (255).to_byte()
+  data[7] = (255).to_byte()
+  let tex = textures::DataTexture::new(data, 2, 1)
+  let u : Map[String, materials::UniformValue] = Map::new()
+  u.set("map", materials::UniformValue::Texture(Some(tex)))
+  let vs = "varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }"
+  let fs = "uniform sampler2D map;\nvarying vec2 vUv;\nvoid main() { gl_FragColor = texture2D( map, vUv ); }"
+  let scene = core::Scene::new()
+  scene.add(shader_quad(vs, fs, u))
+  let px = draw(r, scene, ortho())
+  expect_px(px, N, 2, 8, 255, 0, 0, "left texel")
+  expect_px(px, N, 13, 8, 0, 255, 0, "right texel")
+  // RawShaderMaterial + InstancedBufferGeometry: a per-instance offset and a custom
+  // per-vertex attribute.
+  let g = core::InstancedBufferGeometry::new().copy(geometries::PlaneGeometry::new(width=0.5, height=0.5))
+  g.set_attribute("offset", core::InstancedBufferAttribute::new([-0.5, 0.5, 0.0, 0.5, -0.5, 0.0], 3))
+  g.set_attribute("shade", core::BufferAttribute::float32([1.0, 1.0, 1.0, 1.0], 1))
+  let raw_vs = "precision highp float;\nuniform mat4 modelViewMatrix;\nuniform mat4 projectionMatrix;\nattribute vec3 position;\nattribute vec3 offset;\nattribute float shade;\nvarying float vShade;\nvoid main() { vShade = shade; gl_Position = projectionMatrix * modelViewMatrix * vec4( position + offset, 1.0 ); }"
+  let raw_fs = "precision highp float;\nvarying float vShade;\nvoid main() { gl_FragColor = vec4( 0.0, vShade, 0.0, 1.0 ); }"
+  let s2 = core::Scene::new()
+  s2.add(core::Mesh::new(g, materials::RawShaderMaterial::new(vertex_shader=raw_vs, fragment_shader=raw_fs)))
+  let px2 = draw(r, s2, ortho())
+  expect_px(px2, N, 4, 4, 0, 255, 0, "instance 0")
+  expect_px(px2, N, 12, 12, 0, 255, 0, "instance 1")
+  expect_px(px2, N, 12, 4, 0, 0, 0, "no instance")
+  // Points: GL_POINTS with gl_PointSize 4 at the origin.
+  let pg = core::BufferGeometry::new()
+  pg.set_attribute("position", core::BufferAttribute::float32([0.0, 0.0, 0.0], 3))
+  let pvs = "void main() { gl_PointSize = 4.0; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }"
+  let pfs = "void main() { gl_FragColor = vec4( 1.0, 1.0, 1.0, 1.0 ); }"
+  let s3 = core::Scene::new()
+  s3.add(core::Points::new(pg, materials::ShaderMaterial::new(vertex_shader=pvs, fragment_shader=pfs)))
+  let px3 = draw(r, s3, ortho())
+  if count_px(px3, N, N, 255, 255, 255) != 16 {
+    panic("point covers \{count_px(px3, N, N, 255, 255, 255)} pixels, want 16")
+  }
+  r.dispose()
+}
+
+test "ShaderMaterial errors are reported, not ignored" {
+  let r = renderer(N, N)
+  let cases = [
+    ("void main() { gl_FragColor = vec4( 1.0 );\n#include <lights_pars_begin>\n}", "unsupported #include"),
+    ("void main() { gl_FragColor = vec4( undefinedThing ); }", "ShaderMaterial"),
+  ]
+  for c in cases {
+    let scene = core::Scene::new()
+    scene.add(shader_quad(QUAD_VS, c.0, Map::new()))
+    match r.render(scene, ortho()) {
+      Ok(_) => panic("accepted: \{c.0}")
+      Err(e) => if !e.contains(c.1) { panic(e) }
+    }
+  }
+  // An attribute the geometry does not have.
+  let vs = "attribute float missing;\nvoid main() { gl_Position = projectionMatrix * modelViewMatrix * vec4( position * missing, 1.0 ); }"
+  let scene = core::Scene::new()
+  scene.add(shader_quad(vs, "void main() { gl_FragColor = vec4( 1.0 ); }", Map::new()))
+  match r.render(scene, ortho()) {
+    Ok(_) => panic("missing attribute accepted")
+    Err(e) => if !e.contains("missing") { panic(e) }
+  }
+  r.dispose()
+}
+
+test "float, half-float and red-format data textures sample their values" {
+  let r = renderer(N, N)
+  // Linear 0.5 written to an sRGB drawing buffer: 188.
+  let cases : Array[(textures::Texture, Int, Int, Int)] = []
+  let f = FixedArray::make(4, (0.5).to_float())
+  f[3] = (1.0).to_float()
+  cases.push((textures::DataTexture::from_floats(f, 1, 1), 188, 188, 188))
+  let red = FixedArray::make(1, (0.5).to_float())
+  // RedFormat: (r, 0, 0, 1).
+  cases.push((textures::DataTexture::from_floats(red, 1, 1, format=.RedFormat), 188, 0, 0))
+  let half = Bytes::new(8)
+  // 0.5 = 0x3800, 1.0 = 0x3c00 (IEEE half, little-endian).
+  for k in 0..3 {
+    half[k * 2 + 1] = (0x38).to_byte()
+  }
+  half[7] = (0x3c).to_byte()
+  cases.push((textures::DataTexture::new(half, 1, 1, format=textures::TextureFormat::of(.RGBAFormat, .HalfFloatType)), 188, 188, 188))
+  for c in cases {
+    let scene = core::Scene::new()
+    scene.add(core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), materials::MeshBasicMaterial::new(map=c.0)))
+    expect_all(draw(r, scene, ortho()), N, N, c.1, c.2, c.3, "float texture")
+  }
+  r.dispose()
+}
+
+test "ShaderMaterial uniforms are checked against their declared types before any GPU work" {
+  let r = renderer(N, N)
+  let fs = "uniform vec3 tint;\nuniform mat4 m;\nuniform float w[4];\nvoid main() { gl_FragColor = vec4( tint * w[3], 1.0 ) + m[0]; }"
+  let good : Array[(String, materials::UniformValue)] = [
+    ("tint", materials::UniformValue::Vec3(math::Vector3::new(1.0, 0.0, 0.0))),
+    ("m", materials::UniformValue::Mat4(math::Matrix4::identity())),
+    ("w", materials::UniformValue::FloatArray([1.0, 1.0, 1.0, 1.0])),
+  ]
+  let bad : Array[(String, materials::UniformValue, String)] = [
+    ("tint", materials::UniformValue::Float(1.0), "Float for vec3"),
+    ("m", materials::UniformValue::Mat3(math::Matrix3::identity()), "Mat3 for mat4"),
+    ("w", materials::UniformValue::FloatArray([1.0, 1.0]), "2 values for float[4]"),
+    ("tint", materials::UniformValue::Texture(None), "Texture for vec3"),
+  ]
+  for b in bad {
+    let u : Map[String, materials::UniformValue] = Map::new()
+    for kv in good {
+      u.set(kv.0, kv.1)
+    }
+    u.set(b.0, b.1)
+    let scene = core::Scene::new()
+    scene.add(shader_quad(QUAD_VS, fs, u))
+    let before = r.resource_counts()
+    match r.render(scene, ortho()) {
+      Ok(_) => panic("accepted: \{b.2}")
+      Err(e) => if !e.contains(b.2) { panic("\{b.2}: \{e}") }
+    }
+    if r.resource_counts() != before {
+      panic("\{b.2}: GPU resources created before the uniform check")
+    }
+  }
+  let u : Map[String, materials::UniformValue] = Map::new()
+  for kv in good {
+    u.set(kv.0, kv.1)
+  }
+  let scene = core::Scene::new()
+  scene.add(shader_quad(QUAD_VS, fs, u))
+  expect_all(draw(r, scene, ortho()), N, N, 255, 0, 0, "valid uniforms")
+  r.dispose()
+}
+
+fn sky_hdr() -> Bytes {
+  let w = 64
+  let h = 32
+  let px : FixedArray[Float] = FixedArray::make(w * h * 4, (0.0).to_float())
+  for y in 0..h {
+    for x in 0..w {
+      let o = (y * w + x) * 4
+      px[o] = (0.2 + 3.0 * x.to_double() / w.to_double()).to_float()
+      px[o + 1] = (0.5 + (if y < h / 2 { 1.5 } else { 0.0 })).to_float()
+      px[o + 2] = (1.0 + y.to_double() / h.to_double()).to_float()
+      px[o + 3] = (1.0).to_float()
+    }
+  }
+  match rgbe::encode_rgbe(w, h, px) {
+    Ok(b) => b
+    Err(e) => panic(e.to_string())
+  }
+}
+
+test "a FloatType HDR loads with NearestFilter, renders, and feeds PMREMGenerator like HalfFloatType" {
+  let r = renderer(N, N)
+  let full = match textures::HDRLoader::new().set_data_type(.FloatType).parse(sky_hdr()) {
+    Ok(t) => t
+    Err(e) => panic(e)
+  }
+  let half = match textures::HDRLoader::new().parse(sky_hdr()) {
+    Ok(t) => t
+    Err(e) => panic(e)
+  }
+  // Drawn directly: the loader's filters are ones the device has for float32.
+  let s0 = core::Scene::new()
+  s0.add(core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), materials::MeshBasicMaterial::new(map=full)))
+  let _ = draw(r, s0, ortho())
+  // As an environment: the same pixels from either type.
+  let lit = fn(tex : textures::Texture) -> Bytes {
+    tex.mapping = .EquirectangularReflectionMapping
+    let env = match PMREMGenerator::new(r).from_equirectangular(tex) {
+      Ok(rt) => rt
+      Err(e) => panic(e)
+    }
+    let scene = core::Scene::new()
+    match scene.scene_props() {
+      Some(p) => p.environment = Some(env.texture)
+      None => ()
+    }
+    scene.add(core::Mesh::new(geometries::SphereGeometry::new(radius=0.9), materials::MeshStandardMaterial::new(color=0xffffff, roughness=0.4, metalness=1.0)))
+    draw(r, scene, ortho())
+  }
+  let a = lit(full)
+  let b = lit(half)
+  for i in 0..a.length() {
+    if (a[i].to_int() - b[i].to_int()).abs() > 1 {
+      panic("byte \{i}: FloatType \{a[i].to_int()} vs HalfFloatType \{b[i].to_int()}")
+    }
+  }
+  // A metal sphere shows the environment (the clear color is black).
+  let c = (8 * N + 8) * 4
+  if a[c].to_int() + a[c + 1].to_int() + a[c + 2].to_int() < 60 {
+    panic("environment not reflected: \{a[c].to_int()},\{a[c + 1].to_int()},\{a[c + 2].to_int()}")
+  }
+  r.dispose()
+}
+
+test "a render target's color and depth textures are sampled the same way up, and a new DepthTexture takes over" {
+  let r = renderer(N, N)
+  let depth_a = textures::DepthTexture::new(N, N)
+  let rt = textures::RenderTarget::new(N, N, depth_texture=depth_a)
+  // Top half: a near red quad; bottom half: a far green one (ortho camera at z = 5,
+  // near 0.1, far 10: depths 0.444 and 0.545).
+  let scene = core::Scene::new()
+  scene.add(quad(0xff0000, 2.0, 1.0, 0.0, 0.5, 0.5))
+  scene.add(quad(0x00ff00, 2.0, 1.0, 0.0, -0.5, -0.5))
+  let fill = fn() {
+    r.set_render_target(target=rt)
+    match r.render(scene, ortho()) {
+      Ok(_) => ()
+      Err(e) => panic("render target: \{e}")
+    }
+    r.set_render_target()
+  }
+  let vs = "varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }"
+  let fs = "uniform sampler2D tColor;\nuniform sampler2D tDepth;\nvarying vec2 vUv;\nvoid main() {\n\tvec4 c = texture2D( tColor, vUv );\n\tfloat d = texture2D( tDepth, vUv ).x;\n\tgl_FragColor = vec4( c.r, c.g, d < 0.5 ? 1.0 : 0.0, 1.0 );\n}"
+  let show = fn(depth : textures::Texture) -> Result[Bytes, String] {
+    let u : Map[String, materials::UniformValue] = Map::new()
+    u.set("tColor", materials::UniformValue::Texture(Some(rt.texture)))
+    u.set("tDepth", materials::UniformValue::Texture(Some(depth)))
+    let s = core::Scene::new()
+    s.add(shader_quad(vs, fs, u))
+    r.render(s, ortho())?
+    r.read_pixels_rgba()
+  }
+  fill()
+  match show(depth_a) {
+    Ok(px) => {
+      // Near (blue bit set) where the red quad is: color and depth agree.
+      expect_px(px, N, 8, 3, 255, 0, 255, "top: red and near")
+      expect_px(px, N, 8, 12, 0, 255, 0, "bottom: green and far")
+    }
+    Err(e) => panic(e)
+  }
+  // Swap in another DepthTexture: it receives the next render, the old one is detached.
+  let depth_b = textures::DepthTexture::new(N, N)
+  rt.depth_texture = Some(depth_b)
+  fill()
+  match show(depth_b) {
+    Ok(px) => expect_px(px, N, 8, 3, 255, 0, 255, "depth B")
+    Err(e) => panic("depth B: \{e}")
+  }
+  match show(depth_a) {
+    Ok(_) => panic("detached DepthTexture A still sampled")
+    Err(e) => if !e.contains("depth texture") { panic(e) }
+  }
+  // Disposing the target forgets its depth texture too.
+  r.dispose_render_target(rt)
+  match show(depth_b) {
+    Ok(_) => panic("depth texture of a disposed target sampled")
+    Err(_) => ()
+  }
+  r.dispose()
+}
+
+test "an alpha-tested caster casts its cut-out shadow (alphaMap + alphaTest in the depth pass)" {
+  let r = renderer(N, N)
+  r.shadow_map_enabled = true
+  // alphaMap: left texel opaque (g = 255), right texel cut away (g = 0).
+  let data = Bytes::new(8)
+  for k in 0..4 {
+    data[k] = (255).to_byte()
+  }
+  data[7] = (255).to_byte()
+  let amap = textures::DataTexture::new(data, 2, 1)
+  let scene = core::Scene::new()
+  let receiver = core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), materials::MeshLambertMaterial::new(color=0xffffff))
+  receiver.set_position(0.0, 0.0, -1.0)
+  receiver.receive_shadow = true
+  scene.add(receiver)
+  let caster_m = materials::MeshBasicMaterial::new(color=0x0000ff, side=.DoubleSide)
+  caster_m.alpha_map = Some(amap)
+  caster_m.alpha_test = 0.5
+  let caster = core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), caster_m)
+  caster.cast_shadow = true
+  scene.add(caster)
+  let light = lights::DirectionalLight::new(color=0xffffff, intensity=2.0)
+  light.set_position(0.0, 0.0, 10.0)
+  light.cast_shadow = true
+  scene.add(light)
+  let px = draw(r, scene, ortho())
+  // Left: the caster itself. Right: the receiver, lit through the cut-away half.
+  expect_px(px, N, 3, 8, 0, 0, 255, "opaque half of the caster")
+  let i = (8 * N + 12) * 4
+  if px[i].to_int() < 200 {
+    panic("receiver behind the cut-away half is shadowed: \{px[i].to_int()}")
+  }
+  // The same caster without its alpha test casts a solid shadow there.
+  caster_m.alpha_test = 0.0
+  caster_m.alpha_map = None
+  caster_m.transparent = true
+  caster_m.opacity = 0.0
+  let px2 = draw(r, scene, ortho())
+  if px2[i].to_int() > 20 {
+    panic("solid caster leaves the receiver lit: \{px2[i].to_int()}")
+  }
+  r.dispose()
+}
+
+test "attribute streams upload once per version and every owner's dispose releases them" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  let mesh = core::InstancedMesh::new(geometries::PlaneGeometry::new(width=0.5, height=0.5), materials::MeshBasicMaterial::new(color=0xffffff), 1)
+  match mesh.instances() {
+    Some(i) => i.set_matrix_at(0, math::Matrix4::make_translation(-0.5, 0.0, 0.0))
+    None => panic("not instanced")
+  }
+  scene.add(mesh)
+  // Two geometries sharing one custom attribute, drawn with a ShaderMaterial.
+  let shade = core::BufferAttribute::float32([1.0, 1.0, 1.0, 1.0], 1)
+  let vs = "attribute float shade;\nvarying float vS;\nvoid main() { vS = shade; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }"
+  let fs = "varying float vS;\nvoid main() { gl_FragColor = vec4( 0.0, vS, 0.0, 1.0 ); }"
+  let g1 = geometries::PlaneGeometry::new(width=0.25, height=0.25)
+  let g2 = geometries::PlaneGeometry::new(width=0.25, height=0.25)
+  g1.set_attribute("shade", shade)
+  g2.set_attribute("shade", shade)
+  let a = core::Mesh::new(g1, materials::ShaderMaterial::new(vertex_shader=vs, fragment_shader=fs))
+  a.set_position(0.5, 0.5, 0.0)
+  let b = core::Mesh::new(g2, materials::ShaderMaterial::new(vertex_shader=vs, fragment_shader=fs))
+  b.set_position(0.5, -0.5, 0.0)
+  scene.add(a)
+  scene.add(b)
+  let px = draw(r, scene, ortho())
+  expect_px(px, N, 4, 8, 255, 255, 255, "instance")
+  let before = r.resource_counts()
+  // instanceMatrix + the shared shade buffer.
+  if before.attribute_buffers != 2 {
+    panic("attribute buffers \{before.attribute_buffers}, want 2")
+  }
+  // Without needsUpdate the uploaded matrix stays (WebGL's attribute update rule).
+  match mesh.instances() {
+    Some(i) => i.set_matrix_at(0, math::Matrix4::make_translation(0.5, 0.0, 0.0))
+    None => ()
+  }
+  for _k in 0..20 {
+    let _ = draw(r, scene, ortho())
+  }
+  if r.resource_counts() != before {
+    panic("frames without changes created GPU objects")
+  }
+  expect_px(draw(r, scene, ortho()), N, 4, 8, 255, 255, 255, "matrix not re-uploaded without needsUpdate")
+  match mesh.instances() {
+    Some(i) => i.instance_matrix.needs_update()
+    None => ()
+  }
+  let moved = draw(r, scene, ortho())
+  expect_px(moved, N, 4, 8, 0, 0, 0, "old position after needsUpdate")
+  expect_px(moved, N, 12, 8, 255, 255, 255, "new position after needsUpdate")
+  if r.resource_counts().attribute_buffers != 2 {
+    panic("replaced buffer kept alongside the new one")
+  }
+  // Shared attribute: released only when its last geometry is disposed.
+  r.dispose_geometry(g1)
+  if r.resource_counts().attribute_buffers != 2 {
+    panic("shared attribute released while g2 still uses it")
+  }
+  r.dispose_geometry(g2)
+  if r.resource_counts().attribute_buffers != 1 {
+    panic("shared attribute kept after its last geometry")
+  }
+  r.dispose_instanced_mesh(mesh)
+  if r.resource_counts().attribute_buffers != 0 {
+    panic("instance matrix buffer kept after dispose_instanced_mesh")
+  }
+  r.dispose()
+}
+
+test "shadow maps and converted environments are released by their dispose calls" {
+  let r = renderer(N, N)
+  r.shadow_map_enabled = true
+  let scene = core::Scene::new()
+  let caster = core::Mesh::new(geometries::PlaneGeometry::new(width=1.0, height=1.0), materials::MeshStandardMaterial::new(color=0xffffff))
+  caster.cast_shadow = true
+  caster.receive_shadow = true
+  scene.add(caster)
+  let light = lights::DirectionalLight::new(intensity=1.0)
+  light.set_position(0.0, 0.0, 5.0)
+  light.cast_shadow = true
+  scene.add(light)
+  let sky = match textures::HDRLoader::new().parse(sky_hdr()) {
+    Ok(t) => t
+    Err(e) => panic(e)
+  }
+  sky.mapping = .EquirectangularReflectionMapping
+  match scene.scene_props() {
+    Some(p) => p.environment = Some(sky)
+    None => ()
+  }
+  let _ = draw(r, scene, ortho())
+  let rc = r.resource_counts()
+  if rc.shadow_maps != 1 || rc.environments != 1 {
+    panic("shadow maps \{rc.shadow_maps}, environments \{rc.environments}")
+  }
+  r.dispose_light_shadow(light)
+  r.dispose_texture(sky)
+  let rc2 = r.resource_counts()
+  if rc2.shadow_maps != 0 || rc2.environments != 0 || rc2.render_targets != rc.render_targets - 1 {
+    panic("after dispose: shadow maps \{rc2.shadow_maps}, environments \{rc2.environments}, targets \{rc2.render_targets}")
+  }
+  r.dispose()
+}
+
+test "replacing an attribute object releases the old attribute's buffer" {
+  let r = renderer(N, N)
+  let vs = "attribute float shade;\nvarying float vS;\nvoid main() { vS = shade; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }"
+  let fs = "varying float vS;\nvoid main() { gl_FragColor = vec4( 0.0, vS, 0.0, 1.0 ); }"
+  let g1 = geometries::PlaneGeometry::new(width=2.0, height=2.0)
+  g1.set_attribute("shade", core::BufferAttribute::float32([1.0, 1.0, 1.0, 1.0], 1))
+  let scene = core::Scene::new()
+  scene.add(core::Mesh::new(g1, materials::ShaderMaterial::new(vertex_shader=vs, fragment_shader=fs)))
+  let counts : Array[Int] = []
+  let _ = draw(r, scene, ortho())
+  counts.push(r.resource_counts().attribute_buffers)
+  g1.set_attribute("shade", core::BufferAttribute::float32([0.5, 0.5, 0.5, 0.5], 1))
+  let _ = draw(r, scene, ortho())
+  counts.push(r.resource_counts().attribute_buffers)
+  r.dispose_geometry(g1)
+  counts.push(r.resource_counts().attribute_buffers)
+  if counts != [1, 1, 0] {
+    panic("attribute buffers \{counts[0]}, \{counts[1]}, \{counts[2]}; want 1, 1, 0")
+  }
+  r.dispose()
+}
+
+test "ShaderMaterial pre-checks: exact scalar types, internal names, storage, streams, depth textures" {
+  let r = renderer(N, N)
+  // A user uniform spelled like the compiler's viewport height, with gl_FragCoord read.
+  let u0 : Map[String, materials::UniformValue] = Map::new()
+  u0.set("_pion_viewport_h", materials::UniformValue::Vec3(math::Vector3::new(0.0, 1.0, 0.0)))
+  let fs0 = "uniform vec3 _pion_viewport_h;\nvoid main() { gl_FragColor = vec4( _pion_viewport_h, 1.0 ) * step( 0.0, gl_FragCoord.y ); }"
+  let s0 = core::Scene::new()
+  s0.add(shader_quad(QUAD_VS, fs0, u0))
+  expect_all(draw(r, s0, ortho()), N, N, 0, 255, 0, "user _pion_viewport_h")
+  let expect_err = fn(scene : core::Object3D, what : String) {
+    let before = r.resource_counts()
+    match r.render(scene, ortho()) {
+      Ok(_) => panic("accepted: \{what}")
+      Err(e) => if !e.contains(what) { panic("\{what}: \{e}") }
+    }
+    let after = r.resource_counts()
+    if after.geometries != before.geometries || after.attribute_buffers != before.attribute_buffers {
+      panic("\{what}: buffers created before the check")
+    }
+  }
+  // Exact scalar types.
+  let fs1 = "uniform int n;\nuniform bool on;\nuniform bool flags[2];\nvoid main() { gl_FragColor = vec4( float( n ) * ( on && flags[1] ? 1.0 : 0.0 ) ); }"
+  for c in [
+    ("n", materials::UniformValue::Float(1.0), "Float for int"),
+    ("on", materials::UniformValue::Float(1.0), "Float for bool"),
+    ("flags", materials::UniformValue::FloatArray([1.0, 1.0]), "FloatArray for bool[2]"),
+  ] {
+    let u : Map[String, materials::UniformValue] = Map::new()
+    u.set("n", materials::UniformValue::Int(1))
+    u.set("on", materials::UniformValue::Bool(true))
+    u.set(c.0, c.1)
+    let s = core::Scene::new()
+    s.add(shader_quad(QUAD_VS, fs1, u))
+    expect_err(s, c.2)
+  }
+  // A uint16 attribute where a float one is read.
+  let vs2 = "attribute float shade;\nvarying float vS;\nvoid main() { vS = shade; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }"
+  let g2 = geometries::PlaneGeometry::new(width=2.0, height=2.0)
+  g2.set_attribute("shade", core::BufferAttribute::uint16([1, 1, 1, 1], 1))
+  let s2 = core::Scene::new()
+  s2.add(core::Mesh::new(g2, materials::ShaderMaterial::new(vertex_shader=vs2, fragment_shader="varying float vS;\nvoid main() { gl_FragColor = vec4( vS ); }")))
+  expect_err(s2, "not stored as float32")
+  // Nine vertex streams (eight custom attributes plus the geometry's own).
+  let g3 = geometries::PlaneGeometry::new(width=2.0, height=2.0)
+  let decl = StringBuilder::new()
+  let sum = StringBuilder::new()
+  for k in 0..8 {
+    g3.set_attribute("a\{k}", core::BufferAttribute::float32([0.0, 0.0, 0.0, 0.0], 1))
+    decl.write_string("attribute float a\{k};\n")
+    sum.write_string(" + a\{k}")
+  }
+  let vs3 = decl.to_string() + "void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 )" + sum.to_string() + " * vec4( 0.0 ); }"
+  let s3 = core::Scene::new()
+  s3.add(core::Mesh::new(g3, materials::ShaderMaterial::new(vertex_shader=vs3, fragment_shader="void main() { gl_FragColor = vec4( 1.0 ); }")))
+  expect_err(s3, "vertex streams")
+  // A DepthTexture that was never rendered into.
+  let u4 : Map[String, materials::UniformValue] = Map::new()
+  u4.set("tDepth", materials::UniformValue::Texture(Some(textures::DepthTexture::new(N, N))))
+  let s4 = core::Scene::new()
+  s4.add(shader_quad(QUAD_VS, "uniform sampler2D tDepth;\nvoid main() { gl_FragColor = texture2D( tDepth, vec2( 0.5 ) ); }", u4))
+  expect_err(s4, "depth texture")
+  r.dispose()
+}
+
+test "an empty attribute stream is refused before any stream is uploaded" {
+  let r = renderer(N, N)
+  let vs = "attribute float a0;\nattribute float a1;\nvarying float vS;\nvoid main() { vS = a0 + a1; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }"
+  let g = geometries::PlaneGeometry::new(width=2.0, height=2.0)
+  g.set_attribute("a0", core::BufferAttribute::float32([1.0, 1.0, 1.0, 1.0], 1))
+  g.set_attribute("a1", core::BufferAttribute::float32([], 1))
+  let scene = core::Scene::new()
+  scene.add(core::Mesh::new(g, materials::ShaderMaterial::new(vertex_shader=vs, fragment_shader="varying float vS;\nvoid main() { gl_FragColor = vec4( vS ); }")))
+  let before = r.resource_counts()
+  match r.render(scene, ortho()) {
+    Ok(_) => panic("empty attribute accepted")
+    Err(e) => if !e.contains("empty") { panic(e) }
+  }
+  let after = r.resource_counts()
+  if after.geometries != before.geometries || after.attribute_buffers != before.attribute_buffers {
+    panic("buffers created for a refused draw")
+  }
+  r.dispose_geometry(g)
+  if r.resource_counts().attribute_buffers != 0 {
+    panic("attribute buffers left after dispose_geometry")
+  }
   r.dispose()
 }

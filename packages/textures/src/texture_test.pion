@@ -1,3 +1,4 @@
+import "rgbe"
 import "png"
 import "math"
 
@@ -78,5 +79,42 @@ test "render target textures are not flipped (RenderTarget.js flipY = false)" {
   let rt = RenderTarget::new(4, 2)
   if rt.texture.flip_y || rt.texture.generate_mipmaps || !rt.depth_buffer || rt.samples != 0 {
     panic("RenderTarget defaults")
+  }
+}
+
+test "HDRLoader decodes rgbe::encode_rgbe output as half or float data" {
+  let px : FixedArray[Float] = FixedArray::make(2 * 2 * 4, (0.0).to_float())
+  for i in 0..4 {
+    px[i * 4] = (i.to_double() * 2.0 + 0.5).to_float()
+    px[i * 4 + 1] = (0.25).to_float()
+    px[i * 4 + 2] = (8.0).to_float()
+    px[i * 4 + 3] = (1.0).to_float()
+  }
+  let bytes = match rgbe::encode_rgbe(2, 2, px) {
+    Ok(b) => b
+    Err(e) => panic(e.to_string())
+  }
+  let half = match RGBELoader::new().parse(bytes) {
+    Ok(t) => t
+    Err(e) => panic(e)
+  }
+  if !(half.image.format is Rgba16Float) || !half.flip_y || half.generate_mipmaps || !(half.mag_filter is Linear) {
+    panic("HalfFloatType texture defaults")
+  }
+  let full = match HDRLoader::new().set_data_type(FloatType).parse(bytes) {
+    Ok(t) => t
+    Err(e) => panic(e)
+  }
+  if !(full.image.format is Rgba32Float) || full.image.width != 2 || full.image.height != 2 ||
+  !(full.mag_filter is Nearest) || !(full.min_filter is Nearest) {
+    panic("FloatType texture")
+  }
+  // 8.0 and 0.25 are exact in RGBE; the first pixel's blue channel reads back exactly.
+  if full.image.data.read_f32_le(8).to_double() != 8.0 {
+    panic("decoded \{full.image.data.read_f32_le(8)}")
+  }
+  match HDRLoader::new().parse(Bytes::new(3)) {
+    Ok(_) => panic("garbage accepted")
+    Err(_) => ()
   }
 }

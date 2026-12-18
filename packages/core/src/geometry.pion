@@ -20,6 +20,9 @@ pub struct BufferAttribute {
   mut normalized : Bool
   ///| Bumped by `needs_update()`; renderers re-upload when it changes.
   mut version : Int
+  ///| `InstancedBufferAttribute`: advances once per `mesh_per_attribute` instances.
+  mut instanced : Bool
+  mut mesh_per_attribute : Int
 }
 
 ///| `Float32BufferAttribute`: values are rounded to 32-bit floats like a `Float32Array`.
@@ -28,12 +31,12 @@ pub fn BufferAttribute::float32(values : Array[Double], item_size : Int) -> Buff
   for i, v in values {
     a[i] = v.to_float()
   }
-  BufferAttribute::{ id: NEXT_ATTRIBUTE_ID.fetch_add(1), array: Float32(a), item_size, normalized: false, version: 0 }
+  BufferAttribute::{ id: NEXT_ATTRIBUTE_ID.fetch_add(1), array: Float32(a), item_size, normalized: false, version: 0, instanced: false, mesh_per_attribute: 1 }
 }
 
 ///| `Float32BufferAttribute` from already rounded floats.
 pub fn BufferAttribute::from_floats(values : FixedArray[Float], item_size : Int) -> BufferAttribute {
-  BufferAttribute::{ id: NEXT_ATTRIBUTE_ID.fetch_add(1), array: Float32(values), item_size, normalized: false, version: 0 }
+  BufferAttribute::{ id: NEXT_ATTRIBUTE_ID.fetch_add(1), array: Float32(values), item_size, normalized: false, version: 0, instanced: false, mesh_per_attribute: 1 }
 }
 
 ///| `Uint16BufferAttribute`.
@@ -44,6 +47,8 @@ pub fn BufferAttribute::uint16(values : Array[Int], item_size : Int) -> BufferAt
     item_size,
     normalized: false,
     version: 0,
+    instanced: false,
+    mesh_per_attribute: 1,
   }
 }
 
@@ -55,6 +60,8 @@ pub fn BufferAttribute::uint32(values : Array[Int], item_size : Int) -> BufferAt
     item_size,
     normalized: false,
     version: 0,
+    instanced: false,
+    mesh_per_attribute: 1,
   }
 }
 
@@ -184,6 +191,10 @@ pub struct BufferGeometry {
   mut bounding_sphere : Option[math::Sphere]
   mut draw_start : Int
   mut draw_count : Int
+  ///| `InstancedBufferGeometry`: drawn `instance_count` times (`None`: as many
+  ///| instances as its shortest instanced attribute holds, like `Infinity`).
+  mut is_instanced : Bool
+  mut instance_count : Option[Int]
   ///| Bumped whenever an attribute or the index is set, replaced or deleted, so a
   ///| renderer rebuilds its buffers even when the new data has the same length.
   mut version : Int
@@ -201,6 +212,8 @@ pub fn BufferGeometry::new() -> BufferGeometry {
     bounding_sphere: None,
     draw_start: 0,
     draw_count: 2147483647,
+    is_instanced: false,
+    instance_count: None,
     version: 0,
   }
 }
@@ -439,4 +452,41 @@ pub fn BufferGeometry::rotate_z(self : BufferGeometry, angle : Double) -> Unit {
 ///| `scale`.
 pub fn BufferGeometry::scale(self : BufferGeometry, x : Double, y : Double, z : Double) -> Unit {
   self.apply_matrix4(math::Matrix4::make_scale(x, y, z))
+}
+
+///| Names of the geometry's attributes, in insertion order.
+pub fn BufferGeometry::attribute_names(self : BufferGeometry) -> Array[String] {
+  self.attributes.keys()
+}
+
+///| A copy of the attribute (its own storage, id and version 0).
+pub fn BufferAttribute::clone(self : BufferAttribute) -> BufferAttribute {
+  let array = match self.array {
+    Float32(a) => Float32(a.copy())
+    Uint16(a) => Uint16(a.copy())
+    Uint32(a) => Uint32(a.copy())
+  }
+  BufferAttribute::{ ..self, id: NEXT_ATTRIBUTE_ID.fetch_add(1), array, version: 0 }
+}
+
+///| `geometry.copy(source)`: the source's attributes (shared, like Three.js), index,
+///| groups, bounds, draw range and instancing.
+pub fn BufferGeometry::copy(self : BufferGeometry, source : BufferGeometry) -> BufferGeometry {
+  self.attributes.clear()
+  for k in source.attributes.keys() {
+    match source.attributes.get(k) {
+      Some(v) => self.attributes.set(k, v)
+      None => ()
+    }
+  }
+  self.index_ = source.index_
+  self.groups = source.groups.copy()
+  self.bounding_box = source.bounding_box
+  self.bounding_sphere = source.bounding_sphere
+  self.draw_start = source.draw_start
+  self.draw_count = source.draw_count
+  self.instance_count = source.instance_count
+  self.name = source.name
+  self.version = self.version + 1
+  self
 }

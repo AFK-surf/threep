@@ -4,6 +4,7 @@
 import "math"
 import "materials"
 import "wgsl"
+import "textures"
 
 ///| A program in every target language.
 pub struct CompiledProgram {
@@ -14,6 +15,21 @@ pub struct CompiledProgram {
   msl_source : String
   msl_vertex_entry : String
   msl_fragment_entry : String
+  ///| (role, texture slot, sampler slot, GLSL sampler name) for each `texture_uses`
+  ///| entry, the slots as the MSL translation assigned them (gpu `texture_bindings`).
+  textures : Array[(String, Int, Int, String)]
+  ///| (slot, GLSL block name) of the `frame` / `object` uniform blocks.
+  uniform_blocks : Array[(Int, String)]
+}
+
+///| GLSL ES 3.00 has no default precision for `sampler2DShadow`: the `wgsl`
+///| translation declares only float and int precision, so add the sampler's.
+fn glsl_fixup(src : String) -> String {
+  if src.contains("sampler2DShadow") {
+    src.replace("precision highp int;\n", "precision highp int;\nprecision highp sampler2DShadow;\n")
+  } else {
+    src
+  }
 }
 
 ///| Generates and translates `key`; errors carry `line:col` from `wgsl`.
@@ -24,13 +40,34 @@ pub fn compile(key : ProgramKey) -> Result[CompiledProgram, String] {
     Err(e) => return Err("glsl vs \{e.line}:\{e.col}: \{e.message}")
   }
   let fs = match wgsl::compile_to_glsl(src, wgsl::CompileOptions::with_entry_point("fs_main")) {
-    Ok(m) => m.source
+    Ok(m) => glsl_fixup(m.source)
     Err(e) => return Err("glsl fs \{e.line}:\{e.col}: \{e.message}")
   }
-  let msl = match wgsl::compile_to_msl(src, wgsl::CompileOptions::default()) {
-    Ok(m) => m.source
+  let msl_mod = match wgsl::compile_to_msl(src, wgsl::CompileOptions::default()) {
+    Ok(m) => m
     Err(e) => return Err("msl \{e.line}:\{e.col}: \{e.message}")
   }
+  let msl = msl_mod.source
+  // Slots: the MSL translation's `[[buffer(n)]]` / `[[texture(n)]]` / `[[sampler(n)]]`
+  // (GLES pairs units with names; Metal binds by slot).
+  let slot_of = fn(name : String) -> Int {
+    for b in msl_mod.reflection.bindings {
+      if b.name == name {
+        return b.msl_slot
+      }
+    }
+    -1
+  }
+  let textures : Array[(String, Int, Int, String)] = []
+  for u in key.texture_uses() {
+    let ts = slot_of("t_" + u.role)
+    let ss = slot_of("s_" + u.role)
+    if ts < 0 || ss < 0 || ts > 15 || ss > 15 {
+      return Err("texture \{u.role}: slots \{ts} / \{ss} outside 0..15")
+    }
+    textures.push((u.role, ts, ss, "t_" + u.role))
+  }
+  let blocks : Array[(Int, String)] = [(slot_of("frame"), "_U_frame"), (slot_of("object"), "_U_object")]
   Ok(CompiledProgram::{
     key,
     wgsl_source: src,
@@ -39,6 +76,8 @@ pub fn compile(key : ProgramKey) -> Result[CompiledProgram, String] {
     msl_source: msl,
     msl_vertex_entry: "vs_main",
     msl_fragment_entry: "fs_main",
+    textures,
+    uniform_blocks: blocks,
   })
 }
 
@@ -124,6 +163,22 @@ pub struct FrameValues {
   viewport_height : Int
   ///| `scale` of `refreshUniformsPoints`: half the canvas height in CSS pixels.
   point_scale : Double
+  ///| Size of the whole target in pixels (`gl_FragCoord` conversions).
+  target_width : Int
+  target_height : Int
+  ///| Shadows of the shadow-casting lights, directional first, then spot.
+  shadows : Array[PackedShadow]
+}
+
+///| A light's shadow uniforms (`*LightShadow` + `*ShadowMatrix`).
+pub val struct PackedShadow {
+  matrix : math::Matrix4
+  intensity : Double
+  bias : Double
+  normal_bias : Double
+  radius : Double
+  map_width : Int
+  map_height : Int
 }
 
 ///| Packs the `Frame` block (`FRAME_FLOATS` floats); light slots follow the
@@ -145,6 +200,16 @@ pub fn pack_frame(v : FrameValues) -> FixedArray[Float] {
   put4(buf, 40, v.fog_near, v.fog_far, v.fog_density, 0.0)
   put4(buf, 44, v.ambient.r, v.ambient.g, v.ambient.b, 0.0)
   put4(buf, 48, v.viewport_width.max(1).to_double(), v.viewport_height.max(1).to_double(), v.point_scale, 0.0)
+  put4(buf, 52, v.target_width.to_double(), v.target_height.to_double(), 0.0, 0.0)
+  for k, sh in v.shadows {
+    if k >= MAX_SHADOWS {
+      break
+    }
+    let o = FRAME_SHADOWS_OFFSET + k * SHADOW_VEC4 * 4
+    put_mat4(buf, o, sh.matrix)
+    put4(buf, o + 16, sh.intensity, sh.bias, sh.normal_bias, sh.radius)
+    put4(buf, o + 20, sh.map_width.to_double(), sh.map_height.to_double(), 0.0, 0.0)
+  }
   let (nd, np, ns, nh) = fit_lights(v.directional.length(), v.point.length(), v.spot.length(), v.hemi.length())
   let mut slot = 0
   let emit = fn(s : Int, x : Double, y : Double, z : Double, w : Double) {
@@ -216,4 +281,87 @@ pub fn pack_object(
   // params.w: refreshUniformsPoints size = material.size * pixelRatio.
   put4(buf, 60, material.roughness, material.metalness, material.alpha_test, point_size)
   buf
+}
+
+fn uv_matrix(t : Option[textures::Texture]) -> math::Matrix3 {
+  match t {
+    Some(t) => {
+      if t.matrix_auto_update {
+        t.update_matrix()
+      }
+      t.matrix
+    }
+    None => math::Matrix3::identity()
+  }
+}
+
+fn finite(v : Double, default : Double) -> Double {
+  if v.is_nan() || v == 1.0 / 0.0 || v == -1.0 / 0.0 {
+    default
+  } else {
+    v
+  }
+}
+
+///| The M2 part of the `Object` block: model matrix, per-map uv transforms
+///| (`refreshTransformUniform`), environment rotation and intensity, PBR and
+///| physical-layer factors and `receiveShadow`.
+pub fn pack_object_m2(
+  buf : FixedArray[Float],
+  model : math::Matrix4,
+  material : materials::Material,
+  env_intensity~ : Double = 1.0,
+  env_rotation~ : math::Matrix3 = math::Matrix3::identity(),
+  receive_shadow~ : Bool = false,
+) -> Unit {
+  put_mat4(buf, 64, model)
+  put_mat3_as_mat4(buf, 80, uv_matrix(material.alpha_map))
+  put_mat3_as_mat4(buf, 96, uv_matrix(material.ao_map))
+  put_mat3_as_mat4(buf, 112, uv_matrix(material.emissive_map))
+  put_mat3_as_mat4(buf, 128, uv_matrix(material.normal_map))
+  put_mat3_as_mat4(buf, 144, uv_matrix(material.roughness_map))
+  put_mat3_as_mat4(buf, 160, uv_matrix(material.metalness_map))
+  put_mat3_as_mat4(buf, 176, env_rotation)
+  put4(buf, 192, material.normal_scale.x, material.normal_scale.y, material.ao_map_intensity, env_intensity)
+  // A non-finite ior would make F0 NaN: it falls back to the default 1.5.
+  put4(buf, 196, material.clearcoat, material.clearcoat_roughness, material.sheen_roughness, finite(material.ior, 1.5))
+  put4(buf, 200, material.sheen_color.r, material.sheen_color.g, material.sheen_color.b, material.specular_intensity)
+  put4(
+    buf,
+    204,
+    material.specular_color.r,
+    material.specular_color.g,
+    material.specular_color.b,
+    if receive_shadow { 1.0 } else { 0.0 },
+  )
+}
+
+///| A hand-written WGSL module (entry points `vs_main` / `fs_main`) translated like
+///| the generated ones, with the MSL slot of every resource by name.
+pub struct TranslatedModule {
+  glsl_vertex : String
+  glsl_fragment : String
+  msl_source : String
+  slots : Map[String, Int]
+}
+
+///| Translates `src` to GLSL ES 3.00 and MSL; errors carry `line:col`.
+pub fn translate(src : String) -> Result[TranslatedModule, String] {
+  let vs = match wgsl::compile_to_glsl(src, wgsl::CompileOptions::with_entry_point("vs_main")) {
+    Ok(m) => m.source
+    Err(e) => return Err("glsl vs \{e.line}:\{e.col}: \{e.message}")
+  }
+  let fs = match wgsl::compile_to_glsl(src, wgsl::CompileOptions::with_entry_point("fs_main")) {
+    Ok(m) => glsl_fixup(m.source)
+    Err(e) => return Err("glsl fs \{e.line}:\{e.col}: \{e.message}")
+  }
+  let msl = match wgsl::compile_to_msl(src, wgsl::CompileOptions::default()) {
+    Ok(m) => m
+    Err(e) => return Err("msl \{e.line}:\{e.col}: \{e.message}")
+  }
+  let slots : Map[String, Int] = Map::new()
+  for b in msl.reflection.bindings {
+    slots.set(b.name, b.msl_slot)
+  }
+  Ok(TranslatedModule::{ glsl_vertex: vs, glsl_fragment: fs, msl_source: msl.source, slots })
 }
