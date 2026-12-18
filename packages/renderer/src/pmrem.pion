@@ -454,7 +454,11 @@ fn WebGLRenderer::pmrem_program(
       op_alpha: .Add,
     },
   }
-  match self.device.create_pipeline(desc) {
+  let opts = gpu::PipelineOptions::{
+    ..gpu::PipelineOptions::default(),
+    hlsl: Some(gpu::HlslShader::{ source: tm.hlsl_source, vertex_entry: "vs_main", fragment_entry: "fs_main" }),
+  }
+  match self.device.create_pipeline_with(desc, opts) {
     Ok(pipe) => Ok(PmremProgram::{ pipeline: pipe, textures, uniform_slot: slot_of("p") })
     Err(e) => Err("pmrem \{name} pipeline: \{e.message()}")
   }

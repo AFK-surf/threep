@@ -1,6 +1,6 @@
 #!/bin/sh
-# The ThreeP gate, locally and in CI: format, check (native + wasm32 for pure-Pion
-# subpackages), unit tests (they render on the real GPU device), the twenty-two
+# The ThreeP gate, locally and in CI: format, check (native + wasm32 for every
+# package), unit tests (they render on the real GPU device), the twenty-two
 # oracle scenes rendered by ThreeP and compared with Three.js r187
 # (tools/oracle/compare.py and its self-test), repository hygiene and a clean
 # worktree. Every step must exit 0 and, for pionc --json, report ok.
@@ -11,6 +11,10 @@
 # Mesa llvmpipe (Linux); `secondary` (cross-rasterizer, ref/swiftshader) runs
 # everywhere. Override with THREEP_GATES="primary secondary". Renders, triptychs
 # and summary.json land in out_dir (default: a new temporary directory).
+#
+# Web: on Linux, tools/webgl2_smoke is built for wasm32 and rendered over WebGL2 in
+# headless Chrome (SwiftShader), checked pixel by pixel and against its native run
+# (needs node and Chrome; THREEP_WEBGL2=0 skips it, =1 forces it elsewhere).
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -21,6 +25,12 @@ if [ -z "${THREEP_GATES:-}" ]; then
 	case "$(uname -s)" in
 	Linux) THREEP_GATES="primary secondary" ;;
 	*) THREEP_GATES="secondary" ;;
+	esac
+fi
+if [ -z "${THREEP_WEBGL2:-}" ]; then
+	case "$(uname -s)" in
+	Linux) THREEP_WEBGL2=1 ;;
+	*) THREEP_WEBGL2=0 ;;
 	esac
 fi
 
@@ -87,11 +97,13 @@ run_json "pionc fmt --check" 0 fmt --check --json . &
 p1=$!
 run_json "invar_viewer fmt --check" 0 fmt --check --json examples/invar_viewer &
 p1b=$!
+run_json "webgl2_smoke fmt --check" 0 fmt --check --json tools/webgl2_smoke &
+p1c=$!
 run_json "pionc check" 0 check --include-tests --json . &
 p2=$!
 (
 	wrc=0
-	for pkg in packages/math packages/core packages/geometries packages/textures packages/materials packages/lights packages/shaders packages/animation packages/controls packages/loaders; do
+	for pkg in packages/math packages/core packages/geometries packages/textures packages/materials packages/lights packages/shaders packages/renderer packages/postprocessing packages/animation packages/controls packages/loaders packages/threep packages/threep/consumer; do
 		run_json "wasm32:$pkg" 0 check --target wasm32 --json "$pkg" || wrc=1
 	done
 	exit "$wrc"
@@ -101,6 +113,7 @@ python3 scripts/check_hygiene.py &
 p3=$!
 wait $p1 || rc=1
 wait $p1b || rc=1
+wait $p1c || rc=1
 wait $p2 || rc=1
 wait $p2w || rc=1
 wait $p3 || rc=1
@@ -113,6 +126,20 @@ run_json "pionc test" 1 test --json .
 # Run standalone examples/invar_viewer tests in parallel with oracle renders and pixel gates.
 run_json "invar_viewer test" 1 test --json examples/invar_viewer >"$OUT/invar-viewer.txt" 2>&1 &
 p_invar=$!
+
+# WebGL2 smoke (wasm32 in headless Chrome) next to the oracle renders and gates.
+if [ "$THREEP_WEBGL2" = 1 ]; then
+	(
+		set -e
+		"$PIONC" build --target wasm32 --emit-web-rt "$OUT/pion_wasm_rt_web.mjs" -o "$OUT/webgl2_smoke.wasm" tools/webgl2_smoke
+		"$PIONC" run tools/webgl2_smoke >"$OUT/webgl2-native.txt" || {
+			grep -v '^PIXELS=' "$OUT/webgl2-native.txt"
+			exit 1
+		}
+		node tools/webgl2_smoke/run_webgl2.mjs "$OUT/pion_wasm_rt_web.mjs" "$OUT/webgl2_smoke.wasm" "$OUT/webgl2-native.txt"
+	) >"$OUT/webgl2.txt" 2>&1 &
+	p_webgl2=$!
+fi
 
 step "oracle renders"
 "$PIONC" run tools/oracle/render -- "$OUT/threep"
@@ -136,6 +163,11 @@ done
 step "examples/invar_viewer tests"
 wait "$p_invar" || rc=1
 cat "$OUT/invar-viewer.txt"
+if [ "$THREEP_WEBGL2" = 1 ]; then
+	step "WebGL2 smoke (wasm32, headless Chrome)"
+	wait "$p_webgl2" || rc=1
+	cat "$OUT/webgl2.txt"
+fi
 [ "$rc" -eq 0 ] || exit 1
 
 step "clean worktree"

@@ -51,9 +51,41 @@ fn must_compile(key : ProgramKey) -> CompiledProgram {
       if !p.msl_source.contains("vertex ") || !p.msl_source.contains("fragment ") {
         panic("\{key.cache_key()}: MSL lacks entry points")
       }
+      expect_hlsl(p)
       p
     }
     Err(e) => panic("\{key.cache_key()}: \{e}\n\{generate_wgsl(key)}")
+  }
+}
+
+///| The Direct3D 11 translation: both entry points, every uniform block, texture and
+///| sampler at the slot the other backends use (gpu HLSL binding contract), and no
+///| legacy Direct3D 9 sampling.
+fn expect_hlsl(p : CompiledProgram) -> Unit {
+  let h = p.hlsl_source
+  let what = p.key.cache_key()
+  if p.hlsl_vertex_entry != "vs_main" || p.hlsl_fragment_entry != "fs_main" {
+    panic("\{what}: HLSL entry points \{p.hlsl_vertex_entry} / \{p.hlsl_fragment_entry}")
+  }
+  for entry in [" vs_main(", " fs_main(", "SV_Position", ": ATTR0"] {
+    if !h.contains(entry) {
+      panic("\{what}: HLSL lacks `\{entry}`")
+    }
+  }
+  for b in p.uniform_blocks {
+    if b.0 < 0 || b.0 > 13 || !h.contains(": register(b\{b.0})") {
+      panic("\{what}: HLSL uniform block \{b.1} not at register(b\{b.0})")
+    }
+  }
+  for t in p.textures {
+    if !h.contains("t_\{t.0} : register(t\{t.1})") || !h.contains("s_\{t.0} : register(s\{t.2})") {
+      panic("\{what}: HLSL texture \{t.0} not at t\{t.1} / s\{t.2}")
+    }
+  }
+  for bad in ["sampler2D", "tex2D(", "texture2D("] {
+    if h.contains(bad) {
+      panic("\{what}: legacy `\{bad}` in HLSL")
+    }
   }
 }
 
@@ -336,5 +368,71 @@ test "m2 variants translate: maps, physical layers, env, shadows, instancing, de
   })
   if cut.textures.length() != 2 || !cut.glsl_fragment.contains("discard") {
     panic("alpha-tested depth pass: \{cut.textures.length()} textures")
+  }
+}
+
+test "programs translate to Direct3D 11 HLSL: basic, physical + IBL + shadows, depth, points, skinning" {
+  let basic = must_compile(ProgramKey::{ ..ProgramKey::new(.Basic), use_map: true, map_flip_y: true, vertex_colors: true })
+  if !basic.hlsl_source.contains("SV_Target") {
+    panic("basic: no color output")
+  }
+  let physical = must_compile(ProgramKey::{
+    ..ProgramKey::new(.Physical),
+    num_dir: 1,
+    num_spot: 1,
+    use_map: true,
+    use_normal_map: true,
+    clearcoat: true,
+    sheen: true,
+    env_map: true,
+    env_max_lod: 5,
+    env_size: 256,
+    shadow_type: 2,
+    num_dir_shadows: 1,
+    num_spot_shadows: 1,
+    has_normal: true,
+  })
+  // PCF shadows: hardware compare samplers (SamplerComparisonState + SampleCmp).
+  if !physical.hlsl_source.contains("SamplerComparisonState") || !physical.hlsl_source.contains("t_env") {
+    panic("physical: shadow compare samplers / environment map")
+  }
+  // The shadow pass: depth only, the pixel stage writes no color.
+  let depth = must_compile(ProgramKey::{ ..ProgramKey::new(.Depth), depth_only: true, instancing: true })
+  let fs_at = depth.hlsl_source.index_of(" fs_main(")
+  if fs_at < 0 || depth.hlsl_source.slice(fs_at, depth.hlsl_source.length()).contains("SV_Target") {
+    panic("depth only: color output")
+  }
+  let _ = must_compile(ProgramKey::{ ..ProgramKey::new(.Depth), depth_packing: .RGBADepthPacking })
+  let points = must_compile(ProgramKey::{ ..ProgramKey::new(.Points), use_map: true, sprite: true })
+  if !points.hlsl_source.contains(": ATTR4") {
+    panic("points: no sprite corner attribute")
+  }
+  let skin = must_compile(ProgramKey::{ ..ProgramKey::new(.Standard), num_dir: 1, skinning: true, max_bones: 4 })
+  let mut skin_block = false
+  for b in skin.uniform_blocks {
+    if b.1 == "_U_skin" {
+      skin_block = true
+    }
+  }
+  if !skin_block || !skin.hlsl_source.contains(": ATTR\{LOC_SKIN_INDEX}") || !skin.hlsl_source.contains(": ATTR\{LOC_SKIN_WEIGHT}") {
+    panic("skinning: skin block and skinIndex / skinWeight attributes")
+  }
+}
+
+test "hand-written WGSL modules translate to HLSL with the MSL slots" {
+  let src = "struct P { v : vec4f }\n@group(0) @binding(0) var<uniform> p : P;\n" +
+  "@group(0) @binding(1) var t_src : texture_2d<f32>;\n@group(0) @binding(2) var s_src : sampler;\n" +
+  "struct VsOut { @builtin(position) pos : vec4f, @location(0) uv : vec2f }\n" +
+  "@vertex fn vs_main(@location(0) xy : vec2f) -> VsOut { var o : VsOut; o.pos = vec4f(xy, 0.0, 1.0); o.uv = xy * 0.5 + 0.5; return o; }\n" +
+  "@fragment fn fs_main(i : VsOut) -> @location(0) vec4f { return textureSample(t_src, s_src, i.uv) * p.v; }\n"
+  let tm = match translate(src) {
+    Ok(m) => m
+    Err(e) => panic(e)
+  }
+  let slot = fn(n : String) -> Int { tm.slots.get(n).unwrap_or(-1) }
+  for want in [" vs_main(", " fs_main(", ": register(b\{slot("p")})", "t_src : register(t\{slot("t_src")})", "s_src : register(s\{slot("s_src")})"] {
+    if !tm.hlsl_source.contains(want) {
+      panic("translate: HLSL lacks `\{want}`:\n\{tm.hlsl_source}")
+    }
   }
 }

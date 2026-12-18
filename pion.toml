@@ -37,17 +37,17 @@ threep = { path = "packages/threep" }
 
 # pion-packages, pinned to official release tags.
 css_color = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "css_color-v0.1.2", subdir = "packages/css_color" }
-wgsl = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "wgsl-v0.1.2", subdir = "packages/wgsl" }
+wgsl = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "wgsl-v0.2.0", subdir = "packages/wgsl" }
 png = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "png-v0.1.2", subdir = "packages/png" }
 jpeg = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "jpeg-v0.1.1", subdir = "packages/jpeg" }
 webp = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "webp-v0.2.3", subdir = "packages/webp" }
 bmp = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "bmp-v0.1.1", subdir = "packages/bmp" }
 gif = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "gif-v0.1.1", subdir = "packages/gif" }
 rgbe = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "rgbe-v0.1.0", subdir = "packages/rgbe" }
-glsl = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "glsl-v0.2.0", subdir = "packages/glsl" }
+glsl = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "glsl-v0.3.0", subdir = "packages/glsl" }
 gltf = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "gltf-v0.1.0", subdir = "packages/gltf" }
 obj = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "obj-v0.1.0", subdir = "packages/obj" }
 stl = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "stl-v0.1.0", subdir = "packages/stl" }
 
 # pion-native (native GPU device).
-gpu = { git = "https://github.com/AFK-surf/pion-native.git", rev = "1967a858b9f9bf30cc809e21ed0f0d8699b43604", subdir = "packages/gpu" }
+gpu = { git = "https://github.com/AFK-surf/pion-native.git", rev = "c38232bfbe4a5714e249b5f8a00571cf4dcfc3ec", subdir = "packages/gpu" }

@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   linux:
-    name: Linux x86_64 (GLES3 on Mesa llvmpipe)
+    name: Linux x86_64 (GLES3 on Mesa llvmpipe, WebGL2 in headless Chrome)
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -170,6 +170,136 @@ jobs:
           echo "Job macos duration: ${ELAPSED}s"
           if [ "$ELAPSED" -gt 60 ]; then
             echo "::warning title=CI duration > 60s::macos took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  windows:
+    name: Windows x86_64 (Direct3D 11 on WARP)
+    runs-on: windows-latest
+    timeout-minutes: 3
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Record job start
+        shell: pwsh
+        run: |
+          $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          "JOB_START_EPOCH=$epoch" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # Sources keep their LF line endings (pionc fmt --check, hygiene, clean worktree).
+          git config --global core.autocrlf false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Read the toolchain pin
+        shell: bash
+        run: |
+          set -eu
+          echo "PION_REV=$(tr -d ' \r\n' < TOOLCHAIN)" >> "$GITHUB_ENV"
+          {
+            echo "PION_TOOLCHAIN_SHA256<<EOF_SHA"
+            tr -d '\r' < TOOLCHAIN.sha256
+            echo "EOF_SHA"
+          } >> "$GITHUB_ENV"
+          py="$(command -v python)"
+          echo "THREEP_WIN_PYTHON=$(cygpath -m "$py")" >> "$GITHUB_ENV"
+
+      # gcc (MSYS2 UCRT64) compiles the gpu bridge's C and links; it is installed below.
+      - name: Fetch the prebuilt Pion toolchain
+        id: pion
+        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_REV }}
+          toolchain-sha256: ${{ env.PION_TOOLCHAIN_SHA256 }}
+          self-test: version
+
+      - name: Require the pinned toolchain
+        if: steps.pion.outputs.toolchain-hit != 'true'
+        shell: bash
+        run: |
+          echo "::error title=Pion toolchain::no prebuilt toolchain for ${PION_REV}: ${{ steps.pion.outputs.miss-reason }}"
+          exit 1
+
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: UCRT64
+          release: false # the image's own MSYS2 (C:\msys64)
+          update: false
+          # Its own cache would be saved per pull request ref: the split restore / save below
+          # saves on main only.
+          cache: false
+          path-type: inherit
+
+      - name: Restore UCRT64 toolchain cache
+        id: msys2_ucrt64
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\msys64\ucrt64
+          key: msys2-ucrt64-v1-gcc
+
+      - name: Ensure UCRT64 gcc
+        run: |
+          set -eu
+          if [ ! -x /ucrt64/bin/gcc.exe ]; then
+            pacman --noconfirm -Sy --needed --overwrite '*' mingw-w64-ucrt-x86_64-gcc
+          fi
+          gcc --version | head -n 1
+
+      - name: Restore Pion caches
+        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        with:
+          mode: restore
+          pion-id: ${{ env.PION_REV }}
+          win-unzip-shim: true
+
+      - name: Check (fmt, check, tests and oracle pixel gates on Direct3D 11)
+        env:
+          PION_FETCHED_DIR: ${{ steps.pion.outputs.toolchain-dir }}
+        run: |
+          set -eu
+          TC="$(cygpath -u "$PION_FETCHED_DIR")"
+          export PATH="$TC/bin:$PATH"
+          # The runner's Python (compare.py, hygiene) as python3.
+          shim="$(mktemp -d)"
+          printf '#!/bin/sh\nexec "%s" "$@"\n' "$THREEP_WIN_PYTHON" > "$shim/python3"
+          chmod +x "$shim/python3"
+          export PATH="$shim:$PATH"
+          THREEP_GATES=secondary THREEP_WEBGL2=0 sh scripts/check.sh "$(cygpath -m "$RUNNER_TEMP")/threep-check"
+
+      - name: Upload oracle comparisons
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: oracle-windows
+          path: ${{ runner.temp }}/threep-check
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Save Pion caches
+        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        with:
+          mode: save
+          job-timeout-s: 180
+          save-reserve-s: 35
+          drop-testbin: true
+
+      - name: Save UCRT64 toolchain cache (main only)
+        if: success() && github.ref == 'refs/heads/main' && steps.msys2_ucrt64.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: C:\msys64\ucrt64
+          key: msys2-ucrt64-v1-gcc
+
+      - name: Check 60s duration target
+        if: always()
+        shell: bash
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job windows duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::windows took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi
 
   ci-policy:

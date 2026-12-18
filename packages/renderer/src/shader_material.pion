@@ -32,6 +32,9 @@ struct GlslKey {
   tone_mapping : materials::ToneMapping
   srgb_output : Bool
   opaque : Bool
+  ///| A `Points` object drawn as screen-space quads (Direct3D 11 has no point sprites):
+  ///| the shaders are wrapped by `point_quad_vertex` / `point_quad_fragment`.
+  point_quads : Bool
 }
 
 fn tone_mapping_name(t : materials::ToneMapping) -> String {
@@ -205,7 +208,10 @@ fn key_field(sb : StringBuilder, text : String) -> Unit {
 fn glsl_key_string(src : materials::ShaderSource, k : GlslKey) -> String {
   let sb = StringBuilder::new()
   sb.write_string(if src.is_raw { "raw" } else { "sm" })
-  for b in [k.instancing, k.instancing_color, k.vertex_colors, k.vertex_alpha, k.has_normal, k.has_tangent, k.double_sided, k.flip_sided, k.srgb_output, k.opaque] {
+  for b in [
+    k.instancing, k.instancing_color, k.vertex_colors, k.vertex_alpha, k.has_normal, k.has_tangent, k.double_sided, k.flip_sided,
+    k.srgb_output, k.opaque, k.point_quads,
+  ] {
     sb.write_string(if b { "1" } else { "0" })
   }
   key_field(sb, tone_mapping_name(k.tone_mapping))
@@ -220,14 +226,73 @@ fn glsl_key_string(src : materials::ShaderSource, k : GlslKey) -> String {
   sb.to_string()
 }
 
+///| The quad corner attribute, viewport uniform and point coordinate varying of a
+///| point drawn as a quad (`point_quads`).
+let POINT_QUAD_CORNER : String = "_threep_quad_corner"
+let POINT_QUAD_VIEWPORT : String = "_threep_point_vp"
+
+///| Index just past the `#version` line of `src` (0 without one), where declarations
+///| may be inserted.
+fn after_version_line(src : String) -> Int {
+  let mut at = 0
+  for line in src.split("\n") {
+    let next = at + line.length() + 1
+    if line.trim().starts_with("#version") {
+      return next.min(src.length())
+    }
+    at = next
+  }
+  0
+}
+
+///| GLSL ES 3.00 (`#version 300 es`) rather than 1.00.
+fn is_glsl3(src : String) -> Bool {
+  for line in src.split("\n") {
+    let t = line.trim()
+    if t.starts_with("#version") {
+      return t.contains("300")
+    }
+  }
+  false
+}
+
+///| The vertex shader of a point drawn as a quad (Direct3D 11 has no point sprites): the
+///| user's `main` runs unchanged with `gl_PointSize` as an ordinary variable, then the
+///| wrapper moves the vertex to its quad corner (`_threep_quad_corner`, +-1) by half the
+///| point size in pixels of the viewport and sets the point coordinate, (0, 0) at the
+///| sprite's top-left as `gl_PointCoord`.
+fn point_quad_vertex(src : String) -> String {
+  let at = after_version_line(src)
+  let es3 = is_glsl3(src)
+  let head = (if es3 { "in" } else { "attribute" }) + " highp vec2 \{POINT_QUAD_CORNER};\n" +
+  "uniform highp vec2 \{POINT_QUAD_VIEWPORT};\n" +
+  (if es3 { "out" } else { "varying" }) + " highp vec2 _threep_point_coord;\n" +
+  "highp float _threep_point_size = 1.0;\n#define gl_PointSize _threep_point_size\n#define main _threep_user_main\n"
+  let tail = "\n#undef main\n#undef gl_PointSize\nvoid main() {\n  _threep_user_main();\n" +
+  "  gl_Position.xy += \{POINT_QUAD_CORNER} * (max(_threep_point_size, 0.0) / \{POINT_QUAD_VIEWPORT}) * gl_Position.w;\n" +
+  "  _threep_point_coord = vec2(0.5 + 0.5 * \{POINT_QUAD_CORNER}.x, 0.5 - 0.5 * \{POINT_QUAD_CORNER}.y);\n}\n"
+  src.slice(0, at) + head + src.slice(at, src.length()) + tail
+}
+
+///| The fragment shader of a point drawn as a quad: `gl_PointCoord` reads the wrapper's
+///| varying.
+fn point_quad_fragment(src : String) -> String {
+  let at = after_version_line(src)
+  let head = (if is_glsl3(src) { "in" } else { "varying" }) + " highp vec2 _threep_point_coord;\n" +
+  "#define gl_PointCoord _threep_point_coord\n"
+  src.slice(0, at) + head + src.slice(at, src.length())
+}
+
 fn WebGLRenderer::glsl_program(self : WebGLRenderer, src : materials::ShaderSource, k : GlslKey) -> Result[(String, GlslProgram), String] {
   let key = glsl_key_string(src, k)
   if self.glsl_programs.get(key) is Some(p) {
     return Ok((key, p))
   }
   let (pv, pf) = glsl_prefixes(src, k)
-  let vs = pv + resolve_includes(src.vertex_shader)?
-  let fs = pf + resolve_includes(src.fragment_shader)?
+  let vs0 = pv + resolve_includes(src.vertex_shader)?
+  let fs0 = pf + resolve_includes(src.fragment_shader)?
+  let vs = if k.point_quads { point_quad_vertex(vs0) } else { vs0 }
+  let fs = if k.point_quads { point_quad_fragment(fs0) } else { fs0 }
   let opts = glsl::CompileOptions::{
     ..glsl::CompileOptions::default(),
     uniform_binding: 0,
@@ -492,6 +557,9 @@ fn WebGLRenderer::validate_glsl_inputs(
   }
   let mut streams = 1
   for a in p.attributes {
+    if a.name == POINT_QUAD_CORNER {
+      continue
+    }
     if builtin_attribute(a.name, false) is Some(_) {
       // A missing built-in attribute reads the GL default; one given with no
       // components is an error, not zeros.
@@ -544,6 +612,9 @@ struct GlslFrame {
   is_orthographic : Bool
   exposure : Double
   target_height : Int
+  ///| The pass viewport in pixels (points drawn as quads).
+  viewport_width : Int
+  viewport_height : Int
 }
 
 ///| A `ShaderMaterial` draw worked out without creating any GPU resource: its program,
@@ -563,6 +634,12 @@ struct GlslSetup {
   ///| (`instance_buffer`).
   sources : Array[(core::BufferAttribute, Int, Int)]
   front_cw : Bool
+  ///| Points drawn as quads (`GlslKey.point_quads`): stream 0 holds six vertices per point
+  ///| (`MODE_POINTS`), every per-vertex custom attribute six copies of each value.
+  point_quads : Bool
+  ///| Point quads of an indexed geometry: per-vertex custom attributes are gathered in
+  ///| index order.
+  gather_points : Bool
 }
 
 ///| The program and vertex streams of `obj` drawn with its `ShaderMaterial` on `side`,
@@ -580,14 +657,17 @@ fn WebGLRenderer::glsl_setup(
     Some(s) => s
     None => return Err("ShaderMaterial without sources")
   }
-  // Points: GL_POINTS over the geometry's own vertices (gl_PointSize from the shader).
+  // Points: GL_POINTS over the geometry's own vertices (gl_PointSize from the shader);
+  // where the device has no point sprites, one quad of two triangles per point.
+  let point_quads = obj.kind is Points(_) && (self.point_quads_always || !has_point_sprites(self.device.backend_name()))
   let (mode, topology, wire) : (Int, gpu::PrimitiveTopology, Bool) = match obj.kind {
     Line(_, Segments) => (MODE_TRIANGLES, .LineList, false)
     Line(_, Strip) => (MODE_LINE_STRIP, .LineList, false)
     Line(_, Loop) => (MODE_LINE_LOOP, .LineList, false)
-    Points(_) => (MODE_TRIANGLES, .PointList, false)
+    Points(_) => if point_quads { (MODE_POINTS, .TriangleList, false) } else { (MODE_TRIANGLES, .PointList, false) }
     _ => if m.wireframe { (MODE_TRIANGLES, .LineList, true) } else { (MODE_TRIANGLES, .TriangleList, false) }
   }
+  let gather_points = point_quads && g.get_index() is Some(_)
   let inst = obj.instances()
   let key = GlslKey::{
     instancing: inst is Some(_),
@@ -604,6 +684,7 @@ fn WebGLRenderer::glsl_setup(
     tone_mapping: if m.tone_mapped && to_screen { self.tone_mapping } else { .NoToneMapping },
     srgb_output: srgb_out,
     opaque: !m.transparent && m.blending.to_int() == materials::Blending::NormalBlending.to_int(),
+    point_quads,
   }
   let (pkey, prog) = self.glsl_program(src, key)?
   let p = prog.compiled
@@ -614,6 +695,12 @@ fn WebGLRenderer::glsl_setup(
   let sig = StringBuilder::new()
   for a in p.attributes {
     let width = if a.ty == "mat4" { 16 } else { type_width(a.ty) }
+    if a.name == POINT_QUAD_CORNER {
+      // The sprite corner of the `MODE_POINTS` vertex layout.
+      base_attrs.push(gpu::VertexAttr::{ location: a.location, format: .Float32x2, offset: 48 })
+      sig.write_string("q\{a.location};")
+      continue
+    }
     match builtin_attribute(a.name, key.vertex_alpha) {
       Some((off, avail)) => {
         base_attrs.push(gpu::VertexAttr::{ location: a.location, format: float_format(width.min(avail)), offset: off })
@@ -663,7 +750,9 @@ fn WebGLRenderer::glsl_setup(
       step_mode: if ga.instanced { .Instance } else { .Vertex },
       attrs: [gpu::VertexAttr::{ location: a.location, format: float_format(n), offset: 0 }],
     })
-    sources.push((ga, if ga.instanced { ga.mesh_per_attribute } else { 1 }, g.id))
+    // Point quads: each point's value for its six vertices.
+    let repeat = if ga.instanced { ga.mesh_per_attribute } else if point_quads { 6 } else { 1 }
+    sources.push((ga, repeat, g.id))
     sig.write_string("c\{a.location}:\{ga.item_size}:\{n}:\{if ga.instanced { 1 } else { 0 }};")
   }
   if streams.length() + 1 > 8 {
@@ -683,6 +772,8 @@ fn WebGLRenderer::glsl_setup(
     streams: all_streams,
     sources,
     front_cw: obj.matrix_world.determinant() < 0.0,
+    point_quads,
+    gather_points,
   })
 }
 
@@ -711,7 +802,11 @@ fn WebGLRenderer::shader_material_draw(
   let extra : Array[gpu::Buffer] = []
   for x in s.sources {
     let (a, repeat, owner) = x
-    extra.push(self.instance_buffer(a, repeat, owner)?)
+    if s.gather_points && !a.instanced {
+      extra.push(self.point_quad_gather(a, g)?)
+    } else {
+      extra.push(self.instance_buffer(a, repeat, owner)?)
+    }
   }
   // Ids no longer among the geometry's / mesh's attributes release their buffers.
   let geo_ids : Array[Int] = []
@@ -765,6 +860,12 @@ fn WebGLRenderer::shader_material_draw(
       continue
     }
     let builtin : Option[materials::UniformValue] = match field.name {
+      "_threep_point_vp" =>
+      Some(
+        materials::UniformValue::Vec2(
+          math::Vector2::new(frame.viewport_width.max(1).to_double(), frame.viewport_height.max(1).to_double()),
+        ),
+      )
       "modelMatrix" => Some(materials::UniformValue::Mat4(obj.matrix_world))
       "modelViewMatrix" => Some(materials::UniformValue::Mat4(model_view))
       "normalMatrix" => Some(materials::UniformValue::Mat3(normal_matrix))
@@ -803,6 +904,9 @@ fn WebGLRenderer::shader_material_draw(
   // Draw range (renderBufferDirect).
   let (ibuf, u32, count, factor) = if s.wire {
     (gb.wire_index, gb.wire_u32, gb.wire_count, 2)
+  } else if s.point_quads {
+    // Six vertices per point of the geometry's (index) order.
+    (gb.index, gb.index_u32, gb.element_count, 6)
   } else {
     (gb.index, gb.index_u32, gb.element_count, 1)
   }
@@ -853,7 +957,7 @@ fn WebGLRenderer::glsl_pipeline_request(
   let topology = s.topology
   let front_cw = s.front_cw
   let blend = blend_state(m)
-  let points = topology is PointList
+  let points = topology is PointList || s.point_quads
   let cull : gpu::CullMode = if points {
     .None
   } else {
@@ -912,6 +1016,43 @@ fn WebGLRenderer::glsl_pipeline_request(
     polygon_offset_factor: if po { m.polygon_offset_factor.to_float() } else { (0.0).to_float() },
     polygon_offset_units: if po { m.polygon_offset_units.to_float() } else { (0.0).to_float() },
     vertex_streams: streams,
+    hlsl: Some(gpu::HlslShader::{ source: p.hlsl_source, vertex_entry: "vertex_main", fragment_entry: "fragment_main" }),
   }
   Pending(pkey, desc, opts)
+}
+
+///| Whether `backend` rasterizes `PointList` with `gl_PointSize` / `gl_PointCoord`
+///| (Direct3D 11 does not).
+fn has_point_sprites(backend : String) -> Bool {
+  backend != "d3d11"
+}
+
+///| A per-vertex attribute of an indexed geometry drawn as point quads: the value of each
+///| indexed vertex, six times (one per quad vertex). Rebuilt every draw and released after
+///| the frame's pass.
+fn WebGLRenderer::point_quad_gather(self : WebGLRenderer, a : core::BufferAttribute, g : core::BufferGeometry) -> Result[gpu::Buffer, String] {
+  let idx = match g.get_index() {
+    Some(i) => i
+    None => return Err("point quads: no index")
+  }
+  let sz = a.item_size
+  let n = idx.count()
+  let out : FixedArray[Float] = FixedArray::make(n * 6 * sz, 0.0)
+  for j in 0..n {
+    let v = idx.get_index(j)
+    for c in 0..6 {
+      for k in 0..sz {
+        out[(j * 6 + c) * sz + k] = attr_get(Some(a), v, k, 0.0).to_float()
+      }
+    }
+  }
+  if out.length() == 0 {
+    return Err("attribute \{a.id} is empty")
+  }
+  let b = match self.device.create_buffer(.Vertex, to_bytes(out)) {
+    Ok(b) => b
+    Err(e) => return Err(e.message())
+  }
+  self.retired.push(b)
+  Ok(b)
 }

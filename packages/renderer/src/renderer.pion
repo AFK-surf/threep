@@ -192,6 +192,9 @@ pub struct WebGLRenderer {
   priv mut pipeline_batch : Int
   ///| Device pipeline-creation calls made so far (one per batch or single pipeline).
   priv mut pipeline_calls : Int
+  ///| Draws `ShaderMaterial` points as screen-space quads on every backend, as Direct3D 11
+  ///| (no point sprites) always does (tests set it to check that path).
+  priv mut point_quads_always : Bool
   ///| Pipelines `compile` collected since `begin_compile_batch` (`None`: no batch open).
   priv mut compile_batch : Option[Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)]]
   ///| `Skin` uniform buffers by draw slot of a pass, with their size in floats.
@@ -264,14 +267,22 @@ pub fn WebGLRenderer::new(width : Int, height : Int, antialias~ : Bool = false) 
     shadow_frame: [],
     pipeline_batch: gpu::MAX_BATCH_PIPELINES,
     pipeline_calls: 0,
+    point_quads_always: false,
     compile_batch: None,
     skin_uniforms: [],
   })
 }
 
-///| The device backend: "gles3" or "metal".
+///| The device backend: "gles3" (OpenGL ES 3), "webgl2" (WebGL2 on `wasm32`), "metal" or
+///| "d3d11" (Direct3D 11).
 pub fn WebGLRenderer::backend_name(self : WebGLRenderer) -> String {
   self.device.backend_name()
+}
+
+///| Whether `backend` clips depth to `[0, 1]` (Metal, Direct3D 11) rather than `[-1, 1]`
+///| (OpenGL ES 3, WebGL2).
+fn clip_depth_zero_to_one(backend : String) -> Bool {
+  backend == "metal" || backend == "d3d11"
 }
 
 fn WebGLRenderer::resize_target(self : WebGLRenderer) -> Result[Unit, String] {
@@ -1165,6 +1176,11 @@ fn WebGLRenderer::pipeline_request(
     polygon_offset_factor: if po { m.polygon_offset_factor.to_float() } else { (0.0).to_float() },
     polygon_offset_units: if po { m.polygon_offset_units.to_float() } else { (0.0).to_float() },
     vertex_streams: streams,
+    hlsl: Some(gpu::HlslShader::{
+      source: prog.hlsl_source,
+      vertex_entry: prog.hlsl_vertex_entry,
+      fragment_entry: prog.hlsl_fragment_entry,
+    }),
   }
   Ok(Pending(pkey, desc, opts))
 }
@@ -2864,9 +2880,10 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     return Err("render: viewport \{vx},\{vy} \{vw}x\{vh} is not inside the \{tw}x\{th} drawing buffer")
   }
   let scissor = self.scissor_box(tw, th)
-  // Clip depth convention of the backend.
-  let metal = self.device.backend_name() == "metal"
-  let cs : math::CoordinateSystem = if metal { .WebGPU } else { .WebGL }
+  // Clip depth convention of the backend: [0, 1] on Metal and Direct3D 11, [-1, 1] on
+  // OpenGL ES 3 and WebGL2.
+  let zero_to_one = clip_depth_zero_to_one(self.device.backend_name())
+  let cs : math::CoordinateSystem = if zero_to_one { .WebGPU } else { .WebGL }
   // The projection in the backend's clip convention, computed locally: rendering
   // never changes the caller's camera (its matrices keep its own convention).
   let projection = cam.projection_matrix_in(cs)
@@ -2932,7 +2949,7 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
       Perspective => false
     },
     tone_mapping_exposure: self.tone_mapping_exposure,
-    depth_zero_to_one: metal,
+    depth_zero_to_one: zero_to_one,
     fog_color,
     fog_near,
     fog_far,
@@ -2957,7 +2974,7 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
   let nskin : Array[Int] = [0]
   let glsl_frame = GlslFrame::{
     view,
-    projection: webgl_projection(projection, metal),
+    projection: webgl_projection(projection, zero_to_one),
     camera_position: math::Vector3::from_matrix_position(camera.matrix_world),
     is_orthographic: match cam.kind {
       Orthographic => true
@@ -2965,6 +2982,8 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     },
     exposure: self.tone_mapping_exposure,
     target_height: th,
+    viewport_width: vw,
+    viewport_height: vh,
   }
   let emit = fn(item : RenderItem, side : materials::Side) -> Result[Unit, String] {
     let m = item.material
