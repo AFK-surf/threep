@@ -1908,3 +1908,253 @@ test "passes sharing one uniform header bind only the samplers their main() reac
   }
   r.dispose()
 }
+
+///| A scene with every built-in material family, an `InstancedMesh`, two
+///| `ShaderMaterial`s, a shadow-casting light, and two hidden objects shown later: a
+///| transparent `DoubleSide` Phong mesh (two passes) and a third `ShaderMaterial`.
+fn compile_fixture() -> (core::Object3D, core::Object3D, core::Object3D) {
+  let scene = core::Scene::new()
+  let light = lights::DirectionalLight::new(color=0xffffff, intensity=2.0)
+  light.set_position(1.0, 2.0, 5.0)
+  light.cast_shadow = true
+  scene.add(light)
+  let receiver = core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), materials::MeshStandardMaterial::new(color=0x808080))
+  receiver.set_position(0.0, 0.0, -1.0)
+  receiver.receive_shadow = true
+  scene.add(receiver)
+  let mats = [
+    materials::MeshBasicMaterial::new(color=0xff0000),
+    materials::MeshLambertMaterial::new(color=0x00ff00),
+    materials::MeshPhongMaterial::new(color=0x0000ff, shininess=40.0),
+    materials::MeshStandardMaterial::new(color=0xffff00, roughness=0.5, metalness=0.3),
+    materials::MeshPhysicalMaterial::new(color=0x00ffff, roughness=0.2),
+  ]
+  for k, m in mats {
+    let mesh = core::Mesh::new(geometries::SphereGeometry::new(radius=0.25, width_segments=12, height_segments=6), m)
+    mesh.set_position(-0.75 + 0.5 * (k % 4).to_double(), 0.6 - 0.6 * (k / 4).to_double(), 0.0)
+    mesh.cast_shadow = true
+    mesh.receive_shadow = true
+    scene.add(mesh)
+  }
+  let im = core::InstancedMesh::new(geometries::PlaneGeometry::new(width=0.2, height=0.2), materials::MeshLambertMaterial::new(color=0xffffff), 3)
+  match im.instances() {
+    Some(inst) => {
+      for i in 0..3 {
+        inst.set_matrix_at(i, math::Matrix4::make_translation(-0.6 + 0.3 * i.to_double(), -0.7, 0.2))
+        inst.set_color_at(i, math::Color::from_hex(0x4080c0 + i * 0x101010))
+      }
+    }
+    None => panic("not instanced")
+  }
+  im.cast_shadow = true
+  scene.add(im)
+  let fs_a = "void main() { gl_FragColor = vec4( 1.0, 0.5, 0.0, 1.0 ); }"
+  let fs_b = "uniform vec3 tint;\nvoid main() { gl_FragColor = vec4( tint, 1.0 ); }"
+  let a = core::Mesh::new(geometries::PlaneGeometry::new(width=0.3, height=0.3), materials::ShaderMaterial::new(vertex_shader=QUAD_VS, fragment_shader=fs_a))
+  a.set_position(0.3, -0.2, 0.3)
+  scene.add(a)
+  let tint : Map[String, materials::UniformValue] = Map::new()
+  tint.set("tint", materials::UniformValue::Color(math::Color::from_hex(0x8040ff)))
+  let b = core::Mesh::new(
+    geometries::PlaneGeometry::new(width=0.3, height=0.3),
+    materials::ShaderMaterial::new(vertex_shader=QUAD_VS, fragment_shader=fs_b, uniforms=cells(tint)),
+  )
+  b.set_position(0.7, -0.2, 0.3)
+  scene.add(b)
+  let hidden_m = materials::MeshPhongMaterial::new(color=0xff00ff, side=.DoubleSide)
+  hidden_m.transparent = true
+  hidden_m.opacity = 0.6
+  let hidden = core::Mesh::new(geometries::SphereGeometry::new(radius=0.3, width_segments=10, height_segments=5), hidden_m)
+  hidden.set_position(-0.3, -0.2, 0.4)
+  hidden.cast_shadow = true
+  hidden.visible = false
+  scene.add(hidden)
+  let fs_c = "void main() { gl_FragColor = vec4( 0.2, 0.9, 0.4, 1.0 ); }"
+  let hidden_sm = core::Mesh::new(geometries::PlaneGeometry::new(width=0.3, height=0.3), materials::ShaderMaterial::new(vertex_shader=QUAD_VS, fragment_shader=fs_c))
+  hidden_sm.set_position(-0.7, -0.2, 0.3)
+  hidden_sm.visible = false
+  scene.add(hidden_sm)
+  (scene, hidden, hidden_sm)
+}
+
+fn compile_ok(r : WebGLRenderer, scene : core::Object3D, cam : core::Object3D) -> Unit {
+  match r.compile(scene, cam) {
+    Ok(_) => ()
+    Err(e) => panic("compile: \{e}")
+  }
+}
+
+test "compile prepares every pipeline, hidden objects included, and renders the same pixels" {
+  let (scene, hidden, hidden_sm) = compile_fixture()
+  let cam = ortho()
+  let r = renderer(N, N)
+  r.shadow_map_enabled = true
+  let blank = read(r)
+  compile_ok(r, scene, cam)
+  let compiled = r.resource_counts().pipelines
+  if compiled == 0 {
+    panic("compile created only \{compiled} pipelines")
+  }
+  if read(r) != blank {
+    panic("compile wrote the drawing buffer")
+  }
+  compile_ok(r, scene, cam)
+  if r.resource_counts().pipelines != compiled {
+    panic("a second compile created pipelines")
+  }
+  hidden.visible = true
+  hidden_sm.visible = true
+  let px = draw(r, scene, cam)
+  if r.resource_counts().pipelines != compiled {
+    panic("render after compile created \{r.resource_counts().pipelines - compiled} pipelines")
+  }
+  let lazy = renderer(N, N)
+  lazy.shadow_map_enabled = true
+  let want = draw(lazy, scene, cam)
+  if px != want {
+    panic("compile changed the rendered pixels")
+  }
+  if lazy.resource_counts().pipelines > compiled {
+    panic("render needed \{lazy.resource_counts().pipelines} pipelines, compile made \{compiled}")
+  }
+  // The hidden objects are drawn: the frame differs from one without them.
+  hidden.visible = false
+  hidden_sm.visible = false
+  if draw(lazy, scene, cam) == want {
+    panic("hidden objects drew nothing")
+  }
+  r.dispose()
+  lazy.dispose()
+}
+
+test "compile warms multisampled, half-float and drawing-buffer pipelines without drawing" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  let s = core::Mesh::new(geometries::SphereGeometry::new(radius=0.8, width_segments=12, height_segments=6), materials::MeshStandardMaterial::new(color=0x88aaff))
+  scene.add(s)
+  let light = lights::DirectionalLight::new(color=0xffffff, intensity=2.0)
+  light.set_position(1.0, 2.0, 3.0)
+  scene.add(light)
+  let post = core::Scene::new()
+  post.add(shader_quad(QUAD_VS, "void main() { gl_FragColor = vec4( 0.25, 0.5, 0.75, 1.0 ); }", Map::new()))
+  let msaa = textures::RenderTarget::new(8, 8, samples=4)
+  let hdr = textures::RenderTarget::new(8, 8, data_type=textures::DataType::HalfFloatType)
+  // Every target starts red.
+  r.set_clear_color(0xff0000)
+  let empty = core::Scene::new()
+  r.set_render_target(target=msaa)
+  let _ = draw(r, empty, ortho())
+  r.set_render_target(target=hdr)
+  match r.render(empty, ortho()) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  r.set_render_target()
+  let _ = draw(r, empty, ortho())
+  r.set_render_target(target=msaa)
+  compile_ok(r, scene, ortho())
+  expect_all(read(r), 8, 8, 255, 0, 0, "multisampled target after compile")
+  r.set_render_target(target=hdr)
+  compile_ok(r, scene, ortho())
+  r.set_render_target()
+  compile_ok(r, post, ortho())
+  expect_all(read(r), N, N, 255, 0, 0, "drawing buffer after compile")
+  let compiled = r.resource_counts().pipelines
+  if compiled < 3 {
+    panic("three pass formats compiled \{compiled} pipelines")
+  }
+  r.set_render_target(target=msaa)
+  let _ = draw(r, scene, ortho())
+  r.set_render_target(target=hdr)
+  match r.render(scene, ortho()) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  r.set_render_target()
+  expect_all(draw(r, post, ortho()), N, N, 64, 128, 191, "post pass")
+  if r.resource_counts().pipelines != compiled {
+    panic("rendering the compiled targets created \{r.resource_counts().pipelines - compiled} pipelines")
+  }
+  r.dispose()
+}
+
+test "compile and render refuse a broken ShaderMaterial, create nothing, and keep working" {
+  let r = renderer(N, N)
+  let bad = core::Scene::new()
+  bad.add(quad(0x0000ff, 2.0, 2.0, 0.0, 0.0, -0.5))
+  bad.add(shader_quad(QUAD_VS, "void main() { gl_FragColor = vec4( undefinedThing ); }", Map::new()))
+  match r.compile(bad, ortho()) {
+    Ok(_) => panic("compile accepted a broken shader")
+    Err(e) => if !e.contains("ShaderMaterial") { panic(e) }
+  }
+  match r.render(bad, ortho()) {
+    Ok(_) => panic("render accepted a broken shader")
+    Err(e) => if !e.contains("ShaderMaterial") { panic(e) }
+  }
+  if r.resource_counts().pipelines != 0 {
+    panic("a refused scene left \{r.resource_counts().pipelines} pipelines")
+  }
+  let good = core::Scene::new()
+  good.add(quad(0x00ff00, 2.0, 2.0, 0.0, 0.0, 0.0))
+  compile_ok(r, good, ortho())
+  let n = r.resource_counts().pipelines
+  expect_all(draw(r, good, ortho()), N, N, 0, 255, 0, "scene after the refused one")
+  if r.resource_counts().pipelines != n {
+    panic("render after compile created pipelines")
+  }
+  match r.compile(good, core::Scene::new()) {
+    Ok(_) => panic("compile accepted a camera that is not one")
+    Err(e) => if !e.contains("not a camera") { panic(e) }
+  }
+  r.dispose()
+}
+
+test "28 distinct programs compile in batches across chunk boundaries and render like lazy creation" {
+  let (w, h) = (24, 16)
+  let scene = core::Scene::new()
+  for k in 0..24 {
+    let fs = "void main() { gl_FragColor = vec4( \{k}.0 / 24.0, 1.0 - \{k}.0 / 24.0, 0.5, 1.0 ); }"
+    let q = core::Mesh::new(
+      geometries::PlaneGeometry::new(width=2.0 / 6.0, height=0.5),
+      materials::ShaderMaterial::new(vertex_shader=QUAD_VS, fragment_shader=fs),
+    )
+    q.set_position(-1.0 + (2.0 * (k % 6).to_double() + 1.0) / 6.0, 0.75 - 0.5 * (k / 6).to_double(), 0.0)
+    scene.add(q)
+  }
+  let builtins = [
+    materials::MeshBasicMaterial::new(color=0xff8800, wireframe=true),
+    materials::MeshNormalMaterial::new(),
+    materials::MeshLambertMaterial::new(color=0x22ff88),
+    materials::MeshPhongMaterial::new(color=0x8822ff),
+  ]
+  for k, m in builtins {
+    let s = core::Mesh::new(geometries::SphereGeometry::new(radius=0.1, width_segments=8, height_segments=4), m)
+    s.set_position(-0.6 + 0.4 * k.to_double(), 0.0, 0.5)
+    scene.add(s)
+  }
+  let light = lights::DirectionalLight::new(color=0xffffff, intensity=1.0)
+  scene.add(light)
+  let cam = ortho()
+  for batch in [7, 1, 256] {
+    let r = renderer(w, h)
+    r.pipeline_batch = batch
+    compile_ok(r, scene, cam)
+    let compiled = r.resource_counts().pipelines
+    if compiled < 28 {
+      panic("batch \{batch}: compile created \{compiled} pipelines")
+    }
+    let px = draw(r, scene, cam)
+    if r.resource_counts().pipelines != compiled {
+      panic("batch \{batch}: render after compile created pipelines")
+    }
+    let lazy = renderer(w, h)
+    if draw(lazy, scene, cam) != px {
+      panic("batch \{batch}: pixels differ from lazy creation")
+    }
+    if lazy.resource_counts().pipelines != compiled {
+      panic("batch \{batch}: lazy render made \{lazy.resource_counts().pipelines}, compile \{compiled}")
+    }
+    lazy.dispose()
+    r.dispose()
+  }
+}

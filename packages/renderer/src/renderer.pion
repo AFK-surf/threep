@@ -183,6 +183,9 @@ pub struct WebGLRenderer {
   priv mut shadow_frame : Array[gpu::Buffer]
   ///| Compiled `ShaderMaterial` programs by prefix flags and sources.
   priv glsl_programs : Map[String, GlslProgram]
+  ///| Most pipelines one device call creates (`gpu::MAX_BATCH_PIPELINES`; tests lower it
+  ///| to cross batch boundaries).
+  priv mut pipeline_batch : Int
 }
 
 ///| `new WebGLRenderer({ antialias })` with a `width` x `height` drawing buffer.
@@ -248,6 +251,7 @@ pub fn WebGLRenderer::new(width : Int, height : Int, antialias~ : Bool = false) 
     env_cache: Map::new(),
     glsl_programs: Map::new(),
     shadow_frame: [],
+    pipeline_batch: gpu::MAX_BATCH_PIPELINES,
   })
 }
 
@@ -436,6 +440,7 @@ pub fn WebGLRenderer::resource_counts(self : WebGLRenderer) -> ResourceCounts {
     attribute_buffers: self.instance_buffers.length(),
     shadow_maps: self.shadow_maps.length(),
     environments: self.env_cache.length(),
+    pipelines: self.pipelines.length(),
   }
 }
 
@@ -453,6 +458,8 @@ pub val struct ResourceCounts {
   shadow_maps : Int
   ///| PMREM atlases converted from equirectangular environment textures.
   environments : Int
+  ///| Cached pipelines (`render` and `compile` create them).
+  pipelines : Int
 }
 
 fn WebGLRenderer::destroy_geometry_buffers(self : WebGLRenderer, e : GeometryBuffers) -> Unit {
@@ -544,6 +551,14 @@ fn attribute_version(g : core::BufferGeometry) -> String {
 }
 
 ///| `arrayNeedsUint32` (r187 `utils.js`): any index `>= 65535` needs 32-bit indices.
+///| Whether the geometry's `color` attribute carries alpha (`itemSize` 4).
+fn vertex_alpha(g : core::BufferGeometry) -> Bool {
+  match g.get_attribute("color") {
+    Some(c) => c.item_size == 4
+    None => false
+  }
+}
+
 fn needs_u32(values : Array[Int]) -> Bool {
   for v in values {
     if v >= 65535 {
@@ -681,10 +696,7 @@ fn WebGLRenderer::geometry_buffers(self : WebGLRenderer, g : core::BufferGeometr
     wire_index,
     wire_u32,
     wire_count: wire.length(),
-    vertex_alpha: match col {
-      Some(c) => c.item_size == 4
-      None => false
-    },
+    vertex_alpha: vertex_alpha(g),
   }
   match self.geometries.get(key) {
     Some(old) => self.retire_geometry_buffers(old)
@@ -984,7 +996,16 @@ fn WebGLRenderer::program(self : WebGLRenderer, key : shaders::ProgramKey) -> Re
   }
 }
 
-fn WebGLRenderer::pipeline(
+///| A pipeline looked up in the cache: the cached pipeline, or the cache key, descriptor
+///| and options to create it with (`compile_pending_pipelines`).
+enum PipelineRequest {
+  Ready(gpu::Pipeline)
+  Pending(String, gpu::PipelineDesc, gpu::PipelineOptions)
+}
+
+///| The pipeline of a built-in material program in a pass of format `pass`: cached, or
+///| its descriptor (the program compiled through the program cache).
+fn WebGLRenderer::pipeline_request(
   self : WebGLRenderer,
   key : shaders::ProgramKey,
   m : materials::Material,
@@ -993,7 +1014,7 @@ fn WebGLRenderer::pipeline(
   front_cw : Bool,
   points : Bool,
   pass : PassFormat,
-) -> Result[gpu::Pipeline, String] {
+) -> Result[PipelineRequest, String] {
   let blend = if pass.depth_only { blend_state(materials::MeshBasicMaterial::new(blending=.NoBlending)) } else { blend_state(m) }
   // Point sprites face the camera; they are never culled.
   let cull : gpu::CullMode = if points {
@@ -1020,7 +1041,7 @@ fn WebGLRenderer::pipeline(
   "|s\{side.to_int()}\{bit(front_cw)}\{bit(points)}|d\{bit(depth_test)}\{bit(depth_write)}\{m.depth_func.to_int()}|t\{topo}" +
   "|n\{samples}\{bit(pass.depth)}\{bit(pass.depth_only)}\{bit(pass.hdr)}"
   if self.pipelines.get(pkey) is Some(p) {
-    return Ok(p)
+    return Ok(Ready(p))
   }
   let prog = self.program(key)?
   let attrs : Array[gpu::VertexAttr] = [gpu::VertexAttr::{ location: 0, format: .Float32x3, offset: 0 }]
@@ -1092,13 +1113,118 @@ fn WebGLRenderer::pipeline(
     polygon_offset_units: if po { m.polygon_offset_units.to_float() } else { (0.0).to_float() },
     vertex_streams: streams,
   }
-  match self.device.create_pipeline_with(desc, opts) {
-    Ok(p) => {
-      self.pipelines.set(pkey, p)
-      Ok(p)
+  Ok(Pending(pkey, desc, opts))
+}
+
+///| The pipeline of a built-in material program, created now when it is not cached.
+fn WebGLRenderer::pipeline(
+  self : WebGLRenderer,
+  key : shaders::ProgramKey,
+  m : materials::Material,
+  side : materials::Side,
+  topology : gpu::PrimitiveTopology,
+  front_cw : Bool,
+  points : Bool,
+  pass : PassFormat,
+) -> Result[gpu::Pipeline, String] {
+  self.resolve_pipeline(self.pipeline_request(key, m, side, topology, front_cw, points, pass)?)
+}
+
+///| The pipeline of `r`, created now when it is not cached.
+fn WebGLRenderer::resolve_pipeline(self : WebGLRenderer, r : PipelineRequest) -> Result[gpu::Pipeline, String] {
+  match r {
+    Ready(p) => Ok(p)
+    Pending(pkey, desc, opts) => {
+      self.compile_pending_pipelines([(pkey, desc, opts)])?
+      match self.pipelines.get(pkey) {
+        Some(p) => Ok(p)
+        None => Err(pipeline_error(pkey, "not created"))
+      }
     }
-    Err(e) => Err("pipeline \{key.cache_key()}: \{e.message()}")
   }
+}
+
+///| Adds the pipeline of `r` to `pending` when it is not cached.
+fn add_pending(pending : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)], r : PipelineRequest) -> Unit {
+  match r {
+    Ready(_) => ()
+    Pending(pkey, desc, opts) => pending.push((pkey, desc, opts))
+  }
+}
+
+///| A refused pipeline's error with what it was built for: the `ShaderMaterial`, or the
+///| built-in program key (its cache key up to the first `|`).
+fn pipeline_error(pkey : String, msg : String) -> String {
+  if pkey.starts_with("glsl|") {
+    return "ShaderMaterial pipeline: \{msg}"
+  }
+  let end = pkey.index_of("|")
+  let program = if end >= 0 { pkey.slice(0, end) } else { pkey }
+  "pipeline \{program}: \{msg}"
+}
+
+fn WebGLRenderer::create_pending_pipeline(
+  self : WebGLRenderer,
+  p : (String, gpu::PipelineDesc, gpu::PipelineOptions),
+) -> Result[Unit, String] {
+  let (pkey, desc, opts) = p
+  match self.device.create_pipeline_with(desc, opts) {
+    Ok(pipe) => {
+      self.pipelines.set(pkey, pipe)
+      Ok(())
+    }
+    Err(e) => Err(pipeline_error(pkey, e.message()))
+  }
+}
+
+///| Creates and caches the pipelines of `pending` that are not cached yet, each key once:
+///| a single one with `create_pipeline_with`, more in `create_pipelines_with` batches of at
+///| most `gpu::MAX_BATCH_PIPELINES`, whose shaders Metal compiles concurrently. A batch is
+///| all or nothing; when one is refused its pipelines are created one at a time in order,
+///| so the error is the first failing pipeline's, worded as for a single creation, and
+///| every pipeline that exists is in the cache.
+fn WebGLRenderer::compile_pending_pipelines(
+  self : WebGLRenderer,
+  pending : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)],
+) -> Result[Unit, String] {
+  let todo : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)] = []
+  let seen : Map[String, Bool] = Map::new()
+  for p in pending {
+    let (pkey, _, _) = p
+    if self.pipelines.contains(pkey) || seen.contains(pkey) {
+      continue
+    }
+    seen.set(pkey, true)
+    todo.push(p)
+  }
+  let mut at = 0
+  while at < todo.length() {
+    let end = (at + self.pipeline_batch.max(1)).min(todo.length())
+    if end - at == 1 {
+      self.create_pending_pipeline(todo[at])?
+    } else {
+      let items : Array[(gpu::PipelineDesc, gpu::PipelineOptions)] = []
+      for i in at..end {
+        let (_, desc, opts) = todo[i]
+        items.push((desc, opts))
+      }
+      match self.device.create_pipelines_with(items) {
+        Ok(pipes) => {
+          for i, pipe in pipes {
+            let (pkey, _, _) = todo[at + i]
+            self.pipelines.set(pkey, pipe)
+          }
+        }
+        Err(_) => {
+          for i in at..end {
+            self.create_pending_pipeline(todo[i])?
+          }
+        }
+      }
+    }
+    at = end
+  }
+  Ok(())
 }
 
 fn bit(b : Bool) -> Int {
@@ -1877,28 +2003,18 @@ fn WebGLRenderer::instanced_mesh_buffers(
   Ok(out)
 }
 
-///| `WebGLShadowMap.render`: one depth pass per shadow-casting directional / spot
-///| light into its shadow map, with the depth material on the shadow side of every
-///| visible `castShadow` mesh in the light's frustum.
-fn WebGLRenderer::render_shadow_maps(
-  self : WebGLRenderer,
-  scene : core::Object3D,
-  camera_layers : Int,
-  lights : Array[core::Object3D],
-  cs : math::CoordinateSystem,
-) -> Result[ShadowState, String] {
-  let dirs : Array[(shaders::PackedShadow, TextureEntry)] = []
-  let spots : Array[(shaders::PackedShadow, TextureEntry)] = []
-  let pcf = match self.shadow_map_type {
-    BasicShadowMap => false
-    _ => true
-  }
-  let sampler = if pcf {
-    self.sampler_desc(gpu::SamplerDesc::{ wrap_s: .ClampToEdge, wrap_t: .ClampToEdge, mag_filter: .Linear, min_filter: .Linear, compare: .LessEqual })?
-  } else {
-    self.sampler_desc(gpu::SamplerDesc::{ wrap_s: .ClampToEdge, wrap_t: .ClampToEdge, mag_filter: .Nearest, min_filter: .Nearest, compare: .None })?
-  }
-  let mut nframe = 0
+///| A light whose shadow map `WebGLShadowMap.render` draws: a shadow-casting directional
+///| or spot light with a shadow and a shadow camera.
+struct ShadowLight {
+  node : core::Object3D
+  shadow : core::LightShadow
+  camera : core::Camera
+  is_dir : Bool
+}
+
+///| The lights of `lights` that draw a shadow map, in order.
+fn shadow_lights(lights : Array[core::Object3D]) -> Array[ShadowLight] {
+  let out : Array[ShadowLight] = []
   for node in lights {
     if !node.cast_shadow {
       continue
@@ -1916,22 +2032,227 @@ fn WebGLRenderer::render_shadow_maps(
       Some(s) => s
       None => continue
     }
-    let scam = match shadow.camera.camera() {
+    let camera = match shadow.camera.camera() {
       Some(c) => c
       None => continue
     }
+    out.push(ShadowLight::{ node, shadow, camera, is_dir })
+  }
+  out
+}
+
+///| A shadow map's depth pass.
+let SHADOW_PASS : PassFormat = PassFormat::{ samples: 1, depth: true, depth_only: true, hdr: false }
+
+///| The shadow camera's view and projection in the backend's clip convention `cs`, and
+///| its frustum, after `shadow.updateMatrices` (the light's camera is not changed
+///| otherwise).
+fn shadow_view(sl : ShadowLight, cs : math::CoordinateSystem) -> (math::Matrix4, math::Matrix4, math::Frustum) {
+  sl.shadow.update_matrices(sl.node)
+  let sview = sl.camera.matrix_world_inverse
+  let sproj = sl.camera.projection_matrix_in(cs)
+  (sview, sproj, math::Frustum::from_projection_matrix(sproj.multiply(sview), coordinate_system=cs))
+}
+
+///| The drawable and instances of a mesh or instanced mesh.
+fn caster_parts(obj : core::Object3D) -> Option[(core::Drawable, Option[core::Instances])] {
+  match obj.kind {
+    Mesh(d) => Some((d, None))
+    InstancedMesh(d, i) => Some((d, Some(i)))
+    _ => None
+  }
+}
+
+///| The meshes a shadow pass draws, in scene order: visible `castShadow` meshes and
+///| instanced meshes on the camera's layers with a visible material, inside `frustum`.
+///| With no frustum (`compile`): every `castShadow` mesh of the tree, hidden ones included.
+fn shadow_casters(scene : core::Object3D, camera_layers : Int, frustum : Option[math::Frustum]) -> Array[core::Object3D] {
+  let out : Array[core::Object3D] = []
+  let all = frustum is None
+  let visit : Array[core::Object3D] = [scene]
+  while visit.length() > 0 {
+    let obj = match visit.pop() {
+      Some(o) => o
+      None => break
+    }
+    if !all && !obj.visible {
+      continue
+    }
+    // Children in scene order (the stack pops the last pushed first).
+    let mut c = obj.children.length() - 1
+    while c >= 0 {
+      visit.push(obj.children[c])
+      c -= 1
+    }
+    if !all && !core::layers_test(obj.layers, camera_layers) || !obj.cast_shadow {
+      continue
+    }
+    let (d, inst) = match caster_parts(obj) {
+      Some(x) => x
+      None => continue
+    }
+    match frustum {
+      Some(f) => {
+        if !d.material.visible {
+          continue
+        }
+        let g = d.geometry
+        let sphere = match inst {
+          Some(i) =>
+          match i.bounding_sphere {
+            Some(s) => s
+            None => i.compute_bounding_sphere(g)
+          }
+          None => {
+            if g.bounding_sphere is None {
+              g.compute_bounding_sphere()
+            }
+            g.bounding_sphere.unwrap_or(math::Sphere::new(math::Vector3::zero(), 0.0))
+          }
+        }
+        if obj.frustum_culled && !f.intersects_sphere(sphere.apply_matrix4(obj.matrix_world)) {
+          continue
+        }
+      }
+      None => ()
+    }
+    out.push(obj)
+  }
+  out
+}
+
+///| How a shadow pass draws a caster: the depth material (`getDepthMaterial`) on the
+///| shadow side, its program key and the maps it samples.
+struct ShadowDraw {
+  key : shaders::ProgramKey
+  material : materials::Material
+  side : materials::Side
+  topology : gpu::PrimitiveTopology
+  wire : Bool
+  front_cw : Bool
+  map : Option[textures::Texture]
+  alpha_map : Option[textures::Texture]
+}
+
+fn WebGLRenderer::shadow_draw(self : WebGLRenderer, obj : core::Object3D, m : materials::Material, instancing : Bool) -> ShadowDraw {
+  // shadowSide[ material.side ]: front faces cast from their back side.
+  let side : materials::Side = match m.side {
+    FrontSide => .BackSide
+    BackSide => .FrontSide
+    DoubleSide => .DoubleSide
+  }
+  // getDepthMaterial: the depth material takes the caster's map, alphaMap and
+  // alphaTest, so an alpha-tested caster casts its cut-out shape.
+  let depth_m = materials::MeshDepthMaterial::new()
+  let alpha_tested = m.alpha_test > 0.0
+  let usable = fn(t : Option[textures::Texture]) -> Option[textures::Texture] {
+    match t {
+      Some(x) => if alpha_tested && (x.is_valid() || self.is_target_texture(x)) { Some(x) } else { None }
+      None => None
+    }
+  }
+  let map = usable(m.map)
+  let alpha_map = usable(m.alpha_map)
+  depth_m.map = map
+  depth_m.alpha_map = alpha_map
+  depth_m.alpha_test = m.alpha_test
+  let flips = fn(t : Option[textures::Texture]) -> Bool {
+    match t {
+      Some(x) => self.is_target_texture(x) || x.flip_y
+      None => false
+    }
+  }
+  let key = shaders::ProgramKey::{
+    ..shaders::ProgramKey::new(.Depth),
+    depth_only: true,
+    instancing,
+    alpha_test: alpha_tested,
+    use_map: map is Some(_),
+    map_flip_y: flips(map),
+    use_alpha_map: alpha_map is Some(_),
+    map_flips: if flips(alpha_map) { 1 } else { 0 },
+  }
+  let wire = m.wireframe
+  ShadowDraw::{
+    key,
+    material: depth_m,
+    side,
+    topology: if wire { .LineList } else { .TriangleList },
+    wire,
+    // The y flip mirrors the winding.
+    front_cw: !(obj.matrix_world.determinant() < 0.0),
+    map,
+    alpha_map,
+  }
+}
+
+fn WebGLRenderer::shadow_request(self : WebGLRenderer, sd : ShadowDraw) -> Result[PipelineRequest, String] {
+  self.pipeline_request(sd.key, sd.material, sd.side, sd.topology, sd.front_cw, false, SHADOW_PASS)
+}
+
+///| Adds the depth pipelines `casters` lack to `pending`.
+fn WebGLRenderer::collect_caster_pipelines(
+  self : WebGLRenderer,
+  casters : Array[core::Object3D],
+  pending : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)],
+) -> Result[Unit, String] {
+  for obj in casters {
+    match caster_parts(obj) {
+      Some((d, inst)) => add_pending(pending, self.shadow_request(self.shadow_draw(obj, d.material, inst is Some(_)))?)
+      None => ()
+    }
+  }
+  Ok(())
+}
+
+///| Adds the depth pipelines the shadow passes of `lights` lack to `pending`.
+fn WebGLRenderer::collect_shadow_pipelines(
+  self : WebGLRenderer,
+  scene : core::Object3D,
+  camera_layers : Int,
+  lights : Array[ShadowLight],
+  cs : math::CoordinateSystem,
+  pending : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)],
+) -> Result[Unit, String] {
+  for sl in lights {
+    let (_, _, frustum) = shadow_view(sl, cs)
+    self.collect_caster_pipelines(shadow_casters(scene, camera_layers, Some(frustum)), pending)?
+  }
+  Ok(())
+}
+
+///| `WebGLShadowMap.render`: one depth pass per shadow-casting directional / spot
+///| light into its shadow map, with the depth material on the shadow side of every
+///| visible `castShadow` mesh in the light's frustum.
+fn WebGLRenderer::render_shadow_maps(
+  self : WebGLRenderer,
+  scene : core::Object3D,
+  camera_layers : Int,
+  lights : Array[ShadowLight],
+  cs : math::CoordinateSystem,
+) -> Result[ShadowState, String] {
+  let dirs : Array[(shaders::PackedShadow, TextureEntry)] = []
+  let spots : Array[(shaders::PackedShadow, TextureEntry)] = []
+  let pcf = match self.shadow_map_type {
+    BasicShadowMap => false
+    _ => true
+  }
+  let sampler = if pcf {
+    self.sampler_desc(gpu::SamplerDesc::{ wrap_s: .ClampToEdge, wrap_t: .ClampToEdge, mag_filter: .Linear, min_filter: .Linear, compare: .LessEqual })?
+  } else {
+    self.sampler_desc(gpu::SamplerDesc::{ wrap_s: .ClampToEdge, wrap_t: .ClampToEdge, mag_filter: .Nearest, min_filter: .Nearest, compare: .None })?
+  }
+  let mut nframe = 0
+  for sl in lights {
+    let shadow = sl.shadow
     let w = shadow.map_width.max(1)
     let h = shadow.map_height.max(1)
-    let entry = self.shadow_map_for(node.id, w, h)?
-    shadow.update_matrices(node)
-    let sview = scam.matrix_world_inverse
-    // The backend's clip convention, computed locally: the light's camera is not changed.
-    let sproj = scam.projection_matrix_in(cs)
-    let frustum = math::Frustum::from_projection_matrix(sproj.multiply(sview), coordinate_system=cs)
+    let entry = self.shadow_map_for(sl.node.id, w, h)?
+    let (sview, sproj, frustum) = shadow_view(sl, cs)
     let frame = shaders::pack_frame(shaders::FrameValues::{
       projection: FLIP_Y.multiply(sproj),
       view: sview,
-      is_orthographic: match scam.kind {
+      is_orthographic: match sl.camera.kind {
         Orthographic => true
         Perspective => false
       },
@@ -1966,100 +2287,22 @@ fn WebGLRenderer::render_shadow_maps(
     nframe += 1
     let draws : Array[gpu::InstancedDraw] = []
     let nbuf : Array[Int] = [0]
-    let pass = PassFormat::{ samples: 1, depth: true, depth_only: true, hdr: false }
-    let visit : Array[core::Object3D] = [scene]
-    while visit.length() > 0 {
-      let obj = match visit.pop() {
-        Some(o) => o
-        None => break
-      }
-      if !obj.visible {
-        continue
-      }
-      // Children in scene order (the stack pops the last pushed first).
-      let mut c = obj.children.length() - 1
-      while c >= 0 {
-        visit.push(obj.children[c])
-        c -= 1
-      }
-      if !core::layers_test(obj.layers, camera_layers) || !obj.cast_shadow {
-        continue
-      }
-      let (d, inst) = match obj.kind {
-        Mesh(d) => (d, None)
-        InstancedMesh(d, i) => (d, Some(i))
-        _ => continue
-      }
-      let m = d.material
-      if !m.visible {
-        continue
+    for obj in shadow_casters(scene, camera_layers, Some(frustum)) {
+      let (d, inst) = match caster_parts(obj) {
+        Some(x) => x
+        None => continue
       }
       let g = d.geometry
-      let sphere = match inst {
-        Some(i) =>
-        match i.bounding_sphere {
-          Some(s) => s
-          None => i.compute_bounding_sphere(g)
-        }
-        None => {
-          if g.bounding_sphere is None {
-            g.compute_bounding_sphere()
-          }
-          g.bounding_sphere.unwrap_or(math::Sphere::new(math::Vector3::zero(), 0.0))
-        }
-      }
-      if obj.frustum_culled && !frustum.intersects_sphere(sphere.apply_matrix4(obj.matrix_world)) {
-        continue
-      }
-      // shadowSide[ material.side ]: front faces cast from their back side.
-      let side : materials::Side = match m.side {
-        FrontSide => .BackSide
-        BackSide => .FrontSide
-        DoubleSide => .DoubleSide
-      }
-      let instancing = inst is Some(_)
-      // getDepthMaterial: the depth material takes the caster's map, alphaMap and
-      // alphaTest, so an alpha-tested caster casts its cut-out shape.
-      let depth_m = materials::MeshDepthMaterial::new()
-      let alpha_tested = m.alpha_test > 0.0
-      let usable = fn(t : Option[textures::Texture]) -> Option[textures::Texture] {
-        match t {
-          Some(x) => if alpha_tested && (x.is_valid() || self.is_target_texture(x)) { Some(x) } else { None }
-          None => None
-        }
-      }
-      let map = usable(m.map)
-      let alpha_map = usable(m.alpha_map)
-      depth_m.map = map
-      depth_m.alpha_map = alpha_map
-      depth_m.alpha_test = m.alpha_test
-      let flips = fn(t : Option[textures::Texture]) -> Bool {
-        match t {
-          Some(x) => self.is_target_texture(x) || x.flip_y
-          None => false
-        }
-      }
-      let key = shaders::ProgramKey::{
-        ..shaders::ProgramKey::new(.Depth),
-        depth_only: true,
-        instancing,
-        alpha_test: alpha_tested,
-        use_map: map is Some(_),
-        map_flip_y: flips(map),
-        use_alpha_map: alpha_map is Some(_),
-        map_flips: if flips(alpha_map) { 1 } else { 0 },
-      }
-      let wire = m.wireframe
-      // The y flip mirrors the winding.
-      let front_cw = !(obj.matrix_world.determinant() < 0.0)
-      let pipe = self.pipeline(key, depth_m, side, if wire { .LineList } else { .TriangleList }, front_cw, false, pass)?
+      let sd = self.shadow_draw(obj, d.material, inst is Some(_))
+      let depth_m = sd.material
+      let pipe = self.resolve_pipeline(self.shadow_request(sd)?)?
       let gb = self.geometry_buffers(g, MODE_TRIANGLES)?
       let model_view = sview.multiply(obj.matrix_world)
       let ob_data = shaders::pack_object(model_view, math::Matrix3::normal_matrix(model_view), depth_m)
       shaders::pack_object_m2(ob_data, obj.matrix_world, depth_m)
       let ob = self.object_buffer(nbuf[0], ob_data)?
       nbuf[0] = nbuf[0] + 1
-      let (ibuf, u32, count, factor) = if wire {
+      let (ibuf, u32, count, factor) = if sd.wire {
         (gb.wire_index, gb.wire_u32, gb.wire_count, 2)
       } else {
         (gb.index, gb.index_u32, gb.element_count, 1)
@@ -2071,8 +2314,8 @@ fn WebGLRenderer::render_shadow_maps(
         continue
       }
       let texs : Array[(Int, Int, gpu::Texture, gpu::Sampler)] = []
-      for t in self.program(key)?.textures {
-        let tex = if t.0 == "map" { map } else { alpha_map }
+      for t in self.program(sd.key)?.textures {
+        let tex = if t.0 == "map" { sd.map } else { sd.alpha_map }
         match tex {
           Some(x) => {
             let e = self.texture_entry(x)?
@@ -2126,7 +2369,7 @@ fn WebGLRenderer::render_shadow_maps(
       map_height: h,
     }
     let tex = TextureEntry::{ version: 0, texture: entry.depth_texture, sampler }
-    if is_dir {
+    if sl.is_dir {
       dirs.push((packed, tex))
     } else {
       spots.push((packed, tex))
@@ -2143,6 +2386,268 @@ fn WebGLRenderer::render_shadow_maps(
     maps.push(x.1)
   }
   Ok(ShadowState::{ num_dir: dirs.length(), num_spot: spots.length(), packed, maps })
+}
+
+///| The fog define and uniform values of a scene (`scene.fog`), colors in the output
+///| color space: (mode, color, near, far, density).
+fn fog_values(
+  scene_props : Option[core::SceneProps],
+  srgb_out : Bool,
+) -> (shaders::FogMode, (Double, Double, Double), Double, Double, Double) {
+  let fog = match scene_props {
+    Some(s) => s.fog
+    None => None
+  }
+  match fog {
+    Some(Linear(c, n, f)) => (shaders::FogMode::LinearFog, srgb3(c, srgb_out), n, f, 0.0)
+    Some(Exp2(c, d)) => (shaders::FogMode::Exp2Fog, srgb3(c, srgb_out), 0.0, 0.0, d)
+    None => (shaders::FogMode::NoFog, (0.0, 0.0, 0.0), 0.0, 0.0, 0.0)
+  }
+}
+
+///| What the programs of a frame depend on besides the object and its material (r187
+///| `getProgram` parameters): the target's format, the output, fog, lights and shadows.
+struct FrameKeys {
+  pass : PassFormat
+  to_screen : Bool
+  srgb_out : Bool
+  fog_mode : shaders::FogMode
+  num_dir : Int
+  num_point : Int
+  num_spot : Int
+  num_hemi : Int
+  shadow_type : Int
+  num_dir_shadows : Int
+  num_spot_shadows : Int
+  scene_props : Option[core::SceneProps]
+}
+
+fn WebGLRenderer::frame_keys(
+  self : WebGLRenderer,
+  scene_props : Option[core::SceneProps],
+  ls : lights::LightState,
+  shadow_lights : Array[ShadowLight],
+  pass : PassFormat,
+  to_screen : Bool,
+) -> FrameKeys {
+  // Lights limited to the uniform arrays.
+  let (num_dir, num_point, num_spot, num_hemi) = shaders::fit_lights(
+    ls.directional.length(),
+    ls.point.length(),
+    ls.spot.length(),
+    ls.hemi.length(),
+  )
+  let srgb_out = (if to_screen { self.output_color_space } else { math::ColorSpace::LinearSRGB }).eq(.SRGB)
+  let (fog_mode, _, _, _, _) = fog_values(scene_props, srgb_out)
+  let mut num_dir_shadows = 0
+  let mut num_spot_shadows = 0
+  for sl in shadow_lights {
+    if sl.is_dir {
+      num_dir_shadows += 1
+    } else {
+      num_spot_shadows += 1
+    }
+  }
+  let shadow_type = if self.shadow_map_enabled && shadow_lights.length() > 0 {
+    match self.shadow_map_type {
+      BasicShadowMap => 1
+      _ => 2
+    }
+  } else {
+    0
+  }
+  FrameKeys::{
+    pass,
+    to_screen,
+    srgb_out,
+    fog_mode,
+    num_dir,
+    num_point,
+    num_spot,
+    num_hemi,
+    shadow_type,
+    num_dir_shadows,
+    num_spot_shadows,
+    scene_props,
+  }
+}
+
+///| A built-in material draw: its program key and what its draw call reads.
+struct StandardSetup {
+  key : shaders::ProgramKey
+  mode : Int
+  topology : gpu::PrimitiveTopology
+  wire : Bool
+  points : Bool
+  env : Option[EnvEntry]
+  env_intensity : Double
+  env_rotation : math::Matrix3
+  front_cw : Bool
+}
+
+///| The program key of `obj` drawn with the built-in material `m` on `side`, and what its
+///| draw call reads. Creates no GPU resource but the environment's PMREM atlas.
+fn WebGLRenderer::standard_setup(
+  self : WebGLRenderer,
+  obj : core::Object3D,
+  g : core::BufferGeometry,
+  m : materials::Material,
+  side : materials::Side,
+  fk : FrameKeys,
+) -> Result[StandardSetup, String] {
+  let (mode, topology, wire) : (Int, gpu::PrimitiveTopology, Bool) = match obj.kind {
+    Line(_, Segments) => (MODE_TRIANGLES, .LineList, false)
+    Line(_, Strip) => (MODE_LINE_STRIP, .LineList, false)
+    Line(_, Loop) => (MODE_LINE_LOOP, .LineList, false)
+    Points(_) => (MODE_POINTS, .TriangleList, false)
+    _ => if m.wireframe { (MODE_TRIANGLES, .LineList, true) } else { (MODE_TRIANGLES, .TriangleList, false) }
+  }
+  let points = mode == MODE_POINTS
+  let lit = m.kind.is_lit()
+  let is_rt = fn(t : textures::Texture) -> Bool { self.targets.contains(t.id) }
+  let usable = fn(t : Option[textures::Texture]) -> Bool {
+    match t {
+      Some(t) => t.is_valid() || is_rt(t) || t.is_depth_texture && self.depth_textures.contains(t.id)
+      None => false
+    }
+  }
+  // A render target's row 0 is its top (v = 0) while a mesh's uv has v = 1 at the
+  // top (WebGL's render targets are bottom-up): sample it at (u, 1 - v), like an
+  // image uploaded with flipY.
+  let flips = fn(t : Option[textures::Texture]) -> Bool {
+    match t {
+      Some(t) => self.is_target_texture(t) || t.flip_y
+      None => false
+    }
+  }
+  let has_map = usable(m.map)
+  let extra = [m.alpha_map, m.ao_map, m.emissive_map, m.normal_map, m.roughness_map, m.metalness_map]
+  let mut map_flips = 0
+  for k, t in extra {
+    if usable(t) && flips(t) {
+      map_flips = map_flips | (1 << k)
+    }
+  }
+  let standard = m.kind.is_standard()
+  let lit_maps = lit || m.kind.to_int() == materials::MaterialKind::Normal.to_int()
+  let scene_props = fk.scene_props
+  let scene_env = match scene_props {
+    Some(s) => s.environment
+    None => None
+  }
+  // Environment: material.envMap, else scene.environment (MeshStandardMaterial family).
+  let (env, env_intensity, env_rotation) = if standard {
+    match m.env_map {
+      Some(t) => (self.env_entry(t)?, m.env_map_intensity, math::Matrix3::identity())
+      None =>
+      match scene_env {
+        Some(t) => {
+          let (ei, er) = match scene_props {
+            Some(sp) =>
+            (sp.environment_intensity, math::Matrix3::from_matrix4(math::Matrix4::make_rotation_from_euler(sp.environment_rotation)).transpose())
+            None => (1.0, math::Matrix3::identity())
+          }
+          (self.env_entry(t)?, ei, er)
+        }
+        None => (None, 1.0, math::Matrix3::identity())
+      }
+    }
+  } else {
+    (None, 1.0, math::Matrix3::identity())
+  }
+  let inst = obj.instances()
+  let base = shaders::ProgramKey::new(m.kind)
+  let key = shaders::ProgramKey::{
+    ..base,
+    use_map: has_map,
+    map_flip_y: flips(m.map),
+    vertex_colors: m.vertex_colors,
+    vertex_alpha: m.vertex_colors && vertex_alpha(g),
+    flat_shading: m.flat_shading,
+    double_sided: side.eq(.DoubleSide),
+    flip_sided: side.eq(.BackSide),
+    fog: if m.fog { fk.fog_mode } else { .NoFog },
+    tone_mapping: if m.tone_mapped && fk.to_screen { self.tone_mapping } else { .NoToneMapping },
+    srgb_output: fk.srgb_out,
+    alpha_test: m.alpha_test > 0.0,
+    opaque: !m.transparent && m.blending.to_int() == materials::Blending::NormalBlending.to_int(),
+    premultiplied_alpha: m.premultiplied_alpha,
+    num_dir: if lit { fk.num_dir } else { 0 },
+    num_point: if lit { fk.num_point } else { 0 },
+    num_spot: if lit { fk.num_spot } else { 0 },
+    num_hemi: if lit { fk.num_hemi } else { 0 },
+    depth_packing: m.depth_packing,
+    sprite: points,
+    points_uv: points && has_map && g.get_attribute("uv") is Some(_),
+    use_alpha_map: usable(m.alpha_map) && !points,
+    use_ao_map: usable(m.ao_map) && !points,
+    use_emissive_map: usable(m.emissive_map) && lit,
+    use_normal_map: usable(m.normal_map) && lit_maps,
+    use_roughness_map: usable(m.roughness_map) && standard,
+    use_metalness_map: usable(m.metalness_map) && standard,
+    map_flips,
+    use_tangent: g.get_attribute("tangent") is Some(_),
+    has_normal: g.get_attribute("normal") is Some(_),
+    clearcoat: m.kind.to_int() == materials::MaterialKind::Physical.to_int() && m.clearcoat > 0.0,
+    sheen: m.kind.to_int() == materials::MaterialKind::Physical.to_int() && m.sheen > 0.0,
+    env_map: env is Some(_),
+    env_max_lod: match env {
+      Some(e) => e.max_lod
+      None => 0
+    },
+    env_size: match env {
+      Some(e) => e.size
+      None => 0
+    },
+    shadow_type: if lit { fk.shadow_type } else { 0 },
+    num_dir_shadows: if lit { fk.num_dir_shadows } else { 0 },
+    num_spot_shadows: if lit { fk.num_spot_shadows } else { 0 },
+    instancing: inst is Some(_),
+    instancing_color: match inst {
+      Some(i) => i.instance_color is Some(_)
+      None => false
+    },
+  }
+  Ok(StandardSetup::{
+    key,
+    mode,
+    topology,
+    wire,
+    points,
+    env,
+    env_intensity,
+    env_rotation,
+    front_cw: obj.matrix_world.determinant() < 0.0,
+  })
+}
+
+///| The pipeline that drawing `obj` with `m` on `side` needs in a frame keyed by `fk`:
+///| cached, or the descriptor to create it with.
+fn WebGLRenderer::item_request(
+  self : WebGLRenderer,
+  obj : core::Object3D,
+  g : core::BufferGeometry,
+  m : materials::Material,
+  side : materials::Side,
+  fk : FrameKeys,
+) -> Result[PipelineRequest, String] {
+  if m.shader is Some(_) {
+    let s = self.glsl_setup(obj, g, m, side, fk.to_screen, fk.srgb_out)?
+    return Ok(self.glsl_pipeline_request(s, m, side, fk.pass))
+  }
+  let s = self.standard_setup(obj, g, m, side, fk)?
+  self.pipeline_request(s.key, m, side, s.topology, s.front_cw, s.points, fk.pass)
+}
+
+///| The passes a material draws in: a transparent `DoubleSide` material draws its back
+///| faces, then its front faces, unless `forceSinglePass` (r187 `renderObjects` and
+///| `prepareMaterial`).
+fn material_sides(m : materials::Material) -> Array[materials::Side] {
+  if m.transparent && m.side.eq(.DoubleSide) && !m.force_single_pass {
+    [materials::Side::BackSide, materials::Side::FrontSide]
+  } else {
+    [m.side]
+  }
 }
 
 fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, camera : core::Object3D) -> Result[Unit, String] {
@@ -2184,40 +2689,39 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     sort_items(opaque, painter_less)
     sort_items(transparent, reverse_painter_less)
   }
-  // Lights (WebGLLights.setup + setupView), shadow casters first, limited to the
-  // uniform array.
+  // Lights (WebGLLights.setup + setupView), shadow casters first.
   let sorted_lights = cast_shadow_first(light_nodes)
   let ls = lights::setup_lights(sorted_lights, view)
-  let (num_dir, num_point, num_spot, num_hemi) = shaders::fit_lights(
-    ls.directional.length(),
-    ls.point.length(),
-    ls.spot.length(),
-    ls.hemi.length(),
-  )
+  let casting = if self.shadow_map_enabled { shadow_lights(sorted_lights) } else { [] }
+  let fk = self.frame_keys(scene_props, ls, casting, pass, to_screen)
+  let srgb_out = fk.srgb_out
+  let draw_list : Array[(RenderItem, materials::Side)] = []
+  for item in opaque {
+    for side in material_sides(item.material) {
+      draw_list.push((item, side))
+    }
+  }
+  for item in transparent {
+    for side in material_sides(item.material) {
+      draw_list.push((item, side))
+    }
+  }
+  // Every pipeline the frame lacks, its shadow passes' included, is created in one batch
+  // before anything is drawn (Metal compiles a batch concurrently).
+  let pending : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)] = []
+  self.collect_shadow_pipelines(scene, camera.layers, casting, cs, pending)?
+  for x in draw_list {
+    let (item, side) = x
+    add_pending(pending, self.item_request(item.object, item.drawable.geometry, item.material, side, fk)?)
+  }
+  self.compile_pending_pipelines(pending)?
   // Shadow maps (WebGLShadowMap.render) before the frame.
   let shadows = if self.shadow_map_enabled {
-    self.render_shadow_maps(scene, camera.layers, sorted_lights, cs)?
+    self.render_shadow_maps(scene, camera.layers, casting, cs)?
   } else {
     ShadowState::{ num_dir: 0, num_spot: 0, packed: [], maps: [] }
   }
-  let shadow_type = if self.shadow_map_enabled && shadows.packed.length() > 0 {
-    match self.shadow_map_type {
-      BasicShadowMap => 1
-      _ => 2
-    }
-  } else {
-    0
-  }
-  let srgb_out = (if to_screen { self.output_color_space } else { math::ColorSpace::LinearSRGB }).eq(.SRGB)
-  let fog = match scene_props {
-    Some(s) => s.fog
-    None => None
-  }
-  let (fog_mode, fog_color, fog_near, fog_far, fog_density) = match fog {
-    Some(Linear(c, n, f)) => (shaders::FogMode::LinearFog, srgb3(c, srgb_out), n, f, 0.0)
-    Some(Exp2(c, d)) => (shaders::FogMode::Exp2Fog, srgb3(c, srgb_out), 0.0, 0.0, d)
-    None => (shaders::FogMode::NoFog, (0.0, 0.0, 0.0), 0.0, 0.0, 0.0)
-  }
+  let (_, fog_color, fog_near, fog_far, fog_density) = fog_values(scene_props, srgb_out)
   let frame = shaders::pack_frame(shaders::FrameValues::{
     projection,
     view,
@@ -2246,10 +2750,6 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
   })
   let frame_buf = self.upload_uniform(self.frame_buffer, frame)?
   self.frame_buffer = Some(frame_buf)
-  let scene_env = match scene_props {
-    Some(s) => s.environment
-    None => None
-  }
   let draws : Array[gpu::InstancedDraw] = []
   let nbuf : Array[Int] = [0]
   let glsl_frame = GlslFrame::{
@@ -2275,122 +2775,25 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
       }
       return Ok(())
     }
-    let (mode, topology, wire) : (Int, gpu::PrimitiveTopology, Bool) = match obj.kind {
-      Line(_, Segments) => (MODE_TRIANGLES, .LineList, false)
-      Line(_, Strip) => (MODE_LINE_STRIP, .LineList, false)
-      Line(_, Loop) => (MODE_LINE_LOOP, .LineList, false)
-      Points(_) => (MODE_POINTS, .TriangleList, false)
-      _ => if m.wireframe { (MODE_TRIANGLES, .LineList, true) } else { (MODE_TRIANGLES, .TriangleList, false) }
-    }
-    let points = mode == MODE_POINTS
-    let gb = self.geometry_buffers(g, mode)?
-    let lit = m.kind.is_lit()
-    let is_rt = fn(t : textures::Texture) -> Bool { self.targets.contains(t.id) }
-    let usable = fn(t : Option[textures::Texture]) -> Bool {
-      match t {
-        Some(t) => t.is_valid() || is_rt(t) || t.is_depth_texture && self.depth_textures.contains(t.id)
-        None => false
-      }
-    }
-    // A render target's row 0 is its top (v = 0) while a mesh's uv has v = 1 at the
-    // top (WebGL's render targets are bottom-up): sample it at (u, 1 - v), like an
-    // image uploaded with flipY.
-    let flips = fn(t : Option[textures::Texture]) -> Bool {
-      match t {
-        Some(t) => self.is_target_texture(t) || t.flip_y
-        None => false
-      }
-    }
-    let has_map = usable(m.map)
-    let extra = [m.alpha_map, m.ao_map, m.emissive_map, m.normal_map, m.roughness_map, m.metalness_map]
-    let mut map_flips = 0
-    for k, t in extra {
-      if usable(t) && flips(t) {
-        map_flips = map_flips | (1 << k)
-      }
-    }
-    let standard = m.kind.is_standard()
-    let lit_maps = lit || m.kind.to_int() == materials::MaterialKind::Normal.to_int()
-    // Environment: material.envMap, else scene.environment (MeshStandardMaterial family).
-    let (env, env_intensity, env_rotation) = if standard {
-      match m.env_map {
-        Some(t) => (self.env_entry(t)?, m.env_map_intensity, math::Matrix3::identity())
-        None =>
-        match scene_env {
-          Some(t) => {
-            let (ei, er) = match scene_props {
-              Some(sp) =>
-              (sp.environment_intensity, math::Matrix3::from_matrix4(math::Matrix4::make_rotation_from_euler(sp.environment_rotation)).transpose())
-              None => (1.0, math::Matrix3::identity())
-            }
-            (self.env_entry(t)?, ei, er)
-          }
-          None => (None, 1.0, math::Matrix3::identity())
-        }
-      }
-    } else {
-      (None, 1.0, math::Matrix3::identity())
-    }
-    let inst = obj.instances()
-    let base = shaders::ProgramKey::new(m.kind)
-    let key = shaders::ProgramKey::{
-      ..base,
-      use_map: has_map,
-      map_flip_y: flips(m.map),
-      vertex_colors: m.vertex_colors,
-      vertex_alpha: m.vertex_colors && gb.vertex_alpha,
-      flat_shading: m.flat_shading,
-      double_sided: side.eq(.DoubleSide),
-      flip_sided: side.eq(.BackSide),
-      fog: if m.fog { fog_mode } else { .NoFog },
-      tone_mapping: if m.tone_mapped && to_screen { self.tone_mapping } else { .NoToneMapping },
-      srgb_output: srgb_out,
-      alpha_test: m.alpha_test > 0.0,
-      opaque: !m.transparent && m.blending.to_int() == materials::Blending::NormalBlending.to_int(),
-      premultiplied_alpha: m.premultiplied_alpha,
-      num_dir: if lit { num_dir } else { 0 },
-      num_point: if lit { num_point } else { 0 },
-      num_spot: if lit { num_spot } else { 0 },
-      num_hemi: if lit { num_hemi } else { 0 },
-      depth_packing: m.depth_packing,
-      sprite: points,
-      points_uv: points && has_map && g.get_attribute("uv") is Some(_),
-      use_alpha_map: usable(m.alpha_map) && !points,
-      use_ao_map: usable(m.ao_map) && !points,
-      use_emissive_map: usable(m.emissive_map) && lit,
-      use_normal_map: usable(m.normal_map) && lit_maps,
-      use_roughness_map: usable(m.roughness_map) && standard,
-      use_metalness_map: usable(m.metalness_map) && standard,
-      map_flips,
-      use_tangent: g.get_attribute("tangent") is Some(_),
-      has_normal: g.get_attribute("normal") is Some(_),
-      clearcoat: m.kind.to_int() == materials::MaterialKind::Physical.to_int() && m.clearcoat > 0.0,
-      sheen: m.kind.to_int() == materials::MaterialKind::Physical.to_int() && m.sheen > 0.0,
-      env_map: env is Some(_),
-      env_max_lod: match env {
-        Some(e) => e.max_lod
-        None => 0
-      },
-      env_size: match env {
-        Some(e) => e.size
-        None => 0
-      },
-      shadow_type: if lit { shadow_type } else { 0 },
-      num_dir_shadows: if lit { shadows.num_dir } else { 0 },
-      num_spot_shadows: if lit { shadows.num_spot } else { 0 },
-      instancing: inst is Some(_),
-      instancing_color: match inst {
-        Some(i) => i.instance_color is Some(_)
-        None => false
-      },
-    }
-    let front_cw = obj.matrix_world.determinant() < 0.0
-    let pipe = self.pipeline(key, m, side, topology, front_cw, points, pass)?
+    let s = self.standard_setup(obj, g, m, side, fk)?
+    let gb = self.geometry_buffers(g, s.mode)?
+    let key = s.key
+    let env = s.env
+    let points = s.points
+    let pipe = self.pipeline(key, m, side, s.topology, s.front_cw, points, pass)?
     let prog = self.program(key)?
+    let inst = obj.instances()
     let model_view = view.multiply(obj.matrix_world)
     let normal_matrix = math::Matrix3::normal_matrix(model_view)
     let ob_data = shaders::pack_object(model_view, normal_matrix, m, pixel_ratio=self.pixel_ratio)
-    shaders::pack_object_m2(ob_data, obj.matrix_world, m, env_intensity~, env_rotation~, receive_shadow=obj.receive_shadow)
+    shaders::pack_object_m2(
+      ob_data,
+      obj.matrix_world,
+      m,
+      env_intensity=s.env_intensity,
+      env_rotation=s.env_rotation,
+      receive_shadow=obj.receive_shadow,
+    )
     let ob = self.object_buffer(nbuf[0], ob_data)?
     nbuf[0] = nbuf[0] + 1
     let texs : Array[(Int, Int, gpu::Texture, gpu::Sampler)] = []
@@ -2430,14 +2833,14 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     // renderBufferDirect: the draw range in elements; a wireframe index holds 2 entries
     // per element (rangeFactor = 2), a sprite 6 vertices per point; line strips and
     // loops already hold only their range.
-    let (ibuf, u32, count, factor) = if wire {
+    let (ibuf, u32, count, factor) = if s.wire {
       (gb.wire_index, gb.wire_u32, gb.wire_count, 2)
     } else if points {
       (gb.index, gb.index_u32, gb.element_count, 6)
     } else {
       (gb.index, gb.index_u32, gb.element_count, 1)
     }
-    let (start, end) = if mode == MODE_LINE_STRIP || mode == MODE_LINE_LOOP {
+    let (start, end) = if s.mode == MODE_LINE_STRIP || s.mode == MODE_LINE_LOOP {
       (0, count)
     } else {
       let (s0, e0) = g.draw_range_in(g.element_count())
@@ -2471,17 +2874,9 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     })
     Ok(())
   }
-  for item in opaque {
-    emit(item, item.material.side)?
-  }
-  for item in transparent {
-    let m = item.material
-    if m.side.eq(.DoubleSide) && !m.force_single_pass {
-      emit(item, .BackSide)?
-      emit(item, .FrontSide)?
-    } else {
-      emit(item, m.side)?
-    }
+  for x in draw_list {
+    let (item, side) = x
+    emit(item, side)?
   }
   // Background (WebGLBackground): clear color in the output color space; a `Color`
   // background clears even with `auto_clear = false` (`forceClear`), always through
@@ -2543,6 +2938,76 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     }
   }
   result
+}
+
+///| Lights of the visible tree on the camera's layers, in scene order
+///| (`traverseVisible`, as `projectObject` and `compile` gather them).
+fn visible_lights(obj : core::Object3D, camera_layers : Int, out : Array[core::Object3D]) -> Unit {
+  if !obj.visible {
+    return
+  }
+  if obj.kind is LightNode(_) && core::layers_test(obj.layers, camera_layers) {
+    out.push(obj)
+  }
+  for c in obj.children {
+    visible_lights(c, camera_layers, out)
+  }
+}
+
+///| `compile(scene, camera)`: creates every pipeline that rendering `scene` with `camera`
+///| into the current render target (or the drawing buffer) needs, in as few device calls as
+///| possible (Metal compiles them concurrently), and draws nothing. As in r187
+///| `WebGLRenderer.compile`, the lights come from the visible tree but every mesh, line and
+///| points object is prepared (`scene.traverse`), hidden ones included, so an object shown
+///| later does not compile in the middle of an animation; a transparent `DoubleSide`
+///| material prepares both of its passes, and a scene's `override_material` stands in for
+///| every material as it does in `render`. With shadows on and a shadow-casting light, the
+///| depth pipelines of every `castShadow` mesh join the same batch.
+pub fn WebGLRenderer::compile(self : WebGLRenderer, scene : core::Object3D, camera : core::Object3D) -> Result[Unit, String] {
+  let r = self.compile_scene(scene, camera)
+  self.flush_retired()
+  r
+}
+
+fn WebGLRenderer::compile_scene(self : WebGLRenderer, scene : core::Object3D, camera : core::Object3D) -> Result[Unit, String] {
+  let cam = match camera.camera() {
+    Some(c) => c
+    None => return Err("compile: not a camera")
+  }
+  let to_screen = self.render_target is None
+  let (_, _, _, pass) = self.current_target()?
+  scene.update_matrix_world()
+  if camera.parent is None {
+    camera.update_matrix_world()
+  }
+  let scene_props = scene.scene_props()
+  let override_material = match scene_props {
+    Some(s) => s.override_material
+    None => None
+  }
+  let light_nodes : Array[core::Object3D] = []
+  visible_lights(scene, camera.layers, light_nodes)
+  let sorted_lights = cast_shadow_first(light_nodes)
+  let ls = lights::setup_lights(sorted_lights, cam.matrix_world_inverse)
+  let casting = if self.shadow_map_enabled { shadow_lights(sorted_lights) } else { [] }
+  let fk = self.frame_keys(scene_props, ls, casting, pass, to_screen)
+  let pending : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)] = []
+  if casting.length() > 0 {
+    self.collect_caster_pipelines(shadow_casters(scene, camera.layers, None), pending)?
+  }
+  let objects : Array[core::Object3D] = []
+  scene.traverse(fn(o) { objects.push(o) })
+  for obj in objects {
+    let d = match obj.kind {
+      Mesh(d) | Points(d) | Line(d, _) | InstancedMesh(d, _) => d
+      _ => continue
+    }
+    let m = override_material.unwrap_or(d.material)
+    for side in material_sides(m) {
+      add_pending(pending, self.item_request(obj, d.geometry, m, side, fk)?)
+    }
+  }
+  self.compile_pending_pipelines(pending)
 }
 
 ///| The drawing buffer (or current render target) as top-down RGBA8.

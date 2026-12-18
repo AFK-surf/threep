@@ -545,20 +545,36 @@ struct GlslFrame {
   target_height : Int
 }
 
-///| Draws `obj` with its `ShaderMaterial` (the `render_shader_material` path of
-///| `renderBufferDirect`); `None` when nothing is drawn.
-fn WebGLRenderer::shader_material_draw(
+///| A `ShaderMaterial` draw worked out without creating any GPU resource: its program,
+///| the program part of its pipeline key and its vertex streams.
+struct GlslSetup {
+  ///| Program key and vertex stream signature.
+  key : String
+  prog : GlslProgram
+  mode : Int
+  topology : gpu::PrimitiveTopology
+  wire : Bool
+  inst : Option[core::Instances]
+  ///| Every vertex stream: 0 is the interleaved geometry buffer, then one per instanced
+  ///| or custom attribute.
+  streams : Array[gpu::VertexStream]
+  ///| Per stream after the first: the attribute it reads, its repeat and its owner
+  ///| (`instance_buffer`).
+  sources : Array[(core::BufferAttribute, Int, Int)]
+  front_cw : Bool
+}
+
+///| The program and vertex streams of `obj` drawn with its `ShaderMaterial` on `side`,
+///| with everything the draw needs checked before any GPU resource is created.
+fn WebGLRenderer::glsl_setup(
   self : WebGLRenderer,
   obj : core::Object3D,
   g : core::BufferGeometry,
   m : materials::Material,
   side : materials::Side,
-  frame : GlslFrame,
-  pass : PassFormat,
   to_screen : Bool,
   srgb_out : Bool,
-  scissor : Option[(Int, Int, Int, Int)],
-) -> Result[Option[gpu::InstancedDraw], String] {
+) -> Result[GlslSetup, String] {
   let src = match m.shader {
     Some(s) => s
     None => return Err("ShaderMaterial without sources")
@@ -572,10 +588,6 @@ fn WebGLRenderer::shader_material_draw(
     _ => if m.wireframe { (MODE_TRIANGLES, .LineList, true) } else { (MODE_TRIANGLES, .TriangleList, false) }
   }
   let inst = obj.instances()
-  let vertex_alpha = match g.get_attribute("color") {
-    Some(c) => c.item_size == 4
-    None => false
-  }
   let key = GlslKey::{
     instancing: inst is Some(_),
     instancing_color: match inst {
@@ -583,7 +595,7 @@ fn WebGLRenderer::shader_material_draw(
       None => false
     },
     vertex_colors: m.vertex_colors,
-    vertex_alpha: m.vertex_colors && vertex_alpha,
+    vertex_alpha: m.vertex_colors && vertex_alpha(g),
     has_normal: g.get_attribute("normal") is Some(_),
     has_tangent: g.get_attribute("tangent") is Some(_),
     double_sided: side.eq(.DoubleSide),
@@ -594,14 +606,10 @@ fn WebGLRenderer::shader_material_draw(
   }
   let (pkey, prog) = self.glsl_program(src, key)?
   let p = prog.compiled
-  // Everything the draw needs is checked before any GPU resource is created.
   self.validate_glsl_inputs(p, src, g, inst)?
-  let gb = self.geometry_buffers(g, mode)?
-  // Vertex streams: 0 is the interleaved geometry buffer; then one per instanced or
-  // custom attribute.
   let base_attrs : Array[gpu::VertexAttr] = []
   let streams : Array[gpu::VertexStream] = []
-  let extra : Array[gpu::Buffer] = []
+  let sources : Array[(core::BufferAttribute, Int, Int)] = []
   let sig = StringBuilder::new()
   for a in p.attributes {
     let width = if a.ty == "mat4" { 16 } else { type_width(a.ty) }
@@ -624,7 +632,7 @@ fn WebGLRenderer::shader_material_draw(
           attrs.push(gpu::VertexAttr::{ location: a.location + c, format: .Float32x4, offset: c * 16 })
         }
         streams.push(gpu::VertexStream::{ stride: 64, step_mode: .Instance, attrs })
-        extra.push(self.instance_buffer(ins.instance_matrix, 1, object_owner(obj))?)
+        sources.push((ins.instance_matrix, 1, object_owner(obj)))
         sig.write_string("im\{a.location};")
       } else {
         let col = match ins.instance_color {
@@ -636,7 +644,7 @@ fn WebGLRenderer::shader_material_draw(
           step_mode: .Instance,
           attrs: [gpu::VertexAttr::{ location: a.location, format: float_format(width.min(3)), offset: 0 }],
         })
-        extra.push(self.instance_buffer(col, 1, object_owner(obj))?)
+        sources.push((col, 1, object_owner(obj)))
         sig.write_string("ic\{a.location}:\{width.min(3)};")
       }
       continue
@@ -654,8 +662,55 @@ fn WebGLRenderer::shader_material_draw(
       step_mode: if ga.instanced { .Instance } else { .Vertex },
       attrs: [gpu::VertexAttr::{ location: a.location, format: float_format(n), offset: 0 }],
     })
-    extra.push(self.instance_buffer(ga, if ga.instanced { ga.mesh_per_attribute } else { 1 }, g.id)?)
+    sources.push((ga, if ga.instanced { ga.mesh_per_attribute } else { 1 }, g.id))
     sig.write_string("c\{a.location}:\{ga.item_size}:\{n}:\{if ga.instanced { 1 } else { 0 }};")
+  }
+  if streams.length() + 1 > 8 {
+    return Err("ShaderMaterial: more than 8 vertex streams")
+  }
+  let all_streams = [gpu::VertexStream::{ stride: VERTEX_FLOATS * 4, step_mode: .Vertex, attrs: base_attrs }]
+  for s in streams {
+    all_streams.push(s)
+  }
+  Ok(GlslSetup::{
+    key: pkey + "|" + sig.to_string(),
+    prog,
+    mode,
+    topology,
+    wire,
+    inst,
+    streams: all_streams,
+    sources,
+    front_cw: obj.matrix_world.determinant() < 0.0,
+  })
+}
+
+///| Draws `obj` with its `ShaderMaterial` (the `render_shader_material` path of
+///| `renderBufferDirect`); `None` when nothing is drawn.
+fn WebGLRenderer::shader_material_draw(
+  self : WebGLRenderer,
+  obj : core::Object3D,
+  g : core::BufferGeometry,
+  m : materials::Material,
+  side : materials::Side,
+  frame : GlslFrame,
+  pass : PassFormat,
+  to_screen : Bool,
+  srgb_out : Bool,
+  scissor : Option[(Int, Int, Int, Int)],
+) -> Result[Option[gpu::InstancedDraw], String] {
+  let s = self.glsl_setup(obj, g, m, side, to_screen, srgb_out)?
+  let src = match m.shader {
+    Some(x) => x
+    None => return Err("ShaderMaterial without sources")
+  }
+  let p = s.prog.compiled
+  let inst = s.inst
+  let gb = self.geometry_buffers(g, s.mode)?
+  let extra : Array[gpu::Buffer] = []
+  for x in s.sources {
+    let (a, repeat, owner) = x
+    extra.push(self.instance_buffer(a, repeat, owner)?)
   }
   // Ids no longer among the geometry's / mesh's attributes release their buffers.
   let geo_ids : Array[Int] = []
@@ -677,30 +732,22 @@ fn WebGLRenderer::shader_material_draw(
     }
     None => ()
   }
-  if streams.length() + 1 > 8 {
-    return Err("ShaderMaterial: more than 8 vertex streams")
-  }
-  let all_streams = [gpu::VertexStream::{ stride: VERTEX_FLOATS * 4, step_mode: .Vertex, attrs: base_attrs }]
-  for s in streams {
-    all_streams.push(s)
-  }
   // Textures (one unit per sampler slot) and the dynamic v-flip mask.
   let texs : Array[(Int, Int, gpu::Texture, gpu::Sampler)] = []
   let mut flip_mask = 0
-  for s in p.samplers {
-    let tex = match src.uniform_value(s.name) {
+  for smp in p.samplers {
+    let tex = match src.uniform_value(smp.name) {
       Some(Texture(Some(t))) => t
-      _ => return Err("ShaderMaterial: sampler \{s.name} has no texture")
+      _ => return Err("ShaderMaterial: sampler \{smp.name} has no texture")
     }
     let entry = self.texture_entry(tex)?
     if self.is_target_texture(tex) || tex.flip_y {
-      flip_mask = flip_mask | (1 << s.slot)
+      flip_mask = flip_mask | (1 << smp.slot)
     }
-    texs.push((s.slot, s.slot, entry.texture, entry.sampler))
+    texs.push((smp.slot, smp.slot, entry.texture, entry.sampler))
   }
   // Pipeline.
-  let front_cw = obj.matrix_world.determinant() < 0.0
-  let pipe = self.glsl_pipeline(pkey + "|" + sig.to_string(), prog, m, side, topology, front_cw, pass, all_streams)?
+  let pipe = self.resolve_pipeline(self.glsl_pipeline_request(s, m, side, pass))?
   // Uniform block.
   let model_view = frame.view.multiply(obj.matrix_world)
   let normal_matrix = math::Matrix3::normal_matrix(model_view)
@@ -753,12 +800,12 @@ fn WebGLRenderer::shader_material_draw(
     uniforms.push((p.uniform_binding, buf))
   }
   // Draw range (renderBufferDirect).
-  let (ibuf, u32, count, factor) = if wire {
+  let (ibuf, u32, count, factor) = if s.wire {
     (gb.wire_index, gb.wire_u32, gb.wire_count, 2)
   } else {
     (gb.index, gb.index_u32, gb.element_count, 1)
   }
-  let (start, end) = if mode == MODE_LINE_STRIP || mode == MODE_LINE_LOOP {
+  let (start, end) = if s.mode == MODE_LINE_STRIP || s.mode == MODE_LINE_LOOP {
     (0, count)
   } else {
     let (s0, e0) = g.draw_range_in(g.element_count())
@@ -793,17 +840,17 @@ fn WebGLRenderer::shader_material_draw(
   )
 }
 
-fn WebGLRenderer::glsl_pipeline(
+///| The pipeline of a `ShaderMaterial` draw in a pass of format `pass`: cached, or its
+///| descriptor.
+fn WebGLRenderer::glsl_pipeline_request(
   self : WebGLRenderer,
-  key : String,
-  prog : GlslProgram,
+  s : GlslSetup,
   m : materials::Material,
   side : materials::Side,
-  topology : gpu::PrimitiveTopology,
-  front_cw : Bool,
   pass : PassFormat,
-  streams : Array[gpu::VertexStream],
-) -> Result[gpu::Pipeline, String] {
+) -> PipelineRequest {
+  let topology = s.topology
+  let front_cw = s.front_cw
   let blend = blend_state(m)
   let points = topology is PointList
   let cull : gpu::CullMode = if points {
@@ -823,22 +870,23 @@ fn WebGLRenderer::glsl_pipeline(
     LineList => 1
     PointList => 2
   }
-  let pkey = "glsl|" + key + "|b" + blend_key(blend) +
+  let pkey = "glsl|" + s.key + "|b" + blend_key(blend) +
   "|o\{bit(po)}" + (if po { "\{m.polygon_offset_factor}/\{m.polygon_offset_units}" } else { "" }) +
   "|s\{side.to_int()}\{bit(front_cw)}|d\{bit(depth_test)}\{bit(depth_write)}\{m.depth_func.to_int()}|t\{topo}" +
   "|n\{pass.samples}\{bit(pass.depth)}\{bit(pass.hdr)}"
   if self.pipelines.get(pkey) is Some(p) {
-    return Ok(p)
+    return Ready(p)
   }
-  let p = prog.compiled
+  let p = s.prog.compiled
+  let streams = s.streams
   let tex_bindings : Array[(Int, Int, String)] = []
-  for s in p.samplers {
-    tex_bindings.push((s.slot, s.slot, s.gl_name))
+  for smp in p.samplers {
+    tex_bindings.push((smp.slot, smp.slot, smp.gl_name))
   }
   let desc = gpu::PipelineDesc::{
     glsl_vertex: p.vertex_glsl,
     glsl_fragment: p.fragment_glsl,
-    msl_source: prog.msl,
+    msl_source: s.prog.msl,
     msl_vertex_entry: "vertex_main",
     msl_fragment_entry: "fragment_main",
     uniform_blocks: if p.uniform_block_size > 0 { [(p.uniform_binding, "Uniforms")] } else { [] },
@@ -864,11 +912,5 @@ fn WebGLRenderer::glsl_pipeline(
     polygon_offset_units: if po { m.polygon_offset_units.to_float() } else { (0.0).to_float() },
     vertex_streams: streams,
   }
-  match self.device.create_pipeline_with(desc, opts) {
-    Ok(pp) => {
-      self.pipelines.set(pkey, pp)
-      Ok(pp)
-    }
-    Err(e) => Err("ShaderMaterial pipeline: \{e.message()}")
-  }
+  Pending(pkey, desc, opts)
 }
