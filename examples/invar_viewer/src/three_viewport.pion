@@ -1,0 +1,279 @@
+///| Interactive 3D viewport component built on `AFK-surf/invar`'s `ui::ShaderTarget`
+///| and ThreeP's `WebGLRenderer` + `OrbitControls`.
+///|
+///| Pixel convention:
+///| - `WebGLRenderer::read_pixels_rgba()` returns top-down (row 0 = top) straight RGBA8.
+///| - `ui::ShaderTarget::upload_rgba()` expects top-down (row 0 = top) premultiplied RGBA8.
+///| No Y flip is needed; alpha channels < 255 are premultiplied before upload.
+
+import "threep"
+import "ui"
+import "view"
+
+///| Converts straight RGBA8 bytes to premultiplied RGBA8 for `ui::ShaderTarget::upload_rgba`.
+///| Opaque buffers (`a == 255` everywhere) are returned unchanged without allocating.
+pub fn premultiply_rgba(rgba : Bytes) -> Bytes {
+  let n = rgba.length()
+  let mut opaque = true
+  let mut i = 3
+  while i < n {
+    if rgba[i].to_int() != 255 {
+      opaque = false
+      break
+    }
+    i += 4
+  }
+  if opaque {
+    return rgba
+  }
+  let out = Bytes::new(n)
+  let mut p = 0
+  while p + 3 < n {
+    let a = rgba[p + 3].to_int()
+    if a == 255 {
+      out[p] = rgba[p]
+      out[p + 1] = rgba[p + 1]
+      out[p + 2] = rgba[p + 2]
+      out[p + 3] = b'\xff'
+    } else if a == 0 {
+      out[p] = b'\x00'
+      out[p + 1] = b'\x00'
+      out[p + 2] = b'\x00'
+      out[p + 3] = b'\x00'
+    } else {
+      out[p] = ((rgba[p].to_int() * a + 127) / 255).to_byte()
+      out[p + 1] = ((rgba[p + 1].to_int() * a + 127) / 255).to_byte()
+      out[p + 2] = ((rgba[p + 2].to_int() * a + 127) / 255).to_byte()
+      out[p + 3] = a.to_byte()
+    }
+    p += 4
+  }
+  out
+}
+
+///| Reusable interactive ThreeP 3D viewport mounted inside an Invar `view::View`.
+pub struct ThreeViewport {
+  scene : threep::Object3D
+  camera : threep::Object3D
+  controls : threep::OrbitControls
+  renderer : threep::WebGLRenderer
+  target : ui::ShaderTarget
+  mut width : Int
+  mut height : Int
+  mut render_count : Int
+  mut last_rgba : Bytes
+  mut disposed : Bool
+}
+
+///| Creates a `ThreeViewport` backed by an offscreen `WebGLRenderer`, `OrbitControls`,
+///| and an Invar `ui::ShaderTarget`. Dimensions <= 0 are clamped to 1.
+pub fn ThreeViewport::new(
+  scene : threep::Object3D,
+  camera : threep::Object3D,
+  width : Int,
+  height : Int,
+  target? : threep::Vector3,
+  clear_color~ : Int = 0x161b26,
+  clear_alpha~ : Double = 1.0,
+) -> Result[ThreeViewport, String] {
+  let w = if width > 0 { width } else { 1 }
+  let h = if height > 0 { height } else { 1 }
+  let renderer = threep::WebGLRenderer::new(w, h)?
+  renderer.set_clear_color(clear_color, alpha=clear_alpha)
+  if camera.camera() is Some(c) {
+    match c.kind {
+      Perspective => {
+        c.aspect = w.to_double() / h.to_double()
+        c.update_projection_matrix()
+      }
+      Orthographic => ()
+    }
+  }
+  let controls = match target {
+    Some(t) => threep::OrbitControls::new(camera, target=t)
+    None => threep::OrbitControls::new(camera)
+  }
+  let shader_target = ui::ShaderTarget::new(w, h)
+  let vp = ThreeViewport::{
+    scene,
+    camera,
+    controls,
+    renderer,
+    target: shader_target,
+    width: w,
+    height: h,
+    render_count: 0,
+    last_rgba: Bytes::new(0),
+    disposed: false,
+  }
+  vp.render_and_upload()?
+  Ok(vp)
+}
+
+///| Resizes the offscreen renderer and updates a perspective camera's aspect ratio.
+///| Ignores non-positive or unchanged sizes.
+pub fn ThreeViewport::resize(self : ThreeViewport, width : Int, height : Int) -> Unit {
+  if self.disposed || width <= 0 || height <= 0 {
+    return
+  }
+  if width == self.width && height == self.height {
+    return
+  }
+  match self.renderer.set_size(width, height) {
+    Ok(_) => {
+      self.width = width
+      self.height = height
+      if self.camera.camera() is Some(c) {
+        match c.kind {
+          Perspective => {
+            c.aspect = width.to_double() / height.to_double()
+            c.update_projection_matrix()
+          }
+          Orthographic => ()
+        }
+      }
+      let _ = self.render_and_upload()
+    }
+    Err(_) => ()
+  }
+}
+
+///| Renders one frame and uploads top-down premultiplied RGBA8 pixels to `ShaderTarget`.
+pub fn ThreeViewport::render_and_upload(self : ThreeViewport) -> Result[Unit, String] {
+  if self.disposed {
+    return Ok(())
+  }
+  self.renderer.render(self.scene, self.camera)?
+  let raw = self.renderer.read_pixels_rgba()?
+  let premul = premultiply_rgba(raw)
+  self.last_rgba = premul
+  self.render_count = self.render_count + 1
+  let _ = self.target.upload_rgba(premul, self.width, self.height)
+  Ok(())
+}
+
+///| Advances `OrbitControls` (for damping or auto-rotate) and re-renders if the camera moved.
+pub fn ThreeViewport::tick(self : ThreeViewport, delta_time? : Double) -> Bool {
+  if self.disposed {
+    return false
+  }
+  let moved = match delta_time {
+    Some(dt) => self.controls.update(delta_time=dt)
+    None => self.controls.update()
+  }
+  if moved {
+    let _ = self.render_and_upload()
+    return true
+  }
+  false
+}
+
+///| Disposes both the `WebGLRenderer` and `ui::ShaderTarget`.
+pub fn ThreeViewport::dispose(self : ThreeViewport) -> Unit {
+  if self.disposed {
+    return
+  }
+  self.disposed = true
+  self.target.destroy()
+  self.renderer.dispose()
+}
+
+///| Mounts this viewport into an Invar `view::View`, binding `ShaderTarget` display,
+///| pointer orbit/pan/dolly, wheel zoom, resize observation, and unmount cleanup.
+pub fn ThreeViewport::mount(self : ThreeViewport, v : view::View) -> view::View {
+  let _ = ui::shader_view(v, self.target)
+  self.target.bind(v)
+  v.owns(fn() { self.dispose() })
+
+  let _ = v.on_layout(fn(_x : Double, _y : Double, w : Double, h : Double) {
+    if w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 {
+      self.resize(w.to_int(), h.to_int())
+    }
+  })
+
+  // Primary drag: orbit (or pan when Shift is held).
+  let _ = v.on_drag(
+    fn(d : view::Drag) {
+      let vw = if d.w > 0.0 { d.w } else { self.width.to_double() }
+      let vh = if d.h > 0.0 { d.h } else { self.height.to_double() }
+      match d.kind {
+        Down => {
+          let shift = (ui::mods_held() & ui::mod_shift_key) != 0
+          self.controls.on_pointer_down(0, d.x, d.y, shift=shift)
+        }
+        Moved => {
+          self.controls.on_pointer_move(d.x, d.y, vw, vh)
+          let _ = self.render_and_upload()
+        }
+        Up | Off => self.controls.on_pointer_up()
+      }
+    },
+    whole=true,
+    captures=true,
+  )
+
+  // Secondary (button 2 -> right) and middle (button 3 -> middle) drag: pan / dolly.
+  let _ = v.on_buttons(fn(b : view::Buttons) {
+    let vw = self.width.to_double()
+    let vh = self.height.to_double()
+    match b.went {
+      ButtonDown => {
+        let btn = match b.button {
+          2 => 2
+          3 => 1
+          _ => -1
+        }
+        if btn >= 0 {
+          self.controls.on_pointer_down(btn, b.x, b.y)
+        }
+      }
+      ButtonMoved => {
+        self.controls.on_pointer_move(b.x, b.y, vw, vh)
+        let _ = self.render_and_upload()
+      }
+      ButtonUp => self.controls.on_pointer_up()
+    }
+  })
+
+  // Mouse wheel: dolly in/out.
+  let _ = v.on_wheel(fn(w : view::Wheel) {
+    if w.dy != 0.0 {
+      self.controls.on_wheel(w.dy)
+      let _ = self.render_and_upload()
+    }
+  })
+
+  v
+}
+
+///| Builds a lit demo scene with an asymmetric colorful cube and torus so rotation
+///| and zoom produce distinct, verifiable pixel changes.
+pub fn demo_scene() -> (threep::Object3D, threep::Object3D) {
+  let scene = threep::Scene::new()
+  scene.set_background(color=threep::Color::from_hex(0x161b26))
+
+  let amb = threep::AmbientLight::new(color=0xffffff, intensity=0.45)
+  scene.add(amb)
+
+  let key = threep::DirectionalLight::new(color=0xffffff, intensity=2.2)
+  key.set_position(3.0, 5.0, 4.0)
+  scene.add(key)
+
+  let cube = threep::Mesh::new(
+    threep::BoxGeometry::new(width=1.4, height=1.4, depth=1.4),
+    threep::MeshStandardMaterial::new(color=0x38bdf8, roughness=0.35, metalness=0.15),
+  )
+  cube.set_position(-0.7, 0.0, 0.0)
+  scene.add(cube)
+
+  let torus = threep::Mesh::new(
+    threep::TorusGeometry::new(radius=0.65, tube=0.22),
+    threep::MeshStandardMaterial::new(color=0xf97316, roughness=0.25, metalness=0.2),
+  )
+  torus.set_position(0.95, 0.25, 0.3)
+  scene.add(torus)
+
+  let camera = threep::PerspectiveCamera::new(fov=50.0, aspect=1.0, near=0.1, far=100.0)
+  camera.set_position(0.0, 1.2, 4.2)
+  (scene, camera)
+}

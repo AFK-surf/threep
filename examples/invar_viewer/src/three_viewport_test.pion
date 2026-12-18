@@ -1,0 +1,181 @@
+import "threep"
+import "ui"
+import "view"
+import "hostapi"
+
+fn count_non_black(px : Bytes) -> Int {
+  let mut count = 0
+  let mut i = 0
+  let n = px.length()
+  while i + 3 < n {
+    let r = px[i].to_int()
+    let g = px[i + 1].to_int()
+    let b = px[i + 2].to_int()
+    if r > 0 || g > 0 || b > 0 {
+      count += 1
+    }
+    i += 4
+  }
+  count
+}
+
+fn count_diff_pixels(a : Bytes, b : Bytes) -> Int {
+  if a.length() != b.length() {
+    return a.length()
+  }
+  let mut diff = 0
+  let mut i = 0
+  let n = a.length()
+  while i + 3 < n {
+    if a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2] || a[i + 3] != b[i + 3] {
+      diff += 1
+    }
+    i += 4
+  }
+  diff
+}
+
+fn assert_finite_camera(vp : ThreeViewport, label : String) -> Unit {
+  if !vp.camera.position.is_finite() || !vp.controls.target.is_finite() {
+    panic("\{label}: non-finite camera/target")
+  }
+  if !vp.controls.get_polar_angle().is_finite() ||
+  !vp.controls.get_azimuthal_angle().is_finite() ||
+  !vp.controls.get_distance().is_finite() {
+    panic("\{label}: non-finite spherical state")
+  }
+}
+
+test "premultiply_rgba keeps opaque bytes and premultiplies translucent pixels" {
+  let opaque = Bytes::new(4)
+  opaque[0] = b'\x80'
+  opaque[1] = b'\x40'
+  opaque[2] = b'\x20'
+  opaque[3] = b'\xff'
+  let out1 = premultiply_rgba(opaque)
+  if out1[0] != b'\x80' || out1[1] != b'\x40' || out1[2] != b'\x20' || out1[3] != b'\xff' {
+    panic("opaque bytes altered")
+  }
+  let semi = Bytes::new(8)
+  semi[0] = b'\x00'
+  semi[1] = b'\x00'
+  semi[2] = b'\xff'
+  semi[3] = b'\x80'
+  semi[4] = b'\xff'
+  semi[5] = b'\x80'
+  semi[6] = b'\x40'
+  semi[7] = b'\x00'
+  let out2 = premultiply_rgba(semi)
+  if out2[2].to_int() != 128 || out2[3].to_int() != 128 {
+    panic("50% blue premultiplication mismatch: \{out2[2].to_int()}, \{out2[3].to_int()}")
+  }
+  if out2[4].to_int() != 0 || out2[5].to_int() != 0 || out2[6].to_int() != 0 || out2[7].to_int() != 0 {
+    panic("zero alpha must zero RGB channels")
+  }
+}
+
+test "ThreeViewport: Invar Tester interactive orbit, shift-pan, right-pan, wheel zoom" {
+  let upload_count = [0]
+  let last_uploaded : Array[Bytes] = [Bytes::new(0)]
+
+  let (scene, camera) = demo_scene()
+  let vp_holder : Array[Option[ThreeViewport]] = [None]
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      hostapi::set_layer_upload_hook(fn(_lid : Int, _w : Int, _h : Int, rgba : Bytes) -> Bool {
+        upload_count[0] = upload_count[0] + 1
+        last_uploaded[0] = rgba
+        true
+      })
+      let vp = match ThreeViewport::new(scene, camera, 128, 128) {
+        Ok(v) => v
+        Err(e) => panic("ThreeViewport::new failed: \{e}")
+      }
+      vp_holder[0] = Some(vp)
+      let _ = vp.mount(root.width(128.0).height(128.0))
+    },
+    w=128.0,
+    h=128.0,
+  )
+  t.frame()
+
+  let vp = match vp_holder[0] {
+    Some(v) => v
+    None => panic("viewport not mounted")
+  }
+
+  // 1. First frame renders non-black pixels and uploads to ShaderTarget.
+  if upload_count[0] < 1 {
+    panic("expected at least 1 upload_rgba call on mount")
+  }
+  let frame0 = vp.last_rgba
+  if frame0.length() != 128 * 128 * 4 {
+    panic("unexpected RGBA length: \{frame0.length()}")
+  }
+  if count_non_black(frame0) < 1000 {
+    panic("first frame should not be black")
+  }
+  if last_uploaded[0].length() != frame0.length() {
+    panic("ShaderTarget upload hook did not receive rendered frame")
+  }
+  assert_finite_camera(vp, "initial")
+
+  // 2. Left-drag rotates camera and changes rendered pixel buffer.
+  let az0 = vp.controls.get_azimuthal_angle()
+  let uploads_before_drag = upload_count[0]
+  t.drag(40.0, 64.0, 100.0, 48.0, steps=4)
+  t.frame()
+  assert_finite_camera(vp, "after orbit drag")
+  if (vp.controls.get_azimuthal_angle() - az0).abs() < 0.1 {
+    panic("orbit drag did not rotate camera")
+  }
+  if upload_count[0] <= uploads_before_drag {
+    panic("orbit drag did not upload updated frame")
+  }
+  let frame_after_orbit = vp.last_rgba
+  if count_diff_pixels(frame0, frame_after_orbit) < 200 {
+    panic("orbit drag did not visibly change framebuffer")
+  }
+
+  // 3. Wheel zooms camera in and changes rendered pixel buffer.
+  let dist_before_wheel = vp.controls.get_distance()
+  t.wheel(64.0, 64.0, -240.0)
+  t.frame()
+  assert_finite_camera(vp, "after wheel zoom")
+  if vp.controls.get_distance() >= dist_before_wheel {
+    panic("negative wheel dy should zoom camera closer")
+  }
+  let frame_after_wheel = vp.last_rgba
+  if count_diff_pixels(frame_after_orbit, frame_after_wheel) < 100 {
+    panic("wheel zoom did not visibly change framebuffer")
+  }
+
+  // 4. Right-button drag pans target.
+  let tgt_before_pan = vp.controls.target
+  t.button_down(64.0, 64.0, 2)
+  t.move_to(96.0, 80.0)
+  t.button_up(96.0, 80.0, 2)
+  t.frame()
+  assert_finite_camera(vp, "after right-drag pan")
+  if vp.controls.target.distance_to(tgt_before_pan) < 0.05 {
+    panic("right-button drag did not pan target")
+  }
+
+  // 5. Shift + left drag also pans target.
+  let tgt_before_shift = vp.controls.target
+  t.hold_mods(ui::mod_shift_key)
+  t.drag(64.0, 64.0, 32.0, 48.0, steps=2)
+  t.hold_mods(0)
+  t.frame()
+  assert_finite_camera(vp, "after shift-drag pan")
+  if vp.controls.target.distance_to(tgt_before_shift) < 0.05 {
+    panic("shift+left drag did not pan target")
+  }
+
+  // 6. Zero-size resize is safely ignored (no panic / no NaN).
+  vp.resize(0, 0)
+  vp.resize(-16, 64)
+  assert_finite_camera(vp, "after zero/negative resize")
+
+  t.dispose()
+}

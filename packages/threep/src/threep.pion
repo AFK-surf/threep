@@ -11,6 +11,7 @@ import "threep_renderer" as renderer
 import "threep_postprocessing" as postprocessing
 import "threep_animation" as animation
 import "threep_loaders" as loaders
+import "threep_controls" as controls
 
 pub use math::Vector2
 pub use math::Vector3
@@ -189,6 +190,11 @@ pub use animation::sanitize_node_name
 
 pub use loaders::GLTFLoader
 pub use loaders::GltfResult
+
+pub use controls::Spherical
+pub use controls::MouseAction
+pub use controls::OrbitState
+pub use controls::OrbitControls
 
 ///| Three.js revision whose behavior ThreeP follows.
 pub let REVISION : String = "187"

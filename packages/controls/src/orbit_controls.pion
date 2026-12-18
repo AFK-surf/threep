@@ -1,0 +1,697 @@
+///| Camera controls ported from Three.js r187 `examples/jsm/controls/OrbitControls.js`
+///| and `src/math/Spherical.js`. Platform-independent: accepts direct pointer/wheel
+///| events and programmatic orbit/dolly/pan calls with zero windowing dependencies.
+
+import "threep_math" as math
+import "threep_core" as core
+
+let TWO_PI : Double = 2.0 * math::PI
+let EPS : Double = 0.000001
+let INF : Double = 1.0 / 0.0
+
+///| Spherical coordinates (Three.js r187 `src/math/Spherical.js`).
+///| `phi` is the polar angle from the +Y axis (`[0, PI]`); `theta` is the azimuthal
+///| angle around +Y from +Z.
+pub struct Spherical {
+  mut radius : Double
+  mut phi : Double
+  mut theta : Double
+}
+
+///| `new Spherical(radius = 1, phi = 0, theta = 0)`.
+pub fn Spherical::new(radius~ : Double = 1.0, phi~ : Double = 0.0, theta~ : Double = 0.0) -> Spherical {
+  Spherical::{ radius, phi, theta }
+}
+
+///| `spherical.set(radius, phi, theta)`.
+pub fn Spherical::set(self : Spherical, radius : Double, phi : Double, theta : Double) -> Unit {
+  self.radius = radius
+  self.phi = phi
+  self.theta = theta
+}
+
+///| `spherical.copy(other)`.
+pub fn Spherical::copy(self : Spherical, other : Spherical) -> Unit {
+  self.radius = other.radius
+  self.phi = other.phi
+  self.theta = other.theta
+}
+
+///| `spherical.clone()`.
+pub fn Spherical::clone(self : Spherical) -> Spherical {
+  Spherical::{ radius: self.radius, phi: self.phi, theta: self.theta }
+}
+
+///| Restricts `phi` to `[0.000001, PI - 0.000001]` (`Spherical.makeSafe`).
+pub fn Spherical::make_safe(self : Spherical) -> Unit {
+  self.phi = math::clamp(self.phi, EPS, math::PI - EPS)
+}
+
+///| `spherical.setFromCartesianCoords(x, y, z)`.
+pub fn Spherical::set_from_cartesian_coords(self : Spherical, x : Double, y : Double, z : Double) -> Unit {
+  let r = (x * x + y * y + z * z).sqrt()
+  if r == 0.0 || !r.is_finite() {
+    self.radius = 0.0
+    self.theta = 0.0
+    self.phi = 0.0
+  } else {
+    self.radius = r
+    self.theta = x.atan2(z)
+    self.phi = math::clamp(y / r, -1.0, 1.0).acos()
+  }
+}
+
+///| `spherical.setFromVector3(v)`.
+pub fn Spherical::set_from_vector3(self : Spherical, v : math::Vector3) -> Unit {
+  self.set_from_cartesian_coords(v.x, v.y, v.z)
+}
+
+///| `Vector3.setFromSphericalCoords(radius, phi, theta)`.
+pub fn Spherical::to_vector3(self : Spherical) -> math::Vector3 {
+  let sin_phi_radius = self.phi.sin() * self.radius
+  math::Vector3::new(
+    sin_phi_radius * self.theta.sin(),
+    self.phi.cos() * self.radius,
+    sin_phi_radius * self.theta.cos(),
+  )
+}
+
+///| Mouse button action mapping (Three.js r187 `MOUSE.ROTATE` / `DOLLY` / `PAN`).
+pub enum MouseAction {
+  Rotate
+  Dolly
+  Pan
+  NoAction
+}
+
+///| Active drag gesture state (`_STATE` in `OrbitControls.js`).
+pub enum OrbitState {
+  Idle
+  Rotate
+  Dolly
+  Pan
+}
+
+///| Three.js r187 `OrbitControls`: orbits, dollies (zooms) and pans a
+///| `PerspectiveCamera` or `OrthographicCamera` around `target` while keeping
+///| `camera.up` upright.
+pub struct OrbitControls {
+  camera : core::Object3D
+  mut target : math::Vector3
+  mut cursor : math::Vector3
+  mut enabled : Bool
+  mut min_distance : Double
+  mut max_distance : Double
+  mut min_zoom : Double
+  mut max_zoom : Double
+  mut min_target_radius : Double
+  mut max_target_radius : Double
+  mut min_polar_angle : Double
+  mut max_polar_angle : Double
+  mut min_azimuth_angle : Double
+  mut max_azimuth_angle : Double
+  mut enable_damping : Bool
+  mut damping_factor : Double
+  mut enable_zoom : Bool
+  mut zoom_speed : Double
+  mut enable_rotate : Bool
+  mut rotate_speed : Double
+  mut enable_pan : Bool
+  mut pan_speed : Double
+  mut screen_space_panning : Bool
+  mut auto_rotate : Bool
+  mut auto_rotate_speed : Double
+  mut mouse_left : MouseAction
+  mut mouse_middle : MouseAction
+  mut mouse_right : MouseAction
+  mut target0 : math::Vector3
+  mut position0 : math::Vector3
+  mut zoom0 : Double
+  priv mut state : OrbitState
+  priv mut last_position : math::Vector3
+  priv mut last_quaternion : math::Quaternion
+  priv mut last_target_position : math::Vector3
+  priv mut quat : math::Quaternion
+  priv mut quat_inverse : math::Quaternion
+  priv mut last_up : math::Vector3
+  priv mut spherical : Spherical
+  priv mut spherical_delta : Spherical
+  priv mut scale : Double
+  priv mut pan_offset : math::Vector3
+  priv mut pointer_start : math::Vector2
+}
+
+fn safe_unit_up(up : math::Vector3) -> math::Vector3 {
+  if !up.is_finite() || up.length_sq() == 0.0 {
+    core::DEFAULT_UP
+  } else {
+    up.normalize()
+  }
+}
+
+fn camera_zoom(camera : core::Object3D) -> Double {
+  match camera.camera() {
+    Some(c) => c.zoom
+    None => 1.0
+  }
+}
+
+fn finite_or(v : Double, fallback : Double) -> Double {
+  if v.is_finite() { v } else { fallback }
+}
+
+fn safe_vec3(v : math::Vector3, fallback : math::Vector3) -> math::Vector3 {
+  if v.is_finite() { v } else { fallback }
+}
+
+///| `new OrbitControls(camera)` with an optional initial `target` (defaults to `(0, 0, 0)`).
+pub fn OrbitControls::new(camera : core::Object3D, target? : math::Vector3) -> OrbitControls {
+  let tgt = safe_vec3(target.unwrap_or(math::Vector3::zero()), math::Vector3::zero())
+  let up = safe_unit_up(camera.up)
+  let q = math::Quaternion::from_unit_vectors(up, math::Vector3::new(0.0, 1.0, 0.0))
+  let controls = OrbitControls::{
+    camera,
+    target: tgt,
+    cursor: math::Vector3::zero(),
+    enabled: true,
+    min_distance: 0.0,
+    max_distance: INF,
+    min_zoom: 0.0,
+    max_zoom: INF,
+    min_target_radius: 0.0,
+    max_target_radius: INF,
+    min_polar_angle: 0.0,
+    max_polar_angle: math::PI,
+    min_azimuth_angle: -INF,
+    max_azimuth_angle: INF,
+    enable_damping: false,
+    damping_factor: 0.05,
+    enable_zoom: true,
+    zoom_speed: 1.0,
+    enable_rotate: true,
+    rotate_speed: 1.0,
+    enable_pan: true,
+    pan_speed: 1.0,
+    screen_space_panning: true,
+    auto_rotate: false,
+    auto_rotate_speed: 2.0,
+    mouse_left: MouseAction::Rotate,
+    mouse_middle: MouseAction::Dolly,
+    mouse_right: MouseAction::Pan,
+    target0: tgt,
+    position0: safe_vec3(camera.position, math::Vector3::zero()),
+    zoom0: camera_zoom(camera),
+    state: OrbitState::Idle,
+    last_position: math::Vector3::zero(),
+    last_quaternion: math::Quaternion::identity(),
+    last_target_position: math::Vector3::zero(),
+    quat: q,
+    quat_inverse: q.invert(),
+    last_up: up,
+    spherical: Spherical::new(),
+    spherical_delta: Spherical::new(radius=0.0, phi=0.0, theta=0.0),
+    scale: 1.0,
+    pan_offset: math::Vector3::zero(),
+    pointer_start: math::Vector2::zero(),
+  }
+  let _ = controls.update()
+  controls
+}
+
+///| Current vertical rotation in radians (`getPolarAngle()`).
+pub fn OrbitControls::get_polar_angle(self : OrbitControls) -> Double {
+  self.spherical.phi
+}
+
+///| Current horizontal rotation in radians (`getAzimuthalAngle()`).
+pub fn OrbitControls::get_azimuthal_angle(self : OrbitControls) -> Double {
+  self.spherical.theta
+}
+
+///| Distance from the camera to `target` (`getDistance()`).
+pub fn OrbitControls::get_distance(self : OrbitControls) -> Double {
+  self.camera.position.distance_to(self.target)
+}
+
+///| Current gesture state.
+pub fn OrbitControls::state(self : OrbitControls) -> OrbitState {
+  self.state
+}
+
+///| Saves the current `target`, `camera.position` and `camera.zoom` for `reset()`.
+pub fn OrbitControls::save_state(self : OrbitControls) -> Unit {
+  self.target0 = safe_vec3(self.target, math::Vector3::zero())
+  self.position0 = safe_vec3(self.camera.position, math::Vector3::zero())
+  self.zoom0 = camera_zoom(self.camera)
+}
+
+///| Restores the state from the last `save_state()` (or construction).
+pub fn OrbitControls::reset(self : OrbitControls) -> Unit {
+  self.target = self.target0
+  self.camera.position = self.position0
+  if self.camera.camera() is Some(cam) {
+    cam.zoom = if self.zoom0.is_finite() && self.zoom0 > 0.0 { self.zoom0 } else { 1.0 }
+    cam.update_projection_matrix()
+  }
+  self.spherical_delta.set(0.0, 0.0, 0.0)
+  self.pan_offset = math::Vector3::zero()
+  self.scale = 1.0
+  self.state = OrbitState::Idle
+  let _ = self.update()
+}
+
+fn OrbitControls::add_rotate_left(self : OrbitControls, angle : Double) -> Unit {
+  if angle.is_finite() {
+    self.spherical_delta.theta = self.spherical_delta.theta - angle
+  }
+}
+
+fn OrbitControls::add_rotate_up(self : OrbitControls, angle : Double) -> Unit {
+  if angle.is_finite() {
+    self.spherical_delta.phi = self.spherical_delta.phi - angle
+  }
+}
+
+fn OrbitControls::add_dolly_in(self : OrbitControls, dolly_scale : Double) -> Unit {
+  if dolly_scale.is_finite() && dolly_scale > 0.0 {
+    self.scale = self.scale * dolly_scale
+  }
+}
+
+fn OrbitControls::add_dolly_out(self : OrbitControls, dolly_scale : Double) -> Unit {
+  if dolly_scale.is_finite() && dolly_scale > 0.0 {
+    self.scale = self.scale / dolly_scale
+  }
+}
+
+fn OrbitControls::pan_left(self : OrbitControls, distance : Double, object_matrix : math::Matrix4) -> Unit {
+  if !distance.is_finite() {
+    return
+  }
+  let v = math::Vector3::from_matrix_column(object_matrix, 0).multiply_scalar(-distance)
+  if v.is_finite() {
+    self.pan_offset = self.pan_offset.add(v)
+  }
+}
+
+fn OrbitControls::pan_up(self : OrbitControls, distance : Double, object_matrix : math::Matrix4) -> Unit {
+  if !distance.is_finite() {
+    return
+  }
+  let v = if self.screen_space_panning {
+    math::Vector3::from_matrix_column(object_matrix, 1)
+  } else {
+    let col0 = math::Vector3::from_matrix_column(object_matrix, 0)
+    safe_unit_up(self.camera.up).cross(col0)
+  }
+  let scaled = v.multiply_scalar(distance)
+  if scaled.is_finite() {
+    self.pan_offset = self.pan_offset.add(scaled)
+  }
+}
+
+fn OrbitControls::add_pan(
+  self : OrbitControls,
+  delta_x : Double,
+  delta_y : Double,
+  viewport_w : Double,
+  viewport_h : Double,
+) -> Unit {
+  if !delta_x.is_finite() || !delta_y.is_finite() {
+    return
+  }
+  if !viewport_w.is_finite() || !viewport_h.is_finite() || viewport_w <= 0.0 || viewport_h <= 0.0 {
+    return
+  }
+  if self.camera.camera() is Some(cam) {
+    match cam.kind {
+      Perspective => {
+        let mut target_distance = self.camera.position.sub(self.target).length()
+        if !target_distance.is_finite() {
+          return
+        }
+        // Half of the fov is center to top of screen (OrbitControls.js `_pan`).
+        let half_fov = math::clamp(finite_or(cam.fov, 50.0), 0.0, 179.9) * 0.5 * math::PI / 180.0
+        target_distance = target_distance * half_fov.tan()
+        // Use only viewport_h so aspect ratio does not distort speed.
+        self.pan_left(2.0 * delta_x * target_distance / viewport_h, self.camera.matrix)
+        self.pan_up(2.0 * delta_y * target_distance / viewport_h, self.camera.matrix)
+      }
+      Orthographic => {
+        let z = if cam.zoom.is_finite() && cam.zoom > 0.0 { cam.zoom } else { 1.0 }
+        self.pan_left(delta_x * (cam.right - cam.left) / z / viewport_w, self.camera.matrix)
+        self.pan_up(delta_y * (cam.top - cam.bottom) / z / viewport_h, self.camera.matrix)
+      }
+    }
+  }
+}
+
+fn OrbitControls::get_zoom_scale(self : OrbitControls, delta : Double) -> Double {
+  let normalized_delta = (delta * 0.01).abs()
+  let speed = finite_or(self.zoom_speed, 1.0)
+  let s = (0.95).pow(speed * normalized_delta)
+  if s.is_finite() && s > 0.0 { s } else { 1.0 }
+}
+
+fn OrbitControls::get_auto_rotation_angle(self : OrbitControls, delta_time : Option[Double]) -> Double {
+  let speed = finite_or(self.auto_rotate_speed, 2.0)
+  match delta_time {
+    Some(dt) => if dt.is_finite() { (TWO_PI / 60.0 * speed) * dt } else { 0.0 }
+    None => TWO_PI / 60.0 / 60.0 * speed
+  }
+}
+
+fn OrbitControls::clamp_distance(self : OrbitControls, dist : Double) -> Double {
+  let min_d = if self.min_distance.is_nan() || self.min_distance < 0.0 { 0.0 } else { self.min_distance }
+  let max_d = if self.max_distance.is_nan() { INF } else if self.max_distance < min_d { min_d } else { self.max_distance }
+  let d = if dist.is_finite() { dist } else { min_d }
+  math::clamp(d, min_d, max_d)
+}
+
+///| Programmatically rotate left around the vertical axis by `angle` radians (`rotateLeft`).
+pub fn OrbitControls::rotate_left(self : OrbitControls, angle : Double) -> Unit {
+  self.add_rotate_left(angle)
+  let _ = self.update()
+}
+
+///| Programmatically rotate up around the horizontal axis by `angle` radians (`rotateUp`).
+pub fn OrbitControls::rotate_up(self : OrbitControls, angle : Double) -> Unit {
+  self.add_rotate_up(angle)
+  let _ = self.update()
+}
+
+///| Programmatically dolly in by `dolly_scale` (`dollyIn`).
+pub fn OrbitControls::dolly_in(self : OrbitControls, dolly_scale : Double) -> Unit {
+  self.add_dolly_in(dolly_scale)
+  let _ = self.update()
+}
+
+///| Programmatically dolly out by `dolly_scale` (`dollyOut`).
+pub fn OrbitControls::dolly_out(self : OrbitControls, dolly_scale : Double) -> Unit {
+  self.add_dolly_out(dolly_scale)
+  let _ = self.update()
+}
+
+///| Programmatically pan by `(dx, dy)` pixels in a viewport of `(viewport_w, viewport_h)` (`pan`).
+pub fn OrbitControls::pan(
+  self : OrbitControls,
+  dx : Double,
+  dy : Double,
+  viewport_w : Double,
+  viewport_h : Double,
+) -> Unit {
+  self.add_pan(dx, dy, viewport_w, viewport_h)
+  let _ = self.update()
+}
+
+///| Platform-independent pointer down (`button`: 0 = left, 1 = middle, 2 = right).
+pub fn OrbitControls::on_pointer_down(
+  self : OrbitControls,
+  button : Int,
+  x : Double,
+  y : Double,
+  shift~ : Bool = false,
+  ctrl~ : Bool = false,
+  meta~ : Bool = false,
+) -> Unit {
+  if !self.enabled || !x.is_finite() || !y.is_finite() {
+    return
+  }
+  let action = match button {
+    0 => self.mouse_left
+    1 => self.mouse_middle
+    2 => self.mouse_right
+    _ => MouseAction::NoAction
+  }
+  let modifier = shift || ctrl || meta
+  match action {
+    MouseAction::Dolly => {
+      if !self.enable_zoom {
+        return
+      }
+      self.pointer_start = math::Vector2::new(x, y)
+      self.state = OrbitState::Dolly
+    }
+    MouseAction::Rotate => {
+      if modifier {
+        if !self.enable_pan {
+          return
+        }
+        self.pointer_start = math::Vector2::new(x, y)
+        self.state = OrbitState::Pan
+      } else {
+        if !self.enable_rotate {
+          return
+        }
+        self.pointer_start = math::Vector2::new(x, y)
+        self.state = OrbitState::Rotate
+      }
+    }
+    MouseAction::Pan => {
+      if modifier {
+        if !self.enable_rotate {
+          return
+        }
+        self.pointer_start = math::Vector2::new(x, y)
+        self.state = OrbitState::Rotate
+      } else {
+        if !self.enable_pan {
+          return
+        }
+        self.pointer_start = math::Vector2::new(x, y)
+        self.state = OrbitState::Pan
+      }
+    }
+    MouseAction::NoAction => self.state = OrbitState::Idle
+  }
+}
+
+///| Platform-independent pointer move in a viewport of `(viewport_w, viewport_h)`.
+pub fn OrbitControls::on_pointer_move(
+  self : OrbitControls,
+  x : Double,
+  y : Double,
+  viewport_w : Double,
+  viewport_h : Double,
+) -> Unit {
+  if !self.enabled || !x.is_finite() || !y.is_finite() {
+    return
+  }
+  let end = math::Vector2::new(x, y)
+  let delta = end.sub(self.pointer_start)
+  match self.state {
+    OrbitState::Rotate => {
+      if !self.enable_rotate {
+        return
+      }
+      if viewport_h.is_finite() && viewport_h > 0.0 {
+        let speed = finite_or(self.rotate_speed, 1.0)
+        self.add_rotate_left(TWO_PI * delta.x * speed / viewport_h)
+        self.add_rotate_up(TWO_PI * delta.y * speed / viewport_h)
+      }
+      self.pointer_start = end
+      let _ = self.update()
+    }
+    OrbitState::Dolly => {
+      if !self.enable_zoom {
+        return
+      }
+      if delta.y > 0.0 {
+        self.add_dolly_out(self.get_zoom_scale(delta.y))
+      } else if delta.y < 0.0 {
+        self.add_dolly_in(self.get_zoom_scale(delta.y))
+      }
+      self.pointer_start = end
+      let _ = self.update()
+    }
+    OrbitState::Pan => {
+      if !self.enable_pan {
+        return
+      }
+      let speed = finite_or(self.pan_speed, 1.0)
+      self.add_pan(delta.x * speed, delta.y * speed, viewport_w, viewport_h)
+      self.pointer_start = end
+      let _ = self.update()
+    }
+    OrbitState::Idle => ()
+  }
+}
+
+///| Platform-independent pointer up / cancel.
+pub fn OrbitControls::on_pointer_up(self : OrbitControls) -> Unit {
+  self.state = OrbitState::Idle
+}
+
+///| Platform-independent mouse wheel (`delta_y < 0` zooms in, `delta_y > 0` zooms out).
+pub fn OrbitControls::on_wheel(self : OrbitControls, delta_y : Double) -> Unit {
+  if !self.enabled || !self.enable_zoom || !(self.state is OrbitState::Idle) {
+    return
+  }
+  if !delta_y.is_finite() || delta_y == 0.0 {
+    return
+  }
+  if delta_y < 0.0 {
+    self.add_dolly_in(self.get_zoom_scale(delta_y))
+  } else if delta_y > 0.0 {
+    self.add_dolly_out(self.get_zoom_scale(delta_y))
+  }
+  let _ = self.update()
+}
+
+///| Applies pending rotation, pan, dolly, auto-rotate and damping (`update(deltaTime)`).
+///| Returns `true` if the camera transform, zoom or target changed beyond epsilon.
+pub fn OrbitControls::update(self : OrbitControls, delta_time? : Double) -> Bool {
+  // Keep orbit-axis quaternion in sync if camera.up changed.
+  let up = safe_unit_up(self.camera.up)
+  if !up.equals(self.last_up) {
+    self.quat = math::Quaternion::from_unit_vectors(up, math::Vector3::new(0.0, 1.0, 0.0))
+    self.quat_inverse = self.quat.invert()
+    self.last_up = up
+  }
+
+  let safe_target = safe_vec3(self.target, math::Vector3::zero())
+  self.target = safe_target
+  let safe_pos = safe_vec3(self.camera.position, safe_target)
+  let mut offset = safe_pos.sub(self.target)
+
+  // Rotate offset to "y-axis-is-up" space.
+  offset = offset.apply_quaternion(self.quat)
+
+  // Angle from +Z around +Y.
+  self.spherical.set_from_vector3(offset)
+
+  if self.auto_rotate && self.state is OrbitState::Idle {
+    self.add_rotate_left(self.get_auto_rotation_angle(delta_time))
+  }
+
+  let damp = math::clamp(finite_or(self.damping_factor, 0.05), 0.0, 1.0)
+  if self.enable_damping {
+    self.spherical.theta = self.spherical.theta + self.spherical_delta.theta * damp
+    self.spherical.phi = self.spherical.phi + self.spherical_delta.phi * damp
+  } else {
+    self.spherical.theta = self.spherical.theta + self.spherical_delta.theta
+    self.spherical.phi = self.spherical.phi + self.spherical_delta.phi
+  }
+
+  // Restrict theta to [min_azimuth_angle, max_azimuth_angle] when both are finite.
+  let mut min_az = self.min_azimuth_angle
+  let mut max_az = self.max_azimuth_angle
+  if min_az.is_finite() && max_az.is_finite() {
+    if min_az < -math::PI {
+      min_az = min_az + TWO_PI
+    } else if min_az > math::PI {
+      min_az = min_az - TWO_PI
+    }
+    if max_az < -math::PI {
+      max_az = max_az + TWO_PI
+    } else if max_az > math::PI {
+      max_az = max_az - TWO_PI
+    }
+    if min_az <= max_az {
+      self.spherical.theta = math::clamp(self.spherical.theta, min_az, max_az)
+    } else {
+      self.spherical.theta = if self.spherical.theta > (min_az + max_az) * 0.5 {
+        self.spherical.theta.max(min_az)
+      } else {
+        self.spherical.theta.min(max_az)
+      }
+    }
+  }
+  if !self.spherical.theta.is_finite() {
+    self.spherical.theta = 0.0
+  }
+
+  // Restrict phi to [min_polar_angle, max_polar_angle] and keep away from poles.
+  let min_phi = math::clamp(finite_or(self.min_polar_angle, 0.0), 0.0, math::PI)
+  let max_phi = math::clamp(finite_or(self.max_polar_angle, math::PI), min_phi, math::PI)
+  self.spherical.phi = math::clamp(finite_or(self.spherical.phi, math::PI * 0.5), min_phi, max_phi)
+  self.spherical.make_safe()
+
+  // Move target to panned location.
+  let pan = safe_vec3(self.pan_offset, math::Vector3::zero())
+  if self.enable_damping {
+    self.target = self.target.add_scaled(pan, damp)
+  } else {
+    self.target = self.target.add(pan)
+  }
+
+  // Limit target distance from cursor to [min_target_radius, max_target_radius].
+  let cur = safe_vec3(self.cursor, math::Vector3::zero())
+  self.cursor = cur
+  let min_tr = if self.min_target_radius.is_nan() || self.min_target_radius < 0.0 { 0.0 } else { self.min_target_radius }
+  let max_tr = if self.max_target_radius.is_nan() { INF } else if self.max_target_radius < min_tr { min_tr } else { self.max_target_radius }
+  if min_tr > 0.0 || max_tr.is_finite() {
+    let rel = self.target.sub(cur)
+    let len = rel.length()
+    if len > 0.0 && len.is_finite() {
+      let clamped_len = math::clamp(len, min_tr, max_tr)
+      self.target = cur.add(rel.multiply_scalar(clamped_len / len))
+    }
+  }
+
+  let is_ortho = match self.camera.camera() {
+    Some(c) => match c.kind {
+      Orthographic => true
+      Perspective => false
+    }
+    None => false
+  }
+
+  let mut zoom_changed = false
+  let safe_scale = if self.scale.is_finite() && self.scale > 0.0 { self.scale } else { 1.0 }
+  if is_ortho {
+    self.spherical.radius = self.clamp_distance(self.spherical.radius)
+  } else {
+    let prev_radius = self.spherical.radius
+    self.spherical.radius = self.clamp_distance(self.spherical.radius * safe_scale)
+    zoom_changed = prev_radius != self.spherical.radius
+  }
+
+  offset = self.spherical.to_vector3()
+
+  // Rotate offset back to "camera-up-vector-is-up" space.
+  offset = offset.apply_quaternion(self.quat_inverse)
+
+  self.camera.position = self.target.add(offset)
+  self.camera.look_at(self.target)
+  self.camera.update_matrix_world()
+
+  if self.enable_damping {
+    self.spherical_delta.theta = self.spherical_delta.theta * (1.0 - damp)
+    self.spherical_delta.phi = self.spherical_delta.phi * (1.0 - damp)
+    self.pan_offset = pan.multiply_scalar(1.0 - damp)
+  } else {
+    self.spherical_delta.set(0.0, 0.0, 0.0)
+    self.pan_offset = math::Vector3::zero()
+  }
+
+  if is_ortho {
+    if self.camera.camera() is Some(cam) {
+      let prev_zoom = cam.zoom
+      let cur_zoom = if cam.zoom.is_finite() && cam.zoom > 0.0 { cam.zoom } else { 1.0 }
+      let min_z = if self.min_zoom.is_nan() || self.min_zoom < 0.0 { 0.0 } else { self.min_zoom }
+      let max_z = if self.max_zoom.is_nan() { INF } else if self.max_zoom < min_z { min_z } else { self.max_zoom }
+      let raw = math::clamp(cur_zoom / safe_scale, min_z, max_z)
+      // Never allow zero or non-finite zoom to poison projection_matrix.
+      cam.zoom = if raw.is_finite() && raw > 0.0 { raw } else { EPS }
+      if prev_zoom != cam.zoom {
+        cam.update_projection_matrix()
+        zoom_changed = true
+      }
+    }
+  }
+
+  self.scale = 1.0
+
+  // Change condition: min(camera displacement, camera rotation in radians)^2 > EPS.
+  let pos_moved = self.last_position.distance_to_squared(self.camera.position) > EPS
+  let rot_moved = 8.0 * (1.0 - self.last_quaternion.dot(self.camera.quaternion())) > EPS
+  let tgt_moved = self.last_target_position.distance_to_squared(self.target) > EPS
+  if zoom_changed || pos_moved || rot_moved || tgt_moved {
+    self.last_position = self.camera.position
+    self.last_quaternion = self.camera.quaternion()
+    self.last_target_position = self.target
+    return true
+  }
+  false
+}

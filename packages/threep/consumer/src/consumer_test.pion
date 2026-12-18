@@ -119,5 +119,10 @@ test "facade: shared uniforms, project / unproject, to_non_indexed, auto_clear" 
     Ok(_) => ()
     Err(e) => panic(e)
   }
+  let controls = threep::OrbitControls::new(camera)
+  controls.rotate_left(0.25)
+  if controls.get_azimuthal_angle() >= 0.0 {
+    panic("OrbitControls facade rotate_left")
+  }
   r.dispose()
 }
