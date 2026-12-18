@@ -25,7 +25,7 @@ packages/renderer    WebGLRenderer-compatible renderer on the pion-native gpu de
                      instancing, ShaderMaterial, batched pipeline compilation (`compile`, `compile_passes`)
 packages/postprocessing  EffectComposer, RenderPass, ShaderPass, UnrealBloomPass, OutputPass (examples/jsm r187)
 packages/animation   KeyframeTrack, AnimationClip, AnimationMixer, AnimationAction
-packages/loaders     GLTFLoader, OBJLoader, MTLLoader (MaterialCreator), STLLoader (reusing pion-packages gltf/obj/stl)
+packages/loaders     GLTFLoader, OBJLoader, MTLLoader (MaterialCreator; map_Kd/map_Ke/norm/map_d; map_Ks/map_Bump/disp not yet wired in shaders), STLLoader (reusing pion-packages gltf/obj/stl)
 packages/controls    OrbitControls, Spherical (examples/jsm r187, platform-independent)
 packages/threep      Facade: `import "threep"` (consumer/: its tests, as a downstream package sees it)
 examples/invar_viewer  Standalone interactive 3D viewport (`ThreeViewport`) on `AFK-surf/invar` `ui::ShaderTarget`

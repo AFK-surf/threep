@@ -55,6 +55,9 @@ fn find_magics_color(header : ImmBytes) -> Option[(Double, Double, Double)] {
 }
 
 fn build_stl_geometry(mesh : stl::StlMesh) -> core::BufferGeometry {
+  // Intentional NaN protection beyond r187 STLLoader: `to_buffers(true)` replaces
+  // all-zero or non-finite stored facet normals with unit face normals computed
+  // from vertex winding (and (0, 0, 0) for degenerate triangles).
   let bufs = mesh.to_buffers(true)
   let g = core::BufferGeometry::new()
   g.set_attribute("position", core::BufferAttribute::from_floats(to_fixed_floats(bufs.positions), 3))
