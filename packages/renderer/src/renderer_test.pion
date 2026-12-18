@@ -1731,3 +1731,180 @@ test "built-in attributes given with item_size <= 0 are errors, not zeros" {
   }
   r.dispose()
 }
+
+///| `px` and `want` agree within 1 per channel at every pixel.
+fn expect_same(px : Bytes, want : Bytes, w : Int, what : String) -> Unit {
+  if px.length() != want.length() {
+    panic("\{what}: \{px.length()} bytes, want \{want.length()}")
+  }
+  for i in 0..px.length() {
+    if (px[i].to_int() - want[i].to_int()).abs() > 1 {
+      let p = i / 4
+      panic("\{what} at (\{p % w}, \{p / w}) channel \{i % 4}: got \{px[i].to_int()} want \{want[i].to_int()}")
+    }
+  }
+}
+
+test "a 4x multisampled render target resolves its DepthTexture the same way up as 1x; swap, resize, dispose" {
+  let r = renderer(N, N)
+  // Left half: a near red quad on top (depth 0.444) and a far green one below (0.545);
+  // the right half stays cleared (depth 1). Ortho camera at z = 5, near 0.1, far 10.
+  let scene = core::Scene::new()
+  scene.add(quad(0xff0000, 1.0, 1.0, -0.5, 0.5, 0.5))
+  scene.add(quad(0x00ff00, 1.0, 1.0, -0.5, -0.5, -0.5))
+  let fill = fn(rt : textures::RenderTarget) {
+    r.set_render_target(target=rt)
+    match r.render(scene, ortho()) {
+      Ok(_) => ()
+      Err(e) => panic("render target: \{e}")
+    }
+    r.set_render_target()
+  }
+  let vs = "varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }"
+  let fs = "uniform sampler2D tColor;\nuniform sampler2D tDepth;\nvarying vec2 vUv;\nvoid main() {\n\tvec4 c = texture2D( tColor, vUv );\n\tgl_FragColor = vec4( c.r, c.g, texture2D( tDepth, vUv ).x, 1.0 );\n}"
+  let show = fn(rt : textures::RenderTarget, depth : textures::Texture) -> Result[Bytes, String] {
+    let u : Map[String, materials::UniformValue] = Map::new()
+    u.set("tColor", materials::UniformValue::Texture(Some(rt.texture)))
+    u.set("tDepth", materials::UniformValue::Texture(Some(depth)))
+    let s = core::Scene::new()
+    s.add(shader_quad(vs, fs, u))
+    r.render(s, ortho())?
+    r.read_pixels_rgba()
+  }
+  // The resolved depth values (Depth24: 0.4444 -> 113, 0.5455 -> 139, 1 -> 255) and
+  // their rows: near on top, far below, cleared on the right.
+  let expect_quadrants = fn(px : Bytes, what : String) {
+    expect_px(px, N, 4, 4, 255, 0, 113, what + ": top left red and near")
+    expect_px(px, N, 4, 11, 0, 255, 139, what + ": bottom left green and far")
+    expect_px(px, N, 11, 4, 0, 0, 255, what + ": top right cleared")
+    expect_px(px, N, 11, 11, 0, 0, 255, what + ": bottom right cleared")
+  }
+  // 1x reference.
+  let depth_1x = textures::DepthTexture::new(N, N)
+  let rt1 = textures::RenderTarget::new(N, N, depth_texture=depth_1x)
+  fill(rt1)
+  let ref_px = match show(rt1, depth_1x) {
+    Ok(px) => px
+    Err(e) => panic("1x: \{e}")
+  }
+  expect_quadrants(ref_px, "1x")
+  r.dispose_render_target(rt1)
+  // 4x: the same image, row for row.
+  let depth_a = textures::DepthTexture::new(N, N)
+  let rt = textures::RenderTarget::new(N, N, samples=4, depth_texture=depth_a)
+  fill(rt)
+  match show(rt, depth_a) {
+    Ok(px) => {
+      expect_quadrants(px, "4x")
+      expect_same(px, ref_px, N, "4x against 1x")
+    }
+    Err(e) => panic("4x: \{e}")
+  }
+  if r.resource_counts().render_targets != 1 {
+    panic("4x: \{r.resource_counts().render_targets} render targets")
+  }
+  // Swap in another DepthTexture: it receives the next resolve, the old one is detached.
+  let depth_b = textures::DepthTexture::new(N, N)
+  rt.depth_texture = Some(depth_b)
+  fill(rt)
+  match show(rt, depth_b) {
+    Ok(px) => expect_quadrants(px, "4x depth B")
+    Err(e) => panic("4x depth B: \{e}")
+  }
+  match show(rt, depth_a) {
+    Ok(_) => panic("detached DepthTexture A still sampled")
+    Err(e) => if !e.contains("depth texture") { panic(e) }
+  }
+  // Resized: the target is rebuilt in place (one target), depth B still maps to it.
+  rt.set_size(8, 8)
+  fill(rt)
+  match show(rt, depth_b) {
+    Ok(px) => expect_quadrants(px, "4x resized")
+    Err(e) => panic("4x resized: \{e}")
+  }
+  if r.resource_counts().render_targets != 1 {
+    panic("resize leaked: \{r.resource_counts().render_targets} render targets")
+  }
+  // Disposing the target forgets its depth texture too.
+  r.dispose_render_target(rt)
+  if r.resource_counts().render_targets != 0 {
+    panic("dispose_render_target left \{r.resource_counts().render_targets} render targets")
+  }
+  match show(rt, depth_b) {
+    Ok(_) => panic("depth texture of a disposed target sampled")
+    Err(_) => ()
+  }
+  r.dispose()
+}
+
+test "passes sharing one uniform header bind only the samplers their main() reaches" {
+  // Three.js multi-pass post-processing: three ShaderMaterials share one uniform table
+  // naming every pass's texture. Each pass reads a few; the rest are its own render
+  // target (a feedback loop if bound), a target not rendered yet, or only reached from a
+  // function main() never calls. None of those may be bound or checked.
+  let r = renderer(N, N)
+  let screen_depth = textures::DepthTexture::new(N, N)
+  let screen = textures::RenderTarget::new(N, N, samples=4, depth_texture=screen_depth)
+  let a = textures::RenderTarget::new(N, N)
+  let o = textures::RenderTarget::new(N, N)
+  let haze = textures::RenderTarget::new(N, N)
+  let tex = fn(t : textures::Texture) { materials::Uniform::new(materials::UniformValue::Texture(Some(t))) }
+  let base : Map[String, materials::Uniform] = Map::new()
+  base.set("screenTex", tex(screen.texture))
+  base.set("depthTex", tex(screen_depth))
+  base.set("pointTex", tex(a.texture))
+  base.set("softTex", tex(o.texture))
+  base.set("hazeTex", tex(haze.texture))
+  let vs = "varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }"
+  let head = "uniform sampler2D screenTex;\nuniform sampler2D depthTex;\nuniform sampler2D pointTex;\nuniform sampler2D softTex;\nuniform sampler2D hazeTex;\nvarying vec2 vUv;\nvec4 haze( vec2 uv ) { return texture2D( hazeTex, uv ) * texture2D( depthTex, uv ).x; }\n"
+  let pass = fn(body : String) {
+    let m = materials::ShaderMaterial::new(vertex_shader=vs, fragment_shader=head + "void main() {\n" + body + "\n}", uniforms=materials::share_uniforms(base, []))
+    let s = core::Scene::new()
+    s.add(core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), m))
+    s
+  }
+  // Pass 1 -> a (= pointTex): reads screenTex only. Top red -> green, bottom blue -> red.
+  let p1 = pass("\tvec4 c = texture2D( screenTex, vUv );\n\tgl_FragColor = vec4( c.b, c.r, 0.0, 1.0 );")
+  // Pass 2 -> o (= softTex): reads pointTex only; hazeTex is not rendered yet.
+  let p2 = pass("\tvec4 p = texture2D( pointTex, vUv );\n\tgl_FragColor = vec4( 0.0, 0.0, p.g, 1.0 );")
+  // Pass 3 -> screen: one channel from each of screenTex, pointTex and softTex.
+  let p3 = pass("\tvec4 s = texture2D( screenTex, vUv );\n\tvec4 p = texture2D( pointTex, vUv );\n\tvec4 q = texture2D( softTex, vUv );\n\tgl_FragColor = vec4( s.r, p.r, q.b, 1.0 );")
+  let src = core::Scene::new()
+  src.add(quad(0xff0000, 2.0, 1.0, 0.0, 0.5, 0.0))
+  src.add(quad(0x0000ff, 2.0, 1.0, 0.0, -0.5, 0.0))
+  let step = fn(target : Option[textures::RenderTarget], scene : core::Object3D, what : String) {
+    match target {
+      Some(t) => r.set_render_target(target=t)
+      None => r.set_render_target()
+    }
+    match r.render(scene, ortho()) {
+      Ok(_) => ()
+      Err(e) => panic("\{what}: \{e}")
+    }
+  }
+  for i in 0..3 {
+    step(Some(screen), src, "scene")
+    step(Some(a), p1, "pass 1")
+    step(Some(o), p2, "pass 2")
+    step(None, p3, "pass 3")
+    let px = read(r)
+    // Top: screen red, a green (p.r 0), o blue -> magenta; bottom: screen blue, a red, o black -> green.
+    for y in 0..N {
+      for x in 0..N {
+        if y < N / 2 {
+          expect_px(px, N, x, y, 255, 0, 255, "frame \{i} top")
+        } else {
+          expect_px(px, N, x, y, 0, 255, 0, "frame \{i} bottom")
+        }
+      }
+    }
+  }
+  // The unread hazeTex really is unusable: a pass that reads it is refused.
+  let p4 = pass("\tgl_FragColor = haze( vUv );")
+  r.set_render_target()
+  match r.render(p4, ortho()) {
+    Ok(_) => panic("hazeTex sampled before it was rendered")
+    Err(e) => if !e.contains("hazeTex") { panic(e) }
+  }
+  r.dispose()
+}
