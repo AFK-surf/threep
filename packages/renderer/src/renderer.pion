@@ -132,6 +132,11 @@ pub struct WebGLRenderer {
   mut tone_mapping_exposure : Double
   mut output_color_space : math::ColorSpace
   mut sort_objects : Bool
+  ///| `autoClear` / `autoClearColor` / `autoClearDepth` (r187: all `true`). With
+  ///| `auto_clear = false`, `render` draws over what the target already holds.
+  mut auto_clear : Bool
+  mut auto_clear_color : Bool
+  mut auto_clear_depth : Bool
   priv mut render_target : Option[textures::RenderTarget]
   priv programs : Map[String, shaders::CompiledProgram]
   priv pipelines : Map[String, gpu::Pipeline]
@@ -152,6 +157,14 @@ pub struct WebGLRenderer {
   priv mut viewport : Option[(Int, Int, Int, Int)]
   priv mut scissor : Option[(Int, Int, Int, Int)]
   priv mut scissor_test : Bool
+  ///| Viewport, scissor and scissor test while a render target is bound
+  ///| (`_currentViewport` / `_currentScissor` / `_currentScissorTest`, in the
+  ///| target's pixels, pixel ratio 1): `set_render_target` resets them to the whole
+  ///| target with the test off; `set_viewport` / `set_scissor` / `set_scissor_test`
+  ///| change them while the target is bound.
+  priv mut rt_viewport : Option[(Int, Int, Int, Int)]
+  priv mut rt_scissor : Option[(Int, Int, Int, Int)]
+  priv mut rt_scissor_test : Bool
   priv mut clear_frame : Option[gpu::Buffer]
   priv mut clear_object : Option[gpu::Buffer]
   priv mut clear_quad : Option[gpu::Buffer]
@@ -201,6 +214,9 @@ pub fn WebGLRenderer::new(width : Int, height : Int, antialias~ : Bool = false) 
     tone_mapping_exposure: 1.0,
     output_color_space: .SRGB,
     sort_objects: true,
+    auto_clear: true,
+    auto_clear_color: true,
+    auto_clear_depth: true,
     render_target: None,
     programs: Map::new(),
     pipelines: Map::new(),
@@ -218,6 +234,9 @@ pub fn WebGLRenderer::new(width : Int, height : Int, antialias~ : Bool = false) 
     viewport: None,
     scissor: None,
     scissor_test: false,
+    rt_viewport: None,
+    rt_scissor: None,
+    rt_scissor_test: false,
     clear_frame: None,
     clear_object: None,
     clear_quad: None,
@@ -286,26 +305,45 @@ pub fn WebGLRenderer::set_clear_alpha(self : WebGLRenderer, alpha : Double) -> U
 }
 
 ///| `setRenderTarget(target)`; `None` renders to the drawing buffer.
+///| Binding a target starts with its whole area as viewport and scissor and the scissor
+///| test off (`renderTarget.viewport` / `.scissor` / `.scissorTest`); unbinding goes
+///| back to the drawing buffer's `set_viewport` / `set_scissor` / `set_scissor_test`.
 pub fn WebGLRenderer::set_render_target(self : WebGLRenderer, target? : textures::RenderTarget) -> Unit {
   self.render_target = target
+  self.rt_viewport = None
+  self.rt_scissor = None
+  self.rt_scissor_test = false
 }
 
 ///| `setViewport(x, y, width, height)` in CSS pixels from the bottom-left corner of the
 ///| drawing buffer (Three.js); scaled by the pixel ratio when rendering. `None` resets it
 ///| to the whole drawing buffer.
+///| While a render target is bound it also sets the viewport inside that target (in its
+///| pixels).
 pub fn WebGLRenderer::set_viewport(self : WebGLRenderer, rect : Option[(Int, Int, Int, Int)]) -> Unit {
   self.viewport = rect
+  if self.render_target is Some(_) {
+    self.rt_viewport = rect
+  }
 }
 
 ///| `setScissor(x, y, width, height)` in CSS pixels from the bottom-left corner; used
 ///| while `set_scissor_test(true)`. `None` resets it to the whole drawing buffer.
+///| While a render target is bound it also sets the scissor box inside that target (in
+///| its pixels).
 pub fn WebGLRenderer::set_scissor(self : WebGLRenderer, rect : Option[(Int, Int, Int, Int)]) -> Unit {
   self.scissor = rect
+  if self.render_target is Some(_) {
+    self.rt_scissor = rect
+  }
 }
 
 ///| `setScissorTest(enabled)`: draws and the background clear stay inside the scissor box.
 pub fn WebGLRenderer::set_scissor_test(self : WebGLRenderer, enabled : Bool) -> Unit {
   self.scissor_test = enabled
+  if self.render_target is Some(_) {
+    self.rt_scissor_test = enabled
+  }
 }
 
 ///| Releases every GPU object (`dispose`).
@@ -541,6 +579,12 @@ fn WebGLRenderer::geometry_buffers(self : WebGLRenderer, g : core::BufferGeometr
   }
   if self.geometries.get(key) is Some(e) && e.geometry_version == g.version && e.attribute_version == av && e.range == range {
     return Ok(e)
+  }
+  // A vertex attribute given with no components is an error, not zeros.
+  for name in ["position", "normal", "uv", "color", "tangent"] {
+    if g.get_attribute(name) is Some(a) && a.item_size <= 0 {
+      return Err("geometry attribute \{name} has item size \{a.item_size}")
+    }
   }
   if n == 0 {
     return Err("geometry without positions")
@@ -1399,9 +1443,12 @@ fn WebGLRenderer::clear_draw(
   alpha : Double,
   pass : PassFormat,
   scissor : (Int, Int, Int, Int),
+  color_write : Bool,
+  depth_write : Bool,
 ) -> Result[gpu::DrawCall, String] {
-  let m = materials::MeshBasicMaterial::new(transparent=true, blending=.NoBlending, depth_test=false, depth_write=true)
+  let m = materials::MeshBasicMaterial::new(transparent=true, blending=.NoBlending, depth_test=false, depth_write~)
   m.depth_test = false
+  m.color_write = color_write
   m.color = math::Color::new(color.0, color.1, color.2)
   m.opacity = alpha
   let key = shaders::ProgramKey::{
@@ -1409,7 +1456,7 @@ fn WebGLRenderer::clear_draw(
     srgb_output: false,
     opaque: false,
   }
-  // A clear always writes depth, whatever depth test the material would have.
+  // Depth is written when it is cleared, whatever depth test the material would have.
   let pipe = self.pipeline(key, m, .DoubleSide, .TriangleList, false, false, PassFormat::{ ..pass, depth: pass.depth })?
   let ident = math::Matrix4::identity()
   let frame = shaders::pack_frame(shaders::FrameValues::{
@@ -1483,6 +1530,124 @@ fn WebGLRenderer::upload_uniform(self : WebGLRenderer, slot : Option[gpu::Buffer
       Err(e) => Err(e.message())
     }
   }
+}
+
+///| The target `render` and `clear` write: the current render target or the drawing
+///| buffer, its size and pass format.
+fn WebGLRenderer::current_target(self : WebGLRenderer) -> Result[(gpu::RenderTarget, Int, Int, PassFormat), String] {
+  match self.render_target {
+    Some(rt) => {
+      let e = self.target_for(rt)?
+      Ok((e.target, rt.width, rt.height, PassFormat::{ samples: e.samples, depth: e.depth, depth_only: false, hdr: e.hdr }))
+    }
+    None =>
+    Ok(
+      (
+        self.target,
+        self.target_w,
+        self.target_h,
+        PassFormat::{ samples: if self.antialias { 4 } else { 1 }, depth: true, depth_only: false, hdr: false },
+      ),
+    )
+  }
+}
+
+///| The current scissor box in device pixels while the scissor test is on: the drawing
+///| buffer's (scaled by the pixel ratio) or the bound render target's (ratio 1).
+fn WebGLRenderer::scissor_box(self : WebGLRenderer, tw : Int, th : Int) -> Option[(Int, Int, Int, Int)] {
+  let (test, rect, ratio) = match self.render_target {
+    Some(_) => (self.rt_scissor_test, self.rt_scissor, 1.0)
+    None => (self.scissor_test, self.scissor, self.pixel_ratio)
+  }
+  if test {
+    let box = match rect {
+      Some(r) => device_rect(r, ratio, th)
+      None => (0, 0, tw, th)
+    }
+    Some(clip_rect(box, tw, th).unwrap_or((0, 0, 0, 0)))
+  } else {
+    None
+  }
+}
+
+///| The current viewport in device pixels: the drawing buffer's (scaled by the pixel
+///| ratio) or the bound render target's (ratio 1); the whole target by default.
+fn WebGLRenderer::viewport_box(self : WebGLRenderer, tw : Int, th : Int) -> (Int, Int, Int, Int) {
+  match self.render_target {
+    Some(_) =>
+    match self.rt_viewport {
+      Some(v) => device_rect(v, 1.0, th)
+      None => (0, 0, tw, th)
+    }
+    None =>
+    match self.viewport {
+      Some(v) => device_rect(v, self.pixel_ratio, th)
+      None => (0, 0, tw, th)
+    }
+  }
+}
+
+///| Clears color and / or depth of `target` to `rgba` / 1 (`gl.clear`): the whole
+///| target, or only the scissor box while the scissor test is on.
+fn WebGLRenderer::clear_buffers(
+  self : WebGLRenderer,
+  target : gpu::RenderTarget,
+  tw : Int,
+  th : Int,
+  pass : PassFormat,
+  rgba : (Double, Double, Double, Double),
+  color : Bool,
+  depth : Bool,
+  scissor : Option[(Int, Int, Int, Int)],
+) -> Result[Unit, String] {
+  if !color && !depth {
+    return Ok(())
+  }
+  let (r, g, b, a) = rgba
+  let full = gpu::RenderPassDesc::{ clear_color: None, clear_depth: None, viewport_x: 0, viewport_y: 0, viewport_w: tw, viewport_h: th }
+  match scissor {
+    None => {
+      let desc = gpu::RenderPassDesc::{
+        ..full,
+        clear_color: if color { Some((r.to_float(), g.to_float(), b.to_float(), a.to_float())) } else { None },
+        clear_depth: if depth { Some((1.0).to_float()) } else { None },
+      }
+      match self.device.render_pass(target, desc, []) {
+        Ok(_) => Ok(())
+        Err(e) => Err("clear pass: " + e.message())
+      }
+    }
+    Some(box) => {
+      let quad = self.clear_draw((r, g, b), a, pass, box, color, depth)?
+      match self.device.render_pass(target, full, [quad]) {
+        Ok(_) => Ok(())
+        Err(e) => Err("clear pass: " + e.message())
+      }
+    }
+  }
+}
+
+///| `clear(color, depth, stencil)`: clears the current render target (or the drawing
+///| buffer) to the clear color and / or depth 1, inside the scissor box while the
+///| scissor test is on.
+pub fn WebGLRenderer::clear(self : WebGLRenderer, color~ : Bool = true, depth~ : Bool = true) -> Result[Unit, String] {
+  let (target, tw, th, pass) = self.current_target()?
+  let srgb_out = (if self.render_target is None { self.output_color_space } else { math::ColorSpace::LinearSRGB }).eq(.SRGB)
+  let (r0, g0, b0) = srgb3(self.clear_color, srgb_out)
+  let alpha = self.clear_alpha
+  let r = self.clear_buffers(target, tw, th, pass, (r0 * alpha, g0 * alpha, b0 * alpha, alpha), color, depth, self.scissor_box(tw, th))
+  self.flush_retired()
+  r
+}
+
+///| `clearColor()`.
+pub fn WebGLRenderer::clear_color_buffer(self : WebGLRenderer) -> Result[Unit, String] {
+  self.clear(color=true, depth=false)
+}
+
+///| `clearDepth()`.
+pub fn WebGLRenderer::clear_depth_buffer(self : WebGLRenderer) -> Result[Unit, String] {
+  self.clear(color=false, depth=true)
 }
 
 ///| `render(scene, camera)`.
@@ -1753,19 +1918,13 @@ fn WebGLRenderer::render_shadow_maps(
       Some(c) => c
       None => continue
     }
-    match (cs, scam.coordinate_system) {
-      (WebGPU, WebGL) | (WebGL, WebGPU) => {
-        scam.coordinate_system = cs
-        scam.update_projection_matrix()
-      }
-      _ => ()
-    }
     let w = shadow.map_width.max(1)
     let h = shadow.map_height.max(1)
     let entry = self.shadow_map_for(node.id, w, h)?
     shadow.update_matrices(node)
     let sview = scam.matrix_world_inverse
-    let sproj = scam.projection_matrix
+    // The backend's clip convention, computed locally: the light's camera is not changed.
+    let sproj = scam.projection_matrix_in(cs)
     let frustum = math::Frustum::from_projection_matrix(sproj.multiply(sview), coordinate_system=cs)
     let frame = shaders::pack_frame(shaders::FrameValues::{
       projection: FLIP_Y.multiply(sproj),
@@ -1990,52 +2149,25 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     None => return Err("render: not a camera")
   }
   let to_screen = self.render_target is None
-  let (target, tw, th, pass) = match self.render_target {
-    Some(rt) => {
-      let e = self.target_for(rt)?
-      (e.target, rt.width, rt.height, PassFormat::{ samples: e.samples, depth: e.depth, depth_only: false, hdr: e.hdr })
-    }
-    None =>
-    (
-      self.target,
-      self.target_w,
-      self.target_h,
-      PassFormat::{ samples: if self.antialias { 4 } else { 1 }, depth: true, depth_only: false, hdr: false },
-    )
-  }
-  // Viewport and scissor (screen only; a render target uses its whole area).
-  let (vx, vy, vw, vh) = match (to_screen, self.viewport) {
-    (true, Some(v)) => device_rect(v, self.pixel_ratio, th)
-    _ => (0, 0, tw, th)
-  }
+  let (target, tw, th, pass) = self.current_target()?
+  // Viewport and scissor of the drawing buffer or of the bound render target.
+  let (vx, vy, vw, vh) = self.viewport_box(tw, th)
   if vw <= 0 || vh <= 0 || vx < 0 || vy < 0 || vx + vw > tw || vy + vh > th {
     return Err("render: viewport \{vx},\{vy} \{vw}x\{vh} is not inside the \{tw}x\{th} drawing buffer")
   }
-  let scissor : Option[(Int, Int, Int, Int)] = if self.scissor_test && to_screen {
-    let box = match self.scissor {
-      Some(r) => device_rect(r, self.pixel_ratio, th)
-      None => (0, 0, tw, th)
-    }
-    Some(clip_rect(box, tw, th).unwrap_or((0, 0, 0, 0)))
-  } else {
-    None
-  }
+  let scissor = self.scissor_box(tw, th)
   // Clip depth convention of the backend.
   let metal = self.device.backend_name() == "metal"
   let cs : math::CoordinateSystem = if metal { .WebGPU } else { .WebGL }
-  match (cs, cam.coordinate_system) {
-    (WebGPU, WebGL) | (WebGL, WebGPU) => {
-      cam.coordinate_system = cs
-      cam.update_projection_matrix()
-    }
-    _ => ()
-  }
+  // The projection in the backend's clip convention, computed locally: rendering
+  // never changes the caller's camera (its matrices keep its own convention).
+  let projection = cam.projection_matrix_in(cs)
   scene.update_matrix_world()
   if camera.parent is None {
     camera.update_matrix_world()
   }
   let view = cam.matrix_world_inverse
-  let proj_screen = cam.projection_matrix.multiply(view)
+  let proj_screen = projection.multiply(view)
   let frustum = math::Frustum::from_projection_matrix(proj_screen, coordinate_system=cs)
   let scene_props = scene.scene_props()
   let override_material = match scene_props {
@@ -2085,7 +2217,7 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     None => (shaders::FogMode::NoFog, (0.0, 0.0, 0.0), 0.0, 0.0, 0.0)
   }
   let frame = shaders::pack_frame(shaders::FrameValues::{
-    projection: cam.projection_matrix,
+    projection,
     view,
     is_orthographic: match cam.kind {
       Orthographic => true
@@ -2120,7 +2252,7 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
   let nbuf : Array[Int] = [0]
   let glsl_frame = GlslFrame::{
     view,
-    projection: webgl_projection(cam.projection_matrix, metal),
+    projection: webgl_projection(projection, metal),
     camera_position: math::Vector3::from_matrix_position(camera.matrix_world),
     is_orthographic: match cam.kind {
       Orthographic => true
@@ -2349,22 +2481,27 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
       emit(item, m.side)?
     }
   }
-  // Background (WebGLBackground): clear color in the output color space.
-  let (bg, alpha) = match scene_props {
+  // Background (WebGLBackground): clear color in the output color space; a `Color`
+  // background clears even with `auto_clear = false` (`forceClear`), always through
+  // `autoClearColor` / `autoClearDepth`.
+  let (bg, alpha, force_clear) = match scene_props {
     Some(s) =>
     match s.background {
-      Some(c) => (c, 1.0)
-      None => (self.clear_color, self.clear_alpha)
+      Some(c) => (c, 1.0, true)
+      None => (self.clear_color, self.clear_alpha, false)
     }
-    None => (self.clear_color, self.clear_alpha)
+    None => (self.clear_color, self.clear_alpha, false)
   }
+  let clears = self.auto_clear || force_clear
+  let clear_color = clears && self.auto_clear_color
+  let clear_depth = clears && self.auto_clear_depth
   // `WebGLState.ColorBuffer.setClear(r, g, b, a, premultipliedAlpha)`: the context is
   // created with `premultipliedAlpha: true`, so the clear color is multiplied by alpha.
   let (r0, g0, b0) = srgb3(bg, srgb_out)
   let (r, gg, b) = (r0 * alpha, g0 * alpha, b0 * alpha)
   let pass_desc = gpu::RenderPassDesc::{
-    clear_color: Some((r.to_float(), gg.to_float(), b.to_float(), alpha.to_float())),
-    clear_depth: Some((1.0).to_float()),
+    clear_color: if clear_color { Some((r.to_float(), gg.to_float(), b.to_float(), alpha.to_float())) } else { None },
+    clear_depth: if clear_depth { Some((1.0).to_float()) } else { None },
     viewport_x: vx,
     viewport_y: vy,
     viewport_w: vw,
@@ -2376,15 +2513,10 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
       Ok(_) => Ok(())
       Err(e) => Err("render pass: " + e.message())
     }
-    Some(box) => {
+    Some(_) => {
       // The clear honours the scissor box: clear it with a quad over the whole target,
       // then draw with the viewport, keeping what lies outside the box.
-      let clear = self.clear_draw((r, gg, b), alpha, pass, box)?
-      let full = gpu::RenderPassDesc::{ clear_color: None, clear_depth: None, viewport_x: 0, viewport_y: 0, viewport_w: tw, viewport_h: th }
-      match self.device.render_pass(target, full, [clear]) {
-        Ok(_) => ()
-        Err(e) => return Err("clear pass: " + e.message())
-      }
+      self.clear_buffers(target, tw, th, pass, (r, gg, b, alpha), clear_color, clear_depth, scissor)?
       match self.device.render_pass_instanced(target, gpu::RenderPassDesc::{ ..pass_desc, clear_color: None, clear_depth: None }, draws) {
         Ok(_) => Ok(())
         Err(e) => Err("render pass: " + e.message())

@@ -556,21 +556,20 @@ pub fn RoundedBoxGeometry::new(
   if total == 1 {
     return g
   }
-  // toNonIndexed(): float32 values copied per index.
-  let (src_pos, src_uv, index) = match (g.get_attribute("position"), g.get_attribute("uv"), g.get_index()) {
-    (Some(p), Some(u), Some(i)) => (p, u, i)
+  if g.get_index() is None {
+    return g
+  }
+  // toNonIndexed().
+  let flat = g.to_non_indexed()
+  let (src_pos, src_uv) = match (flat.get_attribute("position"), flat.get_attribute("uv")) {
+    (Some(p), Some(u)) => (p, u)
     _ => return g
   }
-  let n = index.count()
   let positions : Array[Double] = []
-  let src_uvs : Array[Double] = []
-  for i in 0..n {
-    let k = index.get_index(i)
+  for k in 0..src_pos.count() {
     for c in 0..3 {
       positions.push(src_pos.get(k, c))
     }
-    src_uvs.push(src_uv.get(k, 0))
-    src_uvs.push(src_uv.get(k, 1))
   }
   let box = math::Vector3::new(width, height, depth).divide_scalar(2.0).add_scalar(-r)
   let out_pos : Array[Double] = []
@@ -620,7 +619,7 @@ pub fn RoundedBoxGeometry::new(
         let d = math::Vector3::new(0.0, 0.0, -1.0)
         (rounded_uv(d, normal, 0, 1, r, width), 1.0 - rounded_uv(d, normal, 1, 0, r, height))
       }
-      _ => (src_uvs[i / 3 * 2], src_uvs[i / 3 * 2 + 1])
+      _ => (src_uv.get(i / 3, 0), src_uv.get(i / 3, 1))
     }
     out_uv.push(u)
     out_uv.push(v)

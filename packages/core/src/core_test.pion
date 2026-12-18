@@ -307,3 +307,220 @@ test "index width and geometry version" {
     panic("attribute ids")
   }
 }
+
+fn star_geometry() -> BufferGeometry {
+  let g = tri_geometry([1.1, 0.0, 0.0, -0.9, 0.0, 0.0, 0.0, 1.3, 0.0, 0.0, -0.7, 0.0, 0.0, 0.0, 1.2, 0.0, 0.0, -0.8])
+  g.set_index([0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0, 4, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3, 5])
+  g
+}
+
+fn exact(a : BufferAttribute, want : Array[Double], what : String) -> Unit {
+  if a.length() != want.length() {
+    panic("\{what}: \{a.length()} values, want \{want.length()}")
+  }
+  for j, w in want {
+    let got = a.get(j / a.item_size, j % a.item_size)
+    if got != w {
+      panic("\{what}[\{j}]: got \{got}, want \{w}")
+    }
+  }
+}
+
+test "to_non_indexed + compute_vertex_normals gives r187's hard-edged star bit for bit" {
+  let g = star_geometry()
+  let flat = g.to_non_indexed()
+  if flat.get_index() is Some(_) || flat.vertex_count() != 24 || g.get_index() is None {
+    panic("to_non_indexed: index kept or source changed")
+  }
+  flat.compute_vertex_normals()
+  // three@0.187.0: `geometry.toNonIndexed()` then `computeVertexNormals()`.
+  let pos : Array[Double] = [
+    1.100000023841858, 0.0, 0.0, 0.0, 1.2999999523162842, 0.0, 0.0, 0.0, 1.2000000476837158, 0.0, 1.2999999523162842,
+    0.0, -0.8999999761581421, 0.0, 0.0, 0.0, 0.0, 1.2000000476837158, -0.8999999761581421, 0.0, 0.0, 0.0, -0.699999988079071,
+    0.0, 0.0, 0.0, 1.2000000476837158, 0.0, -0.699999988079071, 0.0, 1.100000023841858, 0.0, 0.0, 0.0, 0.0, 1.2000000476837158,
+    0.0, 1.2999999523162842, 0.0, 1.100000023841858, 0.0, 0.0, 0.0, 0.0, -0.800000011920929, -0.8999999761581421, 0.0, 0.0,
+    0.0, 1.2999999523162842, 0.0, 0.0, 0.0, -0.800000011920929, 0.0, -0.699999988079071, 0.0, -0.8999999761581421, 0.0, 0.0,
+    0.0, 0.0, -0.800000011920929, 1.100000023841858, 0.0, 0.0, 0.0, -0.699999988079071, 0.0, 0.0, 0.0, -0.800000011920929,
+  ]
+  let face : Array[Array[Double]] = [
+    [0.625457763671875, 0.5292335152626038, 0.5733362436294556],
+    [-0.6998330950737, 0.48449984192848206, 0.5248748064041138],
+    [-0.5576627254486084, -0.7169949412345886, 0.4182470142841339],
+    [0.4817017614841461, -0.7569599151611328, 0.44155991077423096],
+    [0.5265637040138245, 0.4455539584159851, -0.7240250706672668],
+    [-0.6035810112953186, 0.41786375641822815, -0.6790286302566528],
+    [-0.505160927772522, -0.649492621421814, -0.568306028842926],
+    [0.4319337010383606, -0.6787529587745667, -0.5939087867736816],
+  ]
+  let nrm : Array[Double] = []
+  for f in face {
+    for _v in 0..3 {
+      for c in f {
+        nrm.push(c)
+      }
+    }
+  }
+  match (flat.get_attribute("position"), flat.get_attribute("normal")) {
+    (Some(p), Some(n)) => {
+      exact(p, pos, "position")
+      exact(n, nrm, "normal")
+    }
+    _ => panic("attributes missing")
+  }
+  // The indexed star shares its vertices: smooth normals along the axes instead.
+  g.compute_vertex_normals()
+  match g.get_attribute("normal") {
+    Some(n) => if (n.get_x(0) - 1.0).abs() > 1.0e-6 || (n.get_y(2) - 1.0).abs() > 1.0e-6 { panic("smooth normals") }
+    None => panic("no smooth normals")
+  }
+}
+
+test "to_non_indexed keeps every attribute type, groups and draw range; stray indices read zeros" {
+  let g = star_geometry()
+  let uv : Array[Double] = []
+  let weight : Array[Int] = []
+  let rgba : Array[Double] = []
+  for i in 0..6 {
+    uv.push(i.to_double() * 0.25)
+    uv.push(1.0 - i.to_double() * 0.125)
+    weight.push(i * 1000 + 7)
+    for k in 0..4 {
+      rgba.push((i * 4 + k).to_double() / 32.0)
+    }
+  }
+  g.set_attribute("uv", BufferAttribute::float32(uv, 2))
+  let w = BufferAttribute::uint16(weight, 1)
+  w.normalized = true
+  g.set_attribute("weight", w)
+  g.set_attribute("color", BufferAttribute::float32(rgba, 4))
+  g.set_attribute("ids", BufferAttribute::uint32([70000, 70001, 70002, 70003, 70004, 70005], 1))
+  g.add_group(0, 12, material_index=0)
+  g.add_group(12, 12, material_index=1)
+  g.set_draw_range(3, 18)
+  let flat = g.to_non_indexed()
+  let idx = [0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0, 4, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3, 5]
+  match (flat.get_attribute("uv"), flat.get_attribute("weight"), flat.get_attribute("color"), flat.get_attribute("ids")) {
+    (Some(u), Some(wt), Some(c), Some(ids)) => {
+      if u.item_size != 2 || c.item_size != 4 || !wt.normalized || u.count() != 24 || c.count() != 24 {
+        panic("item sizes / normalized")
+      }
+      match (wt.array, ids.array) {
+        (Uint16(_), Uint32(_)) => ()
+        _ => panic("storage type changed")
+      }
+      for i, v in idx {
+        if u.get(i, 0) != uv[v * 2] || u.get(i, 1) != uv[v * 2 + 1] || wt.get_index(i) != weight[v] || ids.get_index(i) != 70000 + v {
+          panic("vertex \{i}")
+        }
+        for k in 0..4 {
+          if c.get(i, k) != rgba[v * 4 + k].to_float().to_double() {
+            panic("color \{i}.\{k}")
+          }
+        }
+      }
+    }
+    _ => panic("custom attributes lost")
+  }
+  if flat.groups.length() != 2 || flat.groups[1].start != 12 || flat.groups[1].material_index != 1 {
+    panic("groups")
+  }
+  if flat.draw_start != 3 || flat.draw_count != 18 {
+    panic("draw range")
+  }
+  // Index entries past the attribute (or negative) read zeros; nothing panics.
+  let bad = tri_geometry([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
+  bad.set_index_attribute(Some(BufferAttribute::uint32([0, 99, 2, -1, 1, 70000], 1)))
+  let bf = bad.to_non_indexed()
+  match bf.get_attribute("position") {
+    Some(p) => exact(p, [1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 7.0, 8.0, 9.0, 0.0, 0.0, 0.0, 4.0, 5.0, 6.0, 0.0, 0.0, 0.0], "stray indices")
+    None => panic("stray: no position")
+  }
+  // Already non-indexed: a copy with its own storage.
+  let plain = tri_geometry([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+  let copy = plain.to_non_indexed()
+  match (plain.get_attribute("position"), copy.get_attribute("position")) {
+    (Some(a), Some(b)) => {
+      b.set(1, 0, 5.0)
+      if a.get(1, 0) != 1.0 || a.id == b.id || copy.id == plain.id {
+        panic("non-indexed copy shares storage")
+      }
+    }
+    _ => panic("copy lost position")
+  }
+}
+
+test "attributes with item_size <= 0 have no items instead of dividing by zero" {
+  let a = BufferAttribute::float32([1.0], 0)
+  let b = BufferAttribute::float32([1.0, 2.0], -3)
+  if a.count() != 0 || b.count() != 0 {
+    panic("count \{a.count()} \{b.count()}")
+  }
+  let g = BufferGeometry::new()
+  g.set_attribute("position", a)
+  g.set_index([0, 0, 0])
+  g.compute_vertex_normals()
+  g.compute_bounding_sphere()
+  let flat = g.to_non_indexed()
+  if flat.vertex_count() != 0 {
+    panic("vertex count")
+  }
+}
+
+test "Camera::project / unproject match three r187 and round-trip" {
+  let pc = PerspectiveCamera::new(fov=50.0, aspect=1.5, near=0.1, far=100.0)
+  pc.set_position(2.0, 2.0, 3.0)
+  pc.look_at(math::Vector3::zero())
+  pc.update_matrix_world()
+  let oc = OrthographicCamera::new(left=-2.0, right=2.0, top=1.5, bottom=-1.5, near=0.1, far=50.0)
+  oc.set_position(1.0, 1.0, 5.0)
+  oc.look_at(math::Vector3::zero())
+  oc.update_matrix_world()
+  // three@0.187.0: `new Vector3(0.3, -0.2, 0.5).project(camera)` and
+  // `new Vector3(0.25, -0.5, 0.3).unproject(camera)`.
+  let cases : Array[(Object3D, Array[Double], Array[Double])] = [
+    (pc, [-0.010685566384915683, -0.2643463132473367, 0.9480512456820526], [1.9210494878267164, 1.803519646656177, 2.7916717557159383]),
+    (oc, [0.09805806756909208, -0.2012936949590392, -0.8158003130497412], [-4.742766405662417, -5.99734374155548, -26.26334178510848]),
+  ]
+  let close = fn(a : Double, b : Double, what : String) {
+    if a.is_nan() || (a - b).abs() > 1.0e-9 * (1.0).max(b.abs()) {
+      panic("\{what}: got \{a}, want \{b}")
+    }
+  }
+  for c in cases {
+    let (node, pw, uw) = c
+    let cam = match node.camera() {
+      Some(x) => x
+      None => panic("not a camera")
+    }
+    let p = cam.project(math::Vector3::new(0.3, -0.2, 0.5))
+    close(p.x, pw[0], "project x")
+    close(p.y, pw[1], "project y")
+    close(p.z, pw[2], "project z")
+    let u = unproject(math::Vector3::new(0.25, -0.5, 0.3), node)
+    close(u.x, uw[0], "unproject x")
+    close(u.y, uw[1], "unproject y")
+    close(u.z, uw[2], "unproject z")
+    // Round trips, both ways.
+    for v in [math::Vector3::new(0.3, -0.2, 0.5), math::Vector3::new(-1.0, 0.7, -0.4), math::Vector3::new(0.0, 0.0, 0.0)] {
+      let back = cam.unproject(project(v, node))
+      if back.distance_to(v) >= 1.0e-5 {
+        panic("world round trip \{back.distance_to(v)}")
+      }
+    }
+    let ndc = math::Vector3::new(0.4, -0.6, 0.2)
+    if cam.project(cam.unproject(ndc)).distance_to(ndc) >= 1.0e-5 {
+      panic("ndc round trip")
+    }
+    // A point straight ahead (camera position + world direction) lands on the
+    // screen center.
+    let ahead = project(node.world_position().add(node.world_direction().multiply_scalar(2.0)), node)
+    if ahead.x.abs() >= 1.0e-5 || ahead.y.abs() >= 1.0e-5 || ahead.z <= -1.0 || ahead.z >= 1.0 {
+      panic("world direction projects to \{ahead.x}, \{ahead.y}, \{ahead.z}")
+    }
+  }
+  // Not a camera: unchanged.
+  let v = math::Vector3::new(1.0, 2.0, 3.0)
+  if project(v, Object3D::new()).distance_to(v) != 0.0 {
+    panic("non-camera project")
+  }
+}

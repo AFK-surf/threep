@@ -87,3 +87,37 @@ test "NaN poisoning through the facade: zero scale, zero-distance light, roughne
   }
   r.dispose()
 }
+
+test "facade: shared uniforms, project / unproject, to_non_indexed, auto_clear" {
+  let cell = threep::Uniform::new(threep::UniformValue::Float(0.5))
+  let base : Map[String, threep::Uniform] = Map::new()
+  base.set("uTime", cell)
+  let m = threep::ShaderMaterial::new(uniforms=threep::share_uniforms(base, []))
+  cell.set(threep::UniformValue::Float(2.0))
+  match m.get_uniform("uTime") {
+    Some(Float(t)) => if t != 2.0 { panic("shared value \{t}") }
+    _ => panic("uniform missing")
+  }
+  let camera = threep::PerspectiveCamera::new(fov=60.0, aspect=1.0, near=0.1, far=50.0)
+  camera.set_position(0.0, 0.0, 4.0)
+  camera.update_matrix_world()
+  let v = threep::Vector3::new(0.5, -0.25, 1.0)
+  let back = threep::unproject(threep::project(v, camera), camera)
+  if back.distance_to(v) >= 1.0e-5 {
+    panic("round trip \{back.distance_to(v)}")
+  }
+  let flat = threep::BoxGeometry::new().to_non_indexed()
+  if flat.get_index() is Some(_) || flat.vertex_count() != 36 {
+    panic("to_non_indexed \{flat.vertex_count()}")
+  }
+  let r = match threep::WebGLRenderer::new(8, 8) {
+    Ok(r) => r
+    Err(e) => panic("no renderer: \{e}")
+  }
+  r.auto_clear = false
+  match r.clear(color=true, depth=true) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  r.dispose()
+}

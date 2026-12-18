@@ -457,7 +457,7 @@ fn WebGLRenderer::validate_glsl_inputs(
     if (field).internal {
       continue
     }
-    match src.uniforms.get(field.name) {
+    match src.uniform_value(field.name) {
       Some(v) =>
       match uniform_fits(field.ty, field.array_size, v) {
         Ok(_) => ()
@@ -467,7 +467,7 @@ fn WebGLRenderer::validate_glsl_inputs(
     }
   }
   for s in p.samplers {
-    match src.uniforms.get(s.name) {
+    match src.uniform_value(s.name) {
       Some(Texture(Some(t))) =>
       if t.is_depth_texture {
         // A DepthTexture samples the depth buffer of the target it is set on.
@@ -492,6 +492,11 @@ fn WebGLRenderer::validate_glsl_inputs(
   let mut streams = 1
   for a in p.attributes {
     if builtin_attribute(a.name, false) is Some(_) {
+      // A missing built-in attribute reads the GL default; one given with no
+      // components is an error, not zeros.
+      if g.get_attribute(a.name) is Some(ga) && ga.item_size <= 0 {
+        return Err("ShaderMaterial: attribute \{a.name} has item size \{ga.item_size}")
+      }
       continue
     }
     if a.name == "instanceMatrix" || a.name == "instanceColor" {
@@ -507,6 +512,9 @@ fn WebGLRenderer::validate_glsl_inputs(
     }
     match g.get_attribute(a.name) {
       Some(ga) => {
+        if ga.item_size <= 0 {
+          return Err("ShaderMaterial: attribute \{a.name} has item size \{ga.item_size}")
+        }
         if a.slot_count > 1 || ga.item_size > 4 {
           return Err("ShaderMaterial: matrix attribute \{a.name} is not supported")
         }
@@ -680,7 +688,7 @@ fn WebGLRenderer::shader_material_draw(
   let texs : Array[(Int, Int, gpu::Texture, gpu::Sampler)] = []
   let mut flip_mask = 0
   for s in p.samplers {
-    let tex = match src.uniforms.get(s.name) {
+    let tex = match src.uniform_value(s.name) {
       Some(Texture(Some(t))) => t
       _ => return Err("ShaderMaterial: sampler \{s.name} has no texture")
     }
@@ -721,7 +729,7 @@ fn WebGLRenderer::shader_material_draw(
       }
       None => ()
     }
-    match src.uniforms.get(field.name) {
+    match src.uniform_value(field.name) {
       Some(v) => w.value(field, v)
       None =>
       match field.name {
