@@ -1,0 +1,232 @@
+import "threep_math" as math
+import "threep_core" as core
+import "threep_textures" as textures
+import "threep_materials" as materials
+
+fn white_1x1_texture() -> textures::Texture {
+  let b = Bytes::new(4)
+  for i in 0..4 {
+    b[i] = (0xFF).to_byte()
+  }
+  textures::DataTexture::new(b, 1, 1)
+}
+
+fn expect_mat(opt : Option[materials::Material], name : String) -> materials::Material {
+  match opt {
+    Some(m) => m
+    None => panic("missing material: " + name)
+  }
+}
+
+fn expect_attr(g : core::BufferGeometry, name : String) -> core::BufferAttribute {
+  match g.get_attribute(name) {
+    Some(a) => a
+    None => panic("missing attribute: " + name)
+  }
+}
+
+test "MTLLoader parses Kd/Ks/Ke in sRGB, Ns, d/Tr, and texture maps" {
+  let mtl =
+  #|newmtl gloss
+  #|Kd 0.5 0.25 0.75
+  #|Ks 0.8 0.8 0.8
+  #|Ke 0.2 0.1 0.0
+  #|Ns 64
+  #|d 0.75
+  #|map_Kd -s 2 3 -o 0.25 0.5 albedo.png
+  #|map_Ks spec.png
+  #|map_Ke glow.png
+  #|map_Bump -bm 2.5 bump.png
+  #|
+  #|newmtl ghost
+  #|Kd 1 1 1
+  #|Tr 0.4
+  let tex_map : Map[String, textures::Texture] = Map::new()
+  tex_map.set("albedo.png", white_1x1_texture())
+  tex_map.set("spec.png", white_1x1_texture())
+  tex_map.set("glow.png", white_1x1_texture())
+  tex_map.set("bump.png", white_1x1_texture())
+  let creator = match MTLLoader::new().set_textures(tex_map).parse(mtl) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  creator.preload()
+  let arr = creator.get_as_array()
+  if arr.length() != 2 {
+    panic("expected 2 materials, got \{arr.length()}")
+  }
+  let gloss = expect_mat(creator.create("gloss"), "gloss")
+  if !(gloss.kind is Phong) {
+    panic("expected MeshPhongMaterial")
+  }
+  near(gloss.color.r, math::srgb_to_linear(0.5), 1.0e-6, "Kd.r linear")
+  near(gloss.color.g, math::srgb_to_linear(0.25), 1.0e-6, "Kd.g linear")
+  near(gloss.color.b, math::srgb_to_linear(0.75), 1.0e-6, "Kd.b linear")
+  near(gloss.specular.r, math::srgb_to_linear(0.8), 1.0e-6, "Ks.r linear")
+  near(gloss.emissive.r, math::srgb_to_linear(0.2), 1.0e-6, "Ke.r linear")
+  near(gloss.shininess, 64.0, 1.0e-6, "Ns")
+  near(gloss.opacity, 0.75, 1.0e-6, "d opacity")
+  if !gloss.transparent {
+    panic("expected transparent for d < 1")
+  }
+  match gloss.map {
+    Some(t) => {
+      if !(t.color_space is SRGB) {
+        panic("map_Kd should be SRGB")
+      }
+      near(t.repeat.x, 2.0, 1.0e-6, "repeat.x")
+      near(t.repeat.y, 3.0, 1.0e-6, "repeat.y")
+      near(t.offset.x, 0.25, 1.0e-6, "offset.x")
+      near(t.offset.y, 0.5, 1.0e-6, "offset.y")
+    }
+    None => panic("expected map_Kd")
+  }
+  if gloss.specular_map is None {
+    panic("expected map_Ks")
+  }
+  if gloss.emissive_map is None {
+    panic("expected map_Ke")
+  }
+  if gloss.bump_map is None {
+    panic("expected map_Bump")
+  }
+  near(gloss.bump_scale, 2.5, 1.0e-6, "bump_scale")
+  let ghost = expect_mat(creator.create("ghost"), "ghost")
+  near(ghost.opacity, 0.6, 1.0e-6, "Tr opacity")
+  if !ghost.transparent {
+    panic("expected transparent for Tr > 0")
+  }
+  if creator.create("missing") is Some(_) {
+    panic("unknown material should return None")
+  }
+}
+
+test "MTLLoader parse_bytes and MaterialOptions" {
+  let mtl =
+  #|newmtl norm
+  #|Kd 255 128 0
+  #|Ks 0 0 0
+  let opts = MaterialOptions::new(side=.DoubleSide, normalize_rgb=true, ignore_zero_rgbs=true)
+  let creator = match MTLLoader::new().set_material_options(opts).parse_bytes(mtl.to_bytes()) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  let m = expect_mat(creator.create("norm"), "norm")
+  if !(m.side is DoubleSide) {
+    panic("expected DoubleSide")
+  }
+  near(m.color.r, 1.0, 1.0e-6, "normalized Kd.r")
+  near(m.color.g, math::srgb_to_linear(128.0 / 255.0), 1.0e-6, "normalized Kd.g")
+  // Ks 0 0 0 was ignored, keeping MeshPhongMaterial default 0x111111.
+  let def_spec = math::Color::from_hex(0x111111)
+  near(m.specular.r, def_spec.r, 1.0e-6, "ignored zero Ks keeps default")
+}
+
+test "OBJLoader builds multi-material meshes, computes missing normals, and preserves polylines" {
+  let mtl =
+  #|newmtl red
+  #|Kd 0.9 0.1 0.1
+  #|Ns 80
+  #|newmtl wire
+  #|Kd 0.1 0.8 0.9
+  let obj =
+  #|o quad_obj
+  #|v 0 0 0
+  #|v 1 0 0
+  #|v 1 1 0
+  #|v 0 1 0
+  #|vt 0 0
+  #|vt 1 0
+  #|vt 1 1
+  #|vt 0 1
+  #|usemtl red
+  #|f 1/1 2/2 3/3 4/4
+  #|o line_obj
+  #|usemtl wire
+  #|l 1 2 3
+  let mats = match MTLLoader::new().parse(mtl) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  let root = match OBJLoader::new().set_materials(mats).parse(obj) {
+    Ok(g) => g
+    Err(e) => panic(e)
+  }
+  if root.children.length() != 2 {
+    panic("expected 2 children (mesh + line segments), got \{root.children.length()}")
+  }
+  let mesh = root.children[0]
+  if mesh.name != "quad_obj" {
+    panic("expected mesh name quad_obj, got \{mesh.name}")
+  }
+  match mesh.kind {
+    Mesh(d) => {
+      // Quad fan-triangulated into 2 triangles = 6 vertices.
+      if d.geometry.vertex_count() != 6 {
+        panic("expected 6 vertices, got \{d.geometry.vertex_count()}")
+      }
+      let norm = expect_attr(d.geometry, "normal")
+      near(norm.get_z(0), 1.0, 1.0e-5, "computed face normal +Z")
+      if !d.geometry.has_attribute("uv") {
+        panic("expected uv attribute")
+      }
+      near(d.material.shininess, 80.0, 1.0e-6, "attached MTL shininess")
+    }
+    _ => panic("expected Mesh")
+  }
+  let lines = root.children[1]
+  match lines.kind {
+    Line(d, mode) => {
+      if !(mode is Segments) {
+        panic("expected LineSegments")
+      }
+      // Polyline of 3 vertices -> 2 segments -> 4 vertices.
+      if d.geometry.vertex_count() != 4 {
+        panic("expected 4 line vertices, got \{d.geometry.vertex_count()}")
+      }
+      near(d.material.color.b, math::srgb_to_linear(0.9), 1.0e-6, "line material color from MTL")
+    }
+    _ => panic("expected LineSegments")
+  }
+}
+
+test "OBJLoader default white MeshPhongMaterial, vertex colors, and degenerate triangle produces no NaN" {
+  let obj =
+  #|v 0 0 0 1 0.5 0
+  #|v 0 0 0 0 1 0
+  #|v 0 0 0 0 0 1
+  #|f 1 2 3
+  let root = match OBJLoader::new().parse_bytes(obj.to_bytes()) {
+    Ok(g) => g
+    Err(e) => panic(e)
+  }
+  let mesh = root.children[0]
+  let d = match mesh.drawable() {
+    Some(x) => x
+    None => panic("expected drawable")
+  }
+  if !(d.material.kind is Phong) {
+    panic("default OBJ material must be MeshPhongMaterial")
+  }
+  if !d.material.vertex_colors {
+    panic("vertex_colors should be enabled")
+  }
+  near(d.material.color.r, 1.0, 1.0e-6, "default white color")
+  let col = expect_attr(d.geometry, "color")
+  near(col.get_y(0), math::srgb_to_linear(0.5), 1.0e-5, "vertex color sRGB->linear")
+  let norm = expect_attr(d.geometry, "normal")
+  for i in 0..norm.count() {
+    if !norm.get_x(i).is_finite() || !norm.get_y(i).is_finite() || !norm.get_z(i).is_finite() {
+      panic("NaN/Inf normal on degenerate triangle")
+    }
+  }
+}
+
+test "OBJLoader and MTLLoader return Err on malformed input" {
+  if OBJLoader::new().parse("f 99 100 101") is Ok(_) {
+    panic("out-of-range face index should fail")
+  }
+  if MTLLoader::new().parse("Kd 1 0 0") is Ok(_) {
+    panic("property outside newmtl should fail")
+  }
+}

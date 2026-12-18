@@ -11,18 +11,24 @@ import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { MTLLoader } from 'three/examples/jsm/loaders/MTLLoader.js';
+import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
+import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 
 export const SIZE = 512;
 
-// Khronos glTF 2.0 sample assets (scenes/assets, see THIRD_PARTY_NOTICES.md), parsed
-// once by `prepare()` before any scene renders (GLTFLoader decodes images
-// asynchronously).
+// Khronos glTF 2.0 sample assets and OBJ/MTL/STL oracle assets (scenes/assets),
+// parsed once by `prepare()` before any scene renders.
 const GLB = {};
+const ASSETS = {};
 export async function prepare() {
 	for (const name of ['BoxTextured', 'RiggedSimple']) {
 		const bytes = await (await fetch(`/scenes/assets/${name}.glb`)).arrayBuffer();
 		GLB[name] = await new GLTFLoader().parseAsync(bytes, '');
 	}
+	ASSETS.podiumMtl = await (await fetch('/scenes/assets/podium.mtl')).text();
+	ASSETS.podiumObj = await (await fetch('/scenes/assets/podium.obj')).text();
+	ASSETS.bracketStl = await (await fetch('/scenes/assets/bracket.stl')).arrayBuffer();
 }
 
 function camera(fov, x, y, z, tx = 0, ty = 0, tz = 0) {
@@ -900,6 +906,39 @@ const scenes = {
 		scene.add(dir);
 		scene.add(new THREE.HemisphereLight(0xffffff, 0x404040, 0.6));
 		return { scene, camera: camera(40, 6, 2, 14), clear: 0x22252a, toneMapping: THREE.NoToneMapping };
+	},
+
+	// Wavefront OBJ + MTL: multi-material podium + gold collar (quads, computed
+	// normals) + emerald octahedron gem (explicit normals and UVs) loaded through
+	// MTLLoader + OBJLoader from the exact same bytes as ThreeP.
+	'19_obj_mtl': () => {
+		const scene = new THREE.Scene();
+		const materials = new MTLLoader().parse(ASSETS.podiumMtl, '');
+		materials.preload();
+		const group = new OBJLoader().setMaterials(materials).parse(ASSETS.podiumObj);
+		group.rotation.set(0.18, 0.55, 0.0);
+		scene.add(group);
+		const dir = new THREE.DirectionalLight(0xffffff, 2.2);
+		dir.position.set(2.5, 4.0, 3.5);
+		scene.add(dir);
+		scene.add(new THREE.HemisphereLight(0xd8e8ff, 0x382820, 0.7));
+		return { scene, camera: camera(40, 0, 0.45, 4.2), clear: 0x181c24, toneMapping: THREE.NoToneMapping };
+	},
+
+	// Binary STL (with a "solid " 80-byte header) loaded through STLLoader from the
+	// exact same bytes as ThreeP, shaded with MeshStandardMaterial.
+	'20_stl_binary': () => {
+		const scene = new THREE.Scene();
+		const geom = new STLLoader().parse(ASSETS.bracketStl);
+		const mat = new THREE.MeshStandardMaterial({ color: 0x5c8fd6, metalness: 0.45, roughness: 0.32 });
+		const mesh = new THREE.Mesh(geom, mat);
+		mesh.rotation.set(0.55, 0.42, 0.15);
+		scene.add(mesh);
+		const dir = new THREE.DirectionalLight(0xffffff, 2.4);
+		dir.position.set(2.2, 3.8, 3.0);
+		scene.add(dir);
+		scene.add(new THREE.HemisphereLight(0xe4eeff, 0x26242c, 0.75));
+		return { scene, camera: camera(40, 0, 0.25, 3.8), clear: 0x161a20, toneMapping: THREE.NoToneMapping };
 	},
 };
 

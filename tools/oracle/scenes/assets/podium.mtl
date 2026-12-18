@@ -1,0 +1,16 @@
+# ThreeP oracle asset: multi-material OBJ+MTL test
+newmtl pedestal
+Kd 0.85 0.35 0.22
+Ks 0.45 0.45 0.45
+Ns 48.0
+
+newmtl gem
+Kd 0.14 0.72 0.56
+Ks 0.90 0.90 0.90
+Ke 0.04 0.14 0.12
+Ns 120.0
+
+newmtl gold_collar
+Kd 0.92 0.74 0.25
+Ks 0.95 0.88 0.55
+Ns 96.0

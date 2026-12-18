@@ -190,6 +190,11 @@ pub use animation::sanitize_node_name
 
 pub use loaders::GLTFLoader
 pub use loaders::GltfResult
+pub use loaders::MTLLoader
+pub use loaders::MaterialCreator
+pub use loaders::MaterialOptions
+pub use loaders::OBJLoader
+pub use loaders::STLLoader
 
 pub use controls::Spherical
 pub use controls::MouseAction

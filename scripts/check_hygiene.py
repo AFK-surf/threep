@@ -27,6 +27,7 @@ NATIVE_EXT = (".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".m", ".mm", ".swift")
 BINARY_ALLOWED = (
     ("tools/oracle/ref/", ".png"),
     ("tools/oracle/scenes/assets/", ".glb"),
+    ("tools/oracle/scenes/assets/", ".stl"),
 )
 MAX_BINARY = 1 << 20
 

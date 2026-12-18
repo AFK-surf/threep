@@ -1,0 +1,248 @@
+///| `MTLLoader` (Three.js r187 `examples/jsm/loaders/MTLLoader.js`): builds
+///| `MeshPhongMaterial` instances from Wavefront `.mtl` libraries parsed by
+///| `pion-packages` `obj`.
+///|
+///| Color channels (`Kd`, `Ks`, `Ke`) follow r187 `MTLLoader.createMaterial_`:
+///| values in the MTL file are interpreted as sRGB and converted to the Linear-sRGB
+///| working color space (`Color::from_rgb(..., color_space=.SRGB)`).
+
+import "threep_math" as math
+import "threep_textures" as textures
+import "threep_materials" as materials
+import "obj"
+
+///| Material creation options (`MTLLoader.setMaterialOptions`).
+pub struct MaterialOptions {
+  side : materials::Side
+  wrap : textures::Wrapping
+  normalize_rgb : Bool
+  ignore_zero_rgbs : Bool
+}
+
+///| Default options matching Three.js r187 (`FrontSide`, `RepeatWrapping`,
+///| `normalizeRGB = false`, `ignoreZeroRGBs = false`).
+pub fn MaterialOptions::default() -> MaterialOptions {
+  MaterialOptions::{ side: .FrontSide, wrap: .Repeat, normalize_rgb: false, ignore_zero_rgbs: false }
+}
+
+///| Construct `MaterialOptions` with optional overrides.
+pub fn MaterialOptions::new(
+  side~ : materials::Side = .FrontSide,
+  wrap~ : textures::Wrapping = .Repeat,
+  normalize_rgb~ : Bool = false,
+  ignore_zero_rgbs~ : Bool = false,
+) -> MaterialOptions {
+  MaterialOptions::{ side, wrap, normalize_rgb, ignore_zero_rgbs }
+}
+
+///| `new MTLLoader()`. Reading files is the caller's job (`World`-free library).
+pub struct MTLLoader {
+  mut options : MaterialOptions
+  mut textures : Map[String, textures::Texture]
+}
+
+///|
+pub fn MTLLoader::new() -> MTLLoader {
+  MTLLoader::{ options: MaterialOptions::default(), textures: Map::new() }
+}
+
+///| `loader.setMaterialOptions(options)`.
+pub fn MTLLoader::set_material_options(self : MTLLoader, options : MaterialOptions) -> MTLLoader {
+  self.options = options
+  self
+}
+
+///| Register pre-decoded textures keyed by the path written in the `.mtl` file
+///| (for `map_Kd`, `map_Ks`, `map_Ke`, `map_Bump`, `norm`, `map_d`).
+pub fn MTLLoader::set_textures(self : MTLLoader, textures : Map[String, textures::Texture]) -> MTLLoader {
+  self.textures = textures
+  self
+}
+
+///| `loader.parse(text)`: parse an MTL text string via `obj::parse_mtl`.
+pub fn MTLLoader::parse(
+  self : MTLLoader,
+  text : String,
+  textures? : Map[String, textures::Texture],
+) -> Result[MaterialCreator, String] {
+  let library = match obj::parse_mtl(text) {
+    Ok(lib) => lib
+    Err(e) => return Err("MTLLoader: " + e.to_string())
+  }
+  let tex_map = textures.unwrap_or(self.textures)
+  Ok(MaterialCreator::new(library, self.options, tex_map))
+}
+
+///| Parse an MTL byte buffer via `obj::parse_mtl_bytes`.
+pub fn MTLLoader::parse_bytes(
+  self : MTLLoader,
+  bytes : Bytes,
+  textures? : Map[String, textures::Texture],
+) -> Result[MaterialCreator, String] {
+  let library = match obj::parse_mtl_bytes(bytes) {
+    Ok(lib) => lib
+    Err(e) => return Err("MTLLoader: " + e.to_string())
+  }
+  let tex_map = textures.unwrap_or(self.textures)
+  Ok(MaterialCreator::new(library, self.options, tex_map))
+}
+
+///| `MTLLoader.MaterialCreator`: lazily builds and caches `MeshPhongMaterial`
+///| instances by material name.
+pub struct MaterialCreator {
+  library : obj::MtlLibrary
+  options : MaterialOptions
+  textures : Map[String, textures::Texture]
+  materials : Map[String, materials::Material]
+}
+
+fn MaterialCreator::new(
+  library : obj::MtlLibrary,
+  options : MaterialOptions,
+  textures : Map[String, textures::Texture],
+) -> MaterialCreator {
+  MaterialCreator::{ library, options, textures, materials: Map::new() }
+}
+
+///| `materialCreator.preload()`: instantiate every material declared in the library.
+pub fn MaterialCreator::preload(self : MaterialCreator) -> Unit {
+  for mat in self.library.materials {
+    ignore(self.create(mat.name))
+  }
+}
+
+///| `materialCreator.getAsArray()`: return all materials in declaration order.
+pub fn MaterialCreator::get_as_array(self : MaterialCreator) -> Array[materials::Material] {
+  let out : Array[materials::Material] = []
+  for mat in self.library.materials {
+    if self.create(mat.name) is Some(m) {
+      out.push(m)
+    }
+  }
+  out
+}
+
+///| `materialCreator.create(name)`: return the cached `MeshPhongMaterial` for
+///| `name`, or `None` if `name` is not declared in this MTL library.
+pub fn MaterialCreator::create(self : MaterialCreator, name : String) -> Option[materials::Material] {
+  match self.materials.get(name) {
+    Some(m) => return Some(m)
+    None => ()
+  }
+  let info = match self.library.get(name) {
+    Some(i) => i
+    None => return None
+  }
+  let mat = self.create_material(info)
+  self.materials.set(name, mat)
+  Some(mat)
+}
+
+fn finite_or(v : Double, fallback : Double) -> Double {
+  if v.is_finite() { v } else { fallback }
+}
+
+fn convert_mtl_color(
+  rgb : Array[Double],
+  normalize_rgb : Bool,
+  ignore_zero_rgbs : Bool,
+) -> Option[math::Color] {
+  if rgb.length() < 3 {
+    return None
+  }
+  let scale = if normalize_rgb { 1.0 / 255.0 } else { 1.0 }
+  let r = finite_or(rgb[0], 0.0) * scale
+  let g = finite_or(rgb[1], 0.0) * scale
+  let b = finite_or(rgb[2], 0.0) * scale
+  if ignore_zero_rgbs && r == 0.0 && g == 0.0 && b == 0.0 {
+    return None
+  }
+  // Three.js r187 MTLLoader.js: ColorManagement.colorSpaceToWorking(new Color().fromArray(value), SRGBColorSpace).
+  Some(math::Color::from_rgb(r, g, b, color_space=.SRGB))
+}
+
+fn apply_mtl_texture(
+  tex_map : Map[String, textures::Texture],
+  info : obj::MtlTexture,
+  wrap : textures::Wrapping,
+  srgb : Bool,
+) -> Option[textures::Texture] {
+  let tex = match tex_map.get(info.path) {
+    Some(t) => t
+    None => return None
+  }
+  tex.wrap_s = wrap
+  tex.wrap_t = wrap
+  if srgb {
+    tex.color_space = .SRGB
+  }
+  if info.option("s") is Some(vals) && vals.length() >= 2 {
+    let sx = vals[0].as_view().to_double().unwrap_or(1.0)
+    let sy = vals[1].as_view().to_double().unwrap_or(1.0)
+    if sx.is_finite() && sy.is_finite() {
+      tex.repeat = math::Vector2::new(sx, sy)
+    }
+  }
+  if info.option("o") is Some(vals) && vals.length() >= 2 {
+    let ox = vals[0].as_view().to_double().unwrap_or(0.0)
+    let oy = vals[1].as_view().to_double().unwrap_or(0.0)
+    if ox.is_finite() && oy.is_finite() {
+      tex.offset = math::Vector2::new(ox, oy)
+    }
+  }
+  Some(tex)
+}
+
+fn MaterialCreator::create_material(self : MaterialCreator, info : obj::MtlMaterial) -> materials::Material {
+  let m = materials::MeshPhongMaterial::new(side=self.options.side)
+  m.name = info.name
+  if info.diffuse is Some(kd) {
+    if convert_mtl_color(kd, self.options.normalize_rgb, self.options.ignore_zero_rgbs) is Some(c) {
+      m.color = c
+    }
+  }
+  if info.specular is Some(ks) {
+    if convert_mtl_color(ks, self.options.normalize_rgb, self.options.ignore_zero_rgbs) is Some(c) {
+      m.specular = c
+    }
+  }
+  if info.emissive is Some(ke) {
+    // r187 MTLLoader.convert only applies normalizeRGB/ignoreZeroRGBs to Ka/Kd/Ks; Ke is converted directly.
+    if convert_mtl_color(ke, false, false) is Some(c) {
+      m.emissive = c
+    }
+  }
+  if info.shininess is Some(ns) && ns.is_finite() {
+    m.shininess = ns
+  }
+  if info.dissolve is Some(d) && d.is_finite() && d < 1.0 {
+    m.opacity = if d < 0.0 { 0.0 } else { d }
+    m.transparent = true
+  }
+  if info.map_kd is Some(t) {
+    m.map = apply_mtl_texture(self.textures, t, self.options.wrap, true)
+  }
+  if info.map_ks is Some(t) {
+    m.specular_map = apply_mtl_texture(self.textures, t, self.options.wrap, false)
+  }
+  if info.map_ke is Some(t) {
+    m.emissive_map = apply_mtl_texture(self.textures, t, self.options.wrap, true)
+  }
+  if info.map_normal is Some(t) {
+    m.normal_map = apply_mtl_texture(self.textures, t, self.options.wrap, false)
+  }
+  if info.map_bump is Some(t) {
+    if t.option("bm") is Some(_) {
+      let bm = t.bump_multiplier()
+      if bm.is_finite() {
+        m.bump_scale = bm
+      }
+    }
+    m.bump_map = apply_mtl_texture(self.textures, t, self.options.wrap, false)
+  }
+  if info.map_d is Some(t) {
+    m.alpha_map = apply_mtl_texture(self.textures, t, self.options.wrap, false)
+    m.transparent = true
+  }
+  m
+}

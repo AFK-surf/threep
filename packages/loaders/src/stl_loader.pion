@@ -1,0 +1,93 @@
+///| `STLLoader` (Three.js r187 `examples/jsm/loaders/STLLoader.js`): builds a
+///| non-indexed `BufferGeometry` with `position` and `normal` attributes (and
+///| optional binary Magics `color` attribute / ASCII solid groups) from a Binary
+///| or ASCII STL asset parsed by `pion-packages` `stl`.
+
+import "threep_math" as math
+import "threep_core" as core
+import "stl"
+
+///| `new STLLoader()`. Reading files is the caller's job (`World`-free library).
+pub struct STLLoader {}
+
+///|
+pub fn STLLoader::new() -> STLLoader {
+  STLLoader::{ }
+}
+
+///| `loader.parse(bytes)`: parse a Binary (including files whose 80-byte header
+///| starts with `"solid "`) or ASCII STL byte buffer via `stl::parse_stl`.
+pub fn STLLoader::parse(self : STLLoader, bytes : Bytes) -> Result[core::BufferGeometry, String] {
+  ignore(self)
+  let mesh = match stl::parse_stl(bytes) {
+    Ok(m) => m
+    Err(e) => return Err("STLLoader: " + e.to_string())
+  }
+  Ok(build_stl_geometry(mesh))
+}
+
+///| Parse an ASCII STL string via `stl::parse_stl_ascii`.
+pub fn STLLoader::parse_ascii(self : STLLoader, text : String) -> Result[core::BufferGeometry, String] {
+  ignore(self)
+  let mesh = match stl::parse_stl_ascii(text) {
+    Ok(m) => m
+    Err(e) => return Err("STLLoader: " + e.to_string())
+  }
+  Ok(build_stl_geometry(mesh))
+}
+
+///| Search the 80-byte binary STL header for the Magics `COLOR=rgba` marker
+///| (r187 `STLLoader.js` lines 186-202).
+fn find_magics_color(header : ImmBytes) -> Option[(Double, Double, Double)] {
+  if header.length() < 80 {
+    return None
+  }
+  let mut found : Option[(Double, Double, Double)] = None
+  for i in 0..71 {
+    if header[i] == b'C' && header[i + 1] == b'O' && header[i + 2] == b'L' && header[i + 3] == b'O' && header[i + 4] == b'R' && header[i + 5] == b'=' {
+      let r = header[i + 6].to_int().to_double() / 255.0
+      let g = header[i + 7].to_int().to_double() / 255.0
+      let b = header[i + 8].to_int().to_double() / 255.0
+      found = Some((r, g, b))
+    }
+  }
+  found
+}
+
+fn build_stl_geometry(mesh : stl::StlMesh) -> core::BufferGeometry {
+  let bufs = mesh.to_buffers(true)
+  let g = core::BufferGeometry::new()
+  g.set_attribute("position", core::BufferAttribute::from_floats(to_fixed_floats(bufs.positions), 3))
+  g.set_attribute("normal", core::BufferAttribute::from_floats(to_fixed_floats(bufs.normals), 3))
+  match mesh.format {
+    Binary =>
+    if find_magics_color(mesh.header) is Some((def_r, def_g, def_b)) {
+      let tris = mesh.triangle_count()
+      let colors : FixedArray[Float] = FixedArray::make(tris * 9, (0.0).to_float())
+      for t in 0..tris {
+        let attr = if t < mesh.attributes.length() { mesh.attributes[t] } else { 0x8000 }
+        let (sr, sg, sb) = if (attr & 0x8000) == 0 {
+          ((attr & 0x1F).to_double() / 31.0, ((attr >> 5) & 0x1F).to_double() / 31.0, ((attr >> 10) & 0x1F).to_double() / 31.0)
+        } else {
+          (def_r, def_g, def_b)
+        }
+        let lr = math::srgb_to_linear(sr).to_float()
+        let lg = math::srgb_to_linear(sg).to_float()
+        let lb = math::srgb_to_linear(sb).to_float()
+        for k in 0..3 {
+          let base = t * 9 + k * 3
+          colors[base] = lr
+          colors[base + 1] = lg
+          colors[base + 2] = lb
+        }
+      }
+      g.set_attribute("color", core::BufferAttribute::from_floats(colors, 3))
+    }
+    Ascii => {
+      for i, solid in mesh.solids {
+        g.add_group(solid.triangle_start * 3, solid.triangle_count * 3, material_index=i)
+      }
+    }
+  }
+  g
+}

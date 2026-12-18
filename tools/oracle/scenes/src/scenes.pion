@@ -356,7 +356,7 @@ pub let SCENE_NAMES : Array[String] = [
   "00_cal_rgb_ramp", "00_cal_single_light", "01_basic_box", "02_transforms_geometries", "03_normal_material",
   "04_textured_srgb", "05_lambert_multilight", "06_phong_specular", "07_alpha_fog", "08_pbr_direct_tonemap",
   "09_pbr_maps_physical", "10_shadows_pcfsoft", "11_ibl_hdr_tonemapping", "12_instanced_geometries", "13_custom_blend_polygon_offset", "14_shader_material_glsl",
-  "15_unreal_bloom", "16_lines_sprites", "17_gltf_pbr", "18_gltf_skinned_anim",
+  "15_unreal_bloom", "16_lines_sprites", "17_gltf_pbr", "18_gltf_skinned_anim", "19_obj_mtl", "20_stl_binary",
 ]
 
 fn camera(fov : Double, x : Double, y : Double, z : Double) -> threep::Object3D {
@@ -1105,6 +1105,49 @@ fn gltf_skinned_anim() -> OracleScene {
   scene_of(scene, camera(40.0, 6.0, 2.0, 14.0), 0x22252a, .NoToneMapping)
 }
 
+let PODIUM_MTL : ImmBytes = include_bytes("../assets/podium.mtl")
+
+let PODIUM_OBJ : ImmBytes = include_bytes("../assets/podium.obj")
+
+let BRACKET_STL : ImmBytes = include_bytes("../assets/bracket.stl")
+
+fn obj_mtl() -> OracleScene {
+  let scene = threep::Scene::new()
+  let materials = match threep::MTLLoader::new().parse_bytes(PODIUM_MTL.to_bytes()) {
+    Ok(m) => m
+    Err(e) => panic(e)
+  }
+  materials.preload()
+  let group = match threep::OBJLoader::new().set_materials(materials).parse_bytes(PODIUM_OBJ.to_bytes()) {
+    Ok(g) => g
+    Err(e) => panic(e)
+  }
+  group.set_rotation_xyz(0.18, 0.55, 0.0)
+  scene.add(group)
+  let dir = threep::DirectionalLight::new(color=0xffffff, intensity=2.2)
+  dir.set_position(2.5, 4.0, 3.5)
+  scene.add(dir)
+  scene.add(threep::HemisphereLight::new(sky_color=0xd8e8ff, ground_color=0x382820, intensity=0.7))
+  scene_of(scene, camera(40.0, 0.0, 0.45, 4.2), 0x181c24, .NoToneMapping)
+}
+
+fn stl_binary() -> OracleScene {
+  let scene = threep::Scene::new()
+  let geom = match threep::STLLoader::new().parse(BRACKET_STL.to_bytes()) {
+    Ok(g) => g
+    Err(e) => panic(e)
+  }
+  let mat = threep::MeshStandardMaterial::new(color=0x5c8fd6, metalness=0.45, roughness=0.32)
+  let mesh = threep::Mesh::new(geom, mat)
+  mesh.set_rotation_xyz(0.55, 0.42, 0.15)
+  scene.add(mesh)
+  let dir = threep::DirectionalLight::new(color=0xffffff, intensity=2.4)
+  dir.set_position(2.2, 3.8, 3.0)
+  scene.add(dir)
+  scene.add(threep::HemisphereLight::new(sky_color=0xe4eeff, ground_color=0x26242c, intensity=0.75))
+  scene_of(scene, camera(40.0, 0.0, 0.25, 3.8), 0x161a20, .NoToneMapping)
+}
+
 ///| Builds the scene called `name`.
 pub fn build(name : String) -> Option[OracleScene] {
   match name {
@@ -1128,6 +1171,8 @@ pub fn build(name : String) -> Option[OracleScene] {
     "16_lines_sprites" => Some(lines_sprites())
     "17_gltf_pbr" => Some(gltf_pbr())
     "18_gltf_skinned_anim" => Some(gltf_skinned_anim())
+    "19_obj_mtl" => Some(obj_mtl())
+    "20_stl_binary" => Some(stl_binary())
     _ => None
   }
 }

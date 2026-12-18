@@ -4,7 +4,8 @@ ThreeP is a 3D engine written in 100% pure [Pion](https://github.com/AFK-surf/pi
 
 - **Same API shape as Three.js**: `Scene`, `Object3D`, `PerspectiveCamera`, `BufferGeometry`, `Mesh*Material`, `ShaderMaterial`, lights and shadows, fog, image-based lighting and tone mapping, with right-handed Y-up coordinates, radians, column-major matrices and Linear-sRGB color management.
 - **Same pixels as Three.js**: shading follows the r187 `ShaderChunk` sources line by line, written once as WGSL and translated to GLSL ES 3.00 and MSL 2.x; user GLSL (`ShaderMaterial` / `RawShaderMaterial`) is compiled to both by `pion-packages` `glsl`.
-- **No duplicated wheels**: WGSL translation, color parsing and image codecs come from [`pion-packages`](https://github.com/AFK-surf/pion-packages) (`wgsl`, `glsl`, `rgbe`, `css_color`, `png`, `jpeg`, `webp`, ...); the native GPU layer (EGL/GLES3 and Metal, offscreen) comes from [`pion-native`](https://github.com/AFK-surf/pion-native) `gpu`; windows and input come from [`invar`](https://github.com/AFK-surf/invar). This repository contains no C, Objective-C or windowing code.
+- **No duplicated wheels**: WGSL translation, color parsing, mesh formats and image codecs come from [`pion-packages`](https://github.com/AFK-surf/pion-packages) (`wgsl`, `glsl`, `rgbe`, `gltf`, `obj`, `stl`, `css_color`, `png`, `jpeg`, `webp`, ...); the native GPU layer (EGL/GLES3 and Metal, offscreen) comes from [`pion-native`](https://github.com/AFK-surf/pion-native) `gpu`; windows and input come from [`invar`](https://github.com/AFK-surf/invar). This repository contains no C, Objective-C or windowing code.
+- **Wasm32-portable pure-Pion subpackages**: every GPU-free subpackage (`math`, `core`, `geometries`, `textures`, `materials`, `lights`, `shaders`, `animation`, `controls`, `loaders`) is checked with `pionc check --target wasm32` in `scripts/check.sh`.
 
 ## Layout
 
@@ -23,6 +24,8 @@ packages/shaders     WGSL shader generator (r187 ShaderChunk semantics)
 packages/renderer    WebGLRenderer-compatible renderer on the pion-native gpu device: shadow maps, PMREMGenerator,
                      instancing, ShaderMaterial, batched pipeline compilation (`compile`, `compile_passes`)
 packages/postprocessing  EffectComposer, RenderPass, ShaderPass, UnrealBloomPass, OutputPass (examples/jsm r187)
+packages/animation   KeyframeTrack, AnimationClip, AnimationMixer, AnimationAction
+packages/loaders     GLTFLoader, OBJLoader, MTLLoader (MaterialCreator), STLLoader (reusing pion-packages gltf/obj/stl)
 packages/controls    OrbitControls, Spherical (examples/jsm r187, platform-independent)
 packages/threep      Facade: `import "threep"` (consumer/: its tests, as a downstream package sees it)
 examples/invar_viewer  Standalone interactive 3D viewport (`ThreeViewport`) on `AFK-surf/invar` `ui::ShaderTarget`
@@ -44,7 +47,7 @@ The unit tests render on the real device: EGL/GLES3 (Mesa llvmpipe on headless L
 
 ## Three.js r187 parity
 
-`tools/oracle` renders the eighteen benchmark scenes with real Three.js `0.187.0` in headless Chromium (WebGL2, `antialias: false`, 512×512); `pionc run tools/oracle/render -- <dir>` renders the same scenes (`tools/oracle/scenes`, identical parameters and creation order) with ThreeP. Two references are kept, each with a `manifest.json` naming the browser and GL renderer:
+`tools/oracle` renders the twenty-two benchmark scenes with real Three.js `0.187.0` in headless Chromium (WebGL2, `antialias: false`, 512×512); `pionc run tools/oracle/render -- <dir>` renders the same scenes (`tools/oracle/scenes`, identical parameters and creation order) with ThreeP. Two references are kept, each with a `manifest.json` naming the browser and GL renderer:
 
 | Reference | Command (in `tools/oracle`, after `npm ci`) | Gate (`compare.py --gate`) |
 |---|---|---|

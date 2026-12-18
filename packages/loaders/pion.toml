@@ -10,3 +10,5 @@ threep_textures = { workspace = true }
 threep_materials = { workspace = true }
 threep_animation = { workspace = true }
 gltf = { workspace = true }
+obj = { workspace = true }
+stl = { workspace = true }

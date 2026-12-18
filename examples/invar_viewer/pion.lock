@@ -72,6 +72,13 @@ rev = "9afcbaf6fc0a23e4319b272463a36bac6cd86eec"
 subdir = "packages/jpeg"
 
 [[package]]
+name = "obj"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:obj-v0.1.0"
+rev = "899064192f6c446beea5be5052ca1ed0e65b166a"
+subdir = "packages/obj"
+
+[[package]]
 name = "ordered_collections"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:ordered_collections-v0.4.4"
@@ -91,6 +98,13 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:rgbe-v0.1.0"
 rev = "6938ed7cabb606c97c5bd3e579c8a93ac23f1130"
 subdir = "packages/rgbe"
+
+[[package]]
+name = "stl"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:stl-v0.1.0"
+rev = "899064192f6c446beea5be5052ca1ed0e65b166a"
+subdir = "packages/stl"
 
 [[package]]
 name = "thumbhash"
