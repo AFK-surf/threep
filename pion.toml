@@ -39,4 +39,4 @@ rgbe = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "rgbe-v0.1
 glsl = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "glsl-v0.2.0", subdir = "packages/glsl" }
 
 # pion-native (native GPU device).
-gpu = { git = "https://github.com/AFK-surf/pion-native.git", rev = "44e50879d5336996400a13a1ee668c51afa59a8d", subdir = "packages/gpu" }
+gpu = { git = "https://github.com/AFK-surf/pion-native.git", rev = "1967a858b9f9bf30cc809e21ed0f0d8699b43604", subdir = "packages/gpu" }
