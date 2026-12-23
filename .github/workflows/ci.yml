@@ -54,7 +54,7 @@ jobs:
 
       - name: Fetch the prebuilt Pion toolchain
         id: pion
-        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        uses: AFK-surf/pion/.github/actions/setup-pion@3ce68b25c38f0c548c39889f92d0801c31f6e098
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
@@ -67,7 +67,7 @@ jobs:
           exit 1
 
       - name: Restore Pion caches
-        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        uses: AFK-surf/pion/.github/actions/setup-pion@3ce68b25c38f0c548c39889f92d0801c31f6e098
         with:
           mode: restore
           pion-id: ${{ env.PION_REV }}
@@ -85,7 +85,7 @@ jobs:
           retention-days: 7
 
       - name: Save Pion caches
-        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        uses: AFK-surf/pion/.github/actions/setup-pion@3ce68b25c38f0c548c39889f92d0801c31f6e098
         with:
           mode: save
           job-timeout-s: 180
@@ -125,7 +125,7 @@ jobs:
 
       - name: Fetch the prebuilt Pion toolchain
         id: pion
-        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        uses: AFK-surf/pion/.github/actions/setup-pion@3ce68b25c38f0c548c39889f92d0801c31f6e098
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
@@ -138,7 +138,7 @@ jobs:
           exit 1
 
       - name: Restore Pion caches
-        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        uses: AFK-surf/pion/.github/actions/setup-pion@3ce68b25c38f0c548c39889f92d0801c31f6e098
         with:
           mode: restore
           pion-id: ${{ env.PION_REV }}
@@ -156,7 +156,7 @@ jobs:
           retention-days: 7
 
       - name: Save Pion caches
-        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        uses: AFK-surf/pion/.github/actions/setup-pion@3ce68b25c38f0c548c39889f92d0801c31f6e098
         with:
           mode: save
           job-timeout-s: 180
@@ -208,7 +208,7 @@ jobs:
       # gcc (MSYS2 UCRT64) compiles the gpu bridge's C and links; it is installed below.
       - name: Fetch the prebuilt Pion toolchain
         id: pion
-        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        uses: AFK-surf/pion/.github/actions/setup-pion@3ce68b25c38f0c548c39889f92d0801c31f6e098
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
@@ -248,7 +248,7 @@ jobs:
           gcc --version | head -n 1
 
       - name: Restore Pion caches
-        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        uses: AFK-surf/pion/.github/actions/setup-pion@3ce68b25c38f0c548c39889f92d0801c31f6e098
         with:
           mode: restore
           pion-id: ${{ env.PION_REV }}
@@ -278,7 +278,7 @@ jobs:
           retention-days: 7
 
       - name: Save Pion caches
-        uses: AFK-surf/pion/.github/actions/setup-pion@76e8077b672c066751ee8359dd23c3cae36a961f
+        uses: AFK-surf/pion/.github/actions/setup-pion@3ce68b25c38f0c548c39889f92d0801c31f6e098
         with:
           mode: save
           job-timeout-s: 180
@@ -303,9 +303,9 @@ jobs:
           fi
 
   ci-policy:
-    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@76e8077b672c066751ee8359dd23c3cae36a961f
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@3ce68b25c38f0c548c39889f92d0801c31f6e098
     with:
-      policy-ref: 76e8077b672c066751ee8359dd23c3cae36a961f
+      policy-ref: 3ce68b25c38f0c548c39889f92d0801c31f6e098
       default-branch: main
       max-timeout: 3
       forbid-pr-cache-save: true
