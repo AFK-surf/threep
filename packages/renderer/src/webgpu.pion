@@ -1,0 +1,49 @@
+import "gpu"
+
+///| The translator assigns Metal and HLSL slots from group * 8 + binding
+///| (falling back to the first free slot). Preserve that input and rewrite
+///| only the final WebGPU module, using the same slots as the draw descriptor.
+///| Built-ins and PMREM emit one resource per line. ShaderMaterial uses
+///| the GLSL compiler's own WebGPU layout and never passes through here.
+fn WebGLRenderer::webgpu_module(
+  self : WebGLRenderer,
+  src : String,
+  desc : gpu::PipelineDesc,
+) -> Result[Option[gpu::WgslShader], String] {
+  if self.cached_backend_name != "webgpu" {
+    return Ok(None)
+  }
+  let bindings : Map[String, Int] = Map::new()
+  for b in desc.uniform_blocks {
+    let (slot, block) = b
+    bindings.set(block.slice(3, block.length()), slot) // GLSL _U_<name>
+  }
+  for b in desc.texture_bindings {
+    let (texture, sampler, name) = b
+    bindings.set(name, 16 + texture)
+    bindings.set("s_" + name.slice(2, name.length()), 32 + sampler)
+  }
+  let out = StringBuilder::new()
+  for line in src.split("\n") {
+    let t = line.trim()
+    if t.starts_with("@group(") {
+      let at = t.index_of("var")
+      let end = t.index_of(":")
+      let prefix = if t.contains("var<uniform>") { "var<uniform>" } else { "var" }
+      let start = at + prefix.length()
+      if at < 0 || end <= start {
+        return Err("WebGPU: invalid generated binding " + t)
+      }
+      let name = t.slice(start, end).trim()
+      let binding = match bindings.get(name) {
+        Some(n) => n
+        None => return Err("WebGPU: missing descriptor slot for " + name)
+      }
+      out.write_string("@group(0) @binding(\{binding}) " + t.slice(at, t.length()))
+    } else {
+      out.write_string(line)
+    }
+    out.write_string("\n")
+  }
+  Ok(Some(gpu::WgslShader::{ source: out.to_string(), vertex_entry: "vs_main", fragment_entry: "fs_main" }))
+}

@@ -25,8 +25,8 @@ subdir = "packages/gif"
 [[package]]
 name = "glsl"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:glsl-v0.3.0"
-rev = "e2cd2e65576a23eece405b691584531a22c3227f"
+ref = "tag:glsl-v0.4.0"
+rev = "f177ce2d5f295dea50c0cf34344031dcd6177aa2"
 subdir = "packages/glsl"
 
 [[package]]
@@ -39,8 +39,8 @@ subdir = "packages/gltf"
 [[package]]
 name = "gpu"
 git = "https://github.com/AFK-surf/pion-native.git"
-ref = "tag:gpu-v0.6.0"
-rev = "3a59c3953ae36a53e4730439b46460267745b6d0"
+ref = "tag:gpu-v0.8.0"
+rev = "f907e143585034b9137986fa9c4264521525d147"
 subdir = "packages/gpu"
 
 [[package]]

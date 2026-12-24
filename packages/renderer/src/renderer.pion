@@ -317,16 +317,16 @@ pub fn WebGLRenderer::new(width : Int, height : Int, antialias~ : Bool = false) 
   Ok(r)
 }
 
-///| The device backend: "gles3" (OpenGL ES 3), "webgl2" (WebGL2 on `wasm32`), "metal" or
-///| "d3d11" (Direct3D 11).
+///| The device backend: "gles3" (OpenGL ES 3), "webgl2" (WebGL2 on `wasm32`), "metal",
+///| "d3d11" (Direct3D 11), or an injected backend such as "webgpu".
 pub fn WebGLRenderer::backend_name(self : WebGLRenderer) -> String {
   self.cached_backend_name
 }
 
-///| Whether `backend` clips depth to `[0, 1]` (Metal, Direct3D 11) rather than `[-1, 1]`
+///| Whether `backend` clips depth to `[0, 1]` (Metal, Direct3D 11, WebGPU) rather than `[-1, 1]`
 ///| (OpenGL ES 3, WebGL2).
 fn clip_depth_zero_to_one(backend : String) -> Bool {
-  backend == "metal" || backend == "d3d11"
+  backend == "metal" || backend == "d3d11" || backend == "webgpu"
 }
 
 ///| Upper bound for drawing buffer dimensions so `Double::to_int` never overflows Int32.
@@ -1467,6 +1467,7 @@ fn WebGLRenderer::pipeline_request(
     polygon_offset_factor: if po { m.polygon_offset_factor.to_float() } else { (0.0).to_float() },
     polygon_offset_units: if po { m.polygon_offset_units.to_float() } else { (0.0).to_float() },
     vertex_streams: streams,
+    wgsl: self.webgpu_module(prog.wgsl_source, desc)?,
     hlsl: Some(gpu::HlslShader::{
       source: prog.hlsl_source,
       vertex_entry: prog.hlsl_vertex_entry,
