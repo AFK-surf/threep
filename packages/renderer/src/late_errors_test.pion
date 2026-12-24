@@ -10,6 +10,8 @@ struct LateDevice {
   spy : SpyState
   made : Map[Int64, Bool]
   bad : Map[Int64, Bool]
+  ///| The render target each texture handle looks into: refused with it.
+  views : Map[Int64, Int64]
   ///| Uploads until the one that runs out of memory (0: none does), and whether all after it do too.
   mut fail_in : Int
   mut fail_all : Bool
@@ -17,7 +19,7 @@ struct LateDevice {
 }
 
 fn LateDevice::new() -> LateDevice {
-  LateDevice::{ spy: SpyState::new(), made: Map::new(), bad: Map::new(), fail_in: 0, fail_all: false, owed: false }
+  LateDevice::{ spy: SpyState::new(), made: Map::new(), bad: Map::new(), views: Map::new(), fail_in: 0, fail_all: false, owed: false }
 }
 
 fn LateDevice::upload(self : LateDevice, id : Int64) -> Unit {
@@ -65,6 +67,16 @@ fn LateDevice::backend(self : LateDevice) -> GpuBackend {
       self.upload(x.id)
       Ok(x)
     },
+    render_target_texture: fn(rt) {
+      let x = (b.render_target_texture)(rt)?
+      self.views.set(x.id, rt.id)
+      Ok(x)
+    },
+    render_target_depth_texture: fn(rt) {
+      let x = (b.render_target_depth_texture)(rt)?
+      self.views.set(x.id, rt.id)
+      Ok(x)
+    },
     render_pass_instanced: fn(rt, desc, draws) {
       let mut refused = self.bad.contains(rt.id)
       for d in draws {
@@ -76,7 +88,7 @@ fn LateDevice::backend(self : LateDevice) -> GpuBackend {
           refused = refused || self.bad.contains(u.1.id)
         }
         for t in d.call.textures {
-          refused = refused || self.bad.contains(t.2.id)
+          refused = refused || self.bad.contains(t.2.id) || self.views.get(t.2.id) is Some(of) && self.bad.contains(of)
         }
       }
       if refused {
@@ -187,4 +199,171 @@ test "memory that stays out fails every frame and leaves nothing" {
   }
   r.dispose()
   d.spy.assert_no_leaks("no memory")
+}
+
+fn equirect() -> textures::Texture {
+  let t = textures::DataTexture::new(Bytes::new(32), 4, 2)
+  t.mapping = .EquirectangularReflectionMapping
+  t
+}
+
+fn generate(r : WebGLRenderer, t : textures::Texture) -> textures::RenderTarget {
+  match PMREMGenerator::new(r).from_equirectangular(t) {
+    Ok(x) => x
+    Err(e) => panic("the generator runs: \{e}")
+  }
+}
+
+///| `render` answers with an error that says `words`.
+fn assert_told(r : WebGLRenderer, scene : core::Object3D, cam : core::Object3D, words : String, at : String) -> Unit {
+  match r.render(scene, cam) {
+    Ok(_) => panic("\{at}: draws without what was lost")
+    Err(e) => if !e.contains(words) {
+      panic("\{at}: told \{e}")
+    }
+  }
+}
+
+test "a PMREM lost to memory is named until it is generated again" {
+  let d = LateDevice::new()
+  let r = WebGLRenderer::new_with_backend(d.backend(), 32, 32)
+  let source = equirect()
+  let scene = core::Scene::new()
+  let mat = materials::MeshStandardMaterial::new(color=0xffffff)
+  scene.add(core::Mesh::new(geometries::PlaneGeometry::new(width=0.5, height=0.5), mat))
+  let cam = core::PerspectiveCamera::new(fov=50.0, aspect=1.0, near=0.1, far=50.0)
+  d.fail_in = 1
+  let old = generate(r, source)
+  mat.env_map = Some(old.texture)
+  if frame(r, scene, cam, false) {
+    panic("the first frame after it is told")
+  }
+  for i in 0..3 {
+    assert_told(r, scene, cam, "PMREM was lost when the device ran out of memory: generate it again", "frame \{i}")
+  }
+  let new = generate(r, source)
+  mat.env_map = Some(new.texture)
+  for _ in 0..2 {
+    if !frame(r, scene, cam, false) {
+      panic("a new PMREM draws")
+    }
+  }
+  // Disposed by its owner, the lost one is unknown as any other.
+  r.dispose_render_target(old)
+  mat.env_map = Some(old.texture)
+  assert_told(r, scene, cam, "a PMREM texture of another renderer", "disposed")
+  r.dispose()
+  d.spy.assert_no_leaks("PMREM")
+}
+
+test "a generator asked again does not take the source it lost" {
+  let d = LateDevice::new()
+  let r = WebGLRenderer::new_with_backend(d.backend(), 32, 32)
+  let source = equirect()
+  // (the source texture is its first upload)
+  d.fail_in = 1
+  let _ = generate(r, source)
+  if r.gpu_idle() is Ok(_) {
+    panic("the source's upload is told")
+  }
+  let _ = generate(r, source)
+  if r.gpu_idle() is Err(e) {
+    panic("the second run is whole: \{e}")
+  }
+  r.dispose()
+  d.spy.assert_no_leaks("generator")
+}
+
+fn screen_material() -> materials::Material {
+  materials::ShaderMaterial::new(
+    vertex_shader="void main() { gl_Position = vec4(position, 1.0); }",
+    fragment_shader="uniform sampler2D tMap;\nvoid main() { gl_FragColor = texture2D(tMap, vec2(0.5)); }",
+  )
+}
+
+test "a target its owner drew once is named until it is drawn again" {
+  // (by a built-in map, a shader's sampler and the target's depth texture)
+  for how in ["map", "sampler", "depth"] {
+    let d = LateDevice::new()
+    let r = WebGLRenderer::new_with_backend(d.backend(), 32, 32)
+    let (inner, cam) = textured_lit_scene()
+    let rt = textures::RenderTarget::new(16, 16)
+    let seen = if how == "depth" {
+      let t = textures::DepthTexture::new(16, 16)
+      rt.depth_texture = Some(t)
+      t
+    } else {
+      rt.texture
+    }
+    let mat = if how == "map" { materials::MeshBasicMaterial::new(color=0xffffff) } else { screen_material() }
+    if how == "map" {
+      mat.map = Some(seen)
+    } else {
+      mat.set_uniform("tMap", .Texture(Some(seen)))
+    }
+    let scene = core::Scene::new()
+    scene.add(core::Mesh::new(geometries::PlaneGeometry::new(width=0.5, height=0.5), mat))
+    let draw_target = fn() {
+      r.set_render_target(target=rt)
+      let x = r.render(inner, cam)
+      r.set_render_target()
+      if x is Err(e) {
+        panic("\{how}: the target draws: \{e}")
+      }
+    }
+    d.fail_in = 1
+    draw_target()
+    if frame(r, scene, cam, false) {
+      panic("\{how}: the first frame after it is told")
+    }
+    let words = "was lost when the device ran out of memory: draw it again"
+    assert_told(r, scene, cam, words, how)
+    // Preparing pipelines makes the target again, but nothing is drawn in it.
+    if r.compile_passes([(inner, cam, Some(rt)), (scene, cam, None)]) is Err(e) {
+      panic("\{how}: compiles: \{e}")
+    }
+    assert_told(r, scene, cam, words, "\{how}, compiled")
+    r.set_render_target(target=rt)
+    if r.read_pixels_rgba() is Ok(_) {
+      panic("\{how}: nothing to read in it")
+    }
+    r.set_render_target()
+    draw_target()
+    for _ in 0..2 {
+      if !frame(r, scene, cam, false) {
+        panic("\{how}: draws once the target is drawn again")
+      }
+    }
+    r.dispose_render_target(rt)
+    r.dispose()
+    d.spy.assert_no_leaks(how)
+  }
+}
+
+test "the atlas the renderer made of an environment costs one frame, and nobody is asked for it" {
+  let probe = LateDevice::new()
+  let p = WebGLRenderer::new_with_backend(probe.backend(), 32, 32)
+  let _ = generate(p, equirect())
+  let uploads = probe.spy.create_buffer_calls + probe.spy.create_texture_calls + probe.spy.create_rt_calls
+  p.dispose()
+  for n in 1..=uploads {
+    let d = LateDevice::new()
+    let r = WebGLRenderer::new_with_backend(d.backend(), 32, 32)
+    let (scene, cam) = textured_lit_scene()
+    if scene.scene_props() is Some(s) {
+      s.environment = Some(equirect())
+    }
+    d.fail_in = n
+    if frame(r, scene, cam, false) {
+      panic("upload \{n}: the frame that made it is told")
+    }
+    if !frame(r, scene, cam, false) {
+      panic("upload \{n}: the next frame makes it again")
+    }
+    if r.lost_targets.length() != 0 {
+      panic("upload \{n}: an atlas of the renderer's own is not the caller's to draw")
+    }
+    r.dispose()
+    d.spy.assert_no_leaks("environment \{n}")
+  }
 }

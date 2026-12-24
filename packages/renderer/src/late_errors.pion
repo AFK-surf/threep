@@ -3,6 +3,9 @@
 // WebGL2 answers for the memory of an upload with the next read back or `is_idle` (`gpu` 0.10), when the texture,
 // buffer or target is cached here as made. `gpu` refuses from then on whatever was made since its last answer, so the
 // caches must let go of the same objects: the next frame makes them again, and one failure costs one frame.
+//
+// What the renderer cannot make again is what its caller drew: a `RenderTarget` drawn once, a PMREM from
+// `PMREMGenerator`. After an `Err` the caller draws or generates it again; until then a draw that samples it says so.
 
 import "gpu"
 
@@ -86,8 +89,9 @@ fn GpuBackend::noting(b : GpuBackend, u : Unanswered) -> GpuBackend {
   }
 }
 
-///| Lets go of every cached object the device refuses since it ran out of memory. Called before a frame, never within
-///| one: its draws name the objects.
+///| Lets go of every cached object the device refuses since it ran out of memory. Called before a frame or a
+///| `PMREMGenerator` run, never within one: its draws name the objects. The caller's own targets among them go too, and
+///| stay named in `lost_targets` until the caller draws them again (after the `Err` that told it) or disposes them.
 fn WebGLRenderer::drop_lost(self : WebGLRenderer) -> Unit {
   let u = self.unanswered
   if !u.lost {
@@ -126,13 +130,22 @@ fn WebGLRenderer::drop_lost(self : WebGLRenderer) -> Unit {
       self.textures.remove(k)
     }
   }
+  // (the atlases kept here are made again by the next frame, so nobody is told of them)
+  let own : Map[Int, Bool] = Map::new()
   for k in self.env_cache.keys() {
     if self.env_cache.get(k) is Some((_, rt)) && self.targets.get(rt.texture.id) is Some(e) && lost.contains(e.target.id) {
+      own.set(rt.texture.id, true)
       self.env_cache.remove(k)
     }
   }
   for k in self.targets.keys() {
     if self.targets.get(k) is Some(e) && lost.contains(e.target.id) {
+      if !own.contains(k) {
+        self.lost_targets.set(k, true)
+        if e.depth_texture_id >= 0 {
+          self.lost_targets.set(e.depth_texture_id, true)
+        }
+      }
       self.destroy_target_entry(e)
       self.targets.remove(k)
       self.unmap_depth_textures(k)
@@ -168,6 +181,18 @@ fn WebGLRenderer::drop_lost(self : WebGLRenderer) -> Unit {
   }
   u.made.clear()
   u.lost = false
+}
+
+///| `rt` holds what its caller drew again, or is disposed.
+fn WebGLRenderer::found_target(self : WebGLRenderer, rt : textures::RenderTarget) -> Unit {
+  self.lost_targets.remove(rt.texture.id)
+  if rt.depth_texture is Some(t) {
+    self.lost_targets.remove(t.id)
+  }
+}
+
+fn lost_target(t : textures::Texture) -> String {
+  "render target texture \{t.id} was lost when the device ran out of memory: draw it again"
 }
 
 fn WebGLRenderer::kept_buffer(self : WebGLRenderer, b : Option[BufferId], bad : (BufferId) -> Bool) -> Option[BufferId] {
