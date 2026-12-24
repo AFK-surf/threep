@@ -659,7 +659,7 @@ fn WebGLRenderer::glsl_setup(
   }
   // Points: GL_POINTS over the geometry's own vertices (gl_PointSize from the shader);
   // where the device has no point sprites, one quad of two triangles per point.
-  let point_quads = obj.kind is Points(_) && (self.point_quads_always || !has_point_sprites(self.device.backend_name()))
+  let point_quads = obj.kind is Points(_) && (self.point_quads_always || !has_point_sprites(self.cached_backend_name))
   let (mode, topology, wire) : (Int, gpu::PrimitiveTopology, Bool) = match obj.kind {
     Line(_, Segments) => (MODE_TRIANGLES, .LineList, false)
     Line(_, Strip) => (MODE_LINE_STRIP, .LineList, false)
@@ -790,7 +790,7 @@ fn WebGLRenderer::shader_material_draw(
   to_screen : Bool,
   srgb_out : Bool,
   scissor : Option[(Int, Int, Int, Int)],
-) -> Result[Option[gpu::InstancedDraw], String] {
+) -> Result[Option[BackendInstancedDraw], String] {
   let s = self.glsl_setup(obj, g, m, side, to_screen, srgb_out)?
   let src = match m.shader {
     Some(x) => x
@@ -799,7 +799,7 @@ fn WebGLRenderer::shader_material_draw(
   let p = s.prog.compiled
   let inst = s.inst
   let gb = self.geometry_buffers(g, s.mode)?
-  let extra : Array[gpu::Buffer] = []
+  let extra : Array[BufferId] = []
   for x in s.sources {
     let (a, repeat, owner) = x
     if s.gather_points && !a.instanced {
@@ -829,7 +829,7 @@ fn WebGLRenderer::shader_material_draw(
     None => ()
   }
   // Textures (one unit per sampler slot) and the dynamic v-flip mask.
-  let texs : Array[(Int, Int, gpu::Texture, gpu::Sampler)] = []
+  let texs : Array[(Int, Int, TextureId, SamplerId)] = []
   let mut flip_mask = 0
   for smp in p.samplers {
     let tex = match src.uniform_value(smp.name) {
@@ -891,9 +891,9 @@ fn WebGLRenderer::shader_material_draw(
       }
     }
   }
-  let uniforms : Array[(Int, gpu::Buffer)] = []
+  let uniforms : Array[(Int, BufferId)] = []
   if p.uniform_block_size > 0 {
-    let buf = match self.device.create_buffer(.Uniform, to_bytes(w.data)) {
+    let buf = match (self.backend.create_buffer)(.Uniform, to_bytes(w.data)) {
       Ok(b) => b
       Err(e) => return Err(e.message())
     }
@@ -927,8 +927,8 @@ fn WebGLRenderer::shader_material_draw(
     return Ok(None)
   }
   Ok(
-    Some(gpu::InstancedDraw::{
-      call: gpu::DrawCall::{
+    Some(BackendInstancedDraw::{
+      call: BackendDrawCall::{
         pipeline: pipe,
         vertex_buffer: gb.vertex,
         index_buffer: ibuf,
@@ -1030,7 +1030,7 @@ fn has_point_sprites(backend : String) -> Bool {
 ///| A per-vertex attribute of an indexed geometry drawn as point quads: the value of each
 ///| indexed vertex, six times (one per quad vertex). Rebuilt every draw and released after
 ///| the frame's pass.
-fn WebGLRenderer::point_quad_gather(self : WebGLRenderer, a : core::BufferAttribute, g : core::BufferGeometry) -> Result[gpu::Buffer, String] {
+fn WebGLRenderer::point_quad_gather(self : WebGLRenderer, a : core::BufferAttribute, g : core::BufferGeometry) -> Result[BufferId, String] {
   let idx = match g.get_index() {
     Some(i) => i
     None => return Err("point quads: no index")
@@ -1049,7 +1049,7 @@ fn WebGLRenderer::point_quad_gather(self : WebGLRenderer, a : core::BufferAttrib
   if out.length() == 0 {
     return Err("attribute \{a.id} is empty")
   }
-  let b = match self.device.create_buffer(.Vertex, to_bytes(out)) {
+  let b = match (self.backend.create_buffer)(.Vertex, to_bytes(out)) {
     Ok(b) => b
     Err(e) => return Err(e.message())
   }

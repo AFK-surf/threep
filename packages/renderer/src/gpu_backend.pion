@@ -1,0 +1,484 @@
+///| Pluggable GPU backend abstraction for `WebGLRenderer`.
+///|
+///| Reuses descriptor and error types from `gpu` directly while exposing lightweight
+///| value handles so custom hosts (including shared-device adapters and pure-CPU test
+///| spies) can implement `GpuBackend` without forging private `gpu::*` handles.
+
+import "gpu"
+
+///| Opaque handle identifying a buffer owned by a `GpuBackend`.
+#derive(Eq)
+pub val struct BufferId {
+  pub id : Int64
+}
+
+///| Opaque handle identifying a texture owned by a `GpuBackend`.
+#derive(Eq)
+pub val struct TextureId {
+  pub id : Int64
+}
+
+///| Opaque handle identifying a sampler owned by a `GpuBackend`.
+#derive(Eq)
+pub val struct SamplerId {
+  pub id : Int64
+}
+
+///| Opaque handle identifying a render target owned by a `GpuBackend`.
+#derive(Eq)
+pub val struct RenderTargetId {
+  pub id : Int64
+}
+
+///| Opaque handle identifying a compiled pipeline owned by a `GpuBackend`.
+#derive(Eq)
+pub val struct PipelineId {
+  pub id : Int64
+}
+
+///| One draw call submitted to a `GpuBackend` render pass (mirrors `gpu::DrawCall`
+///| with backend resource handles).
+pub struct BackendDrawCall {
+  pub pipeline : PipelineId
+  pub vertex_buffer : BufferId
+  pub index_buffer : Option[BufferId]
+  pub index_is_u32 : Bool
+  pub count : Int
+  pub first : Int
+  pub uniforms : Array[(Int, BufferId)]
+  pub textures : Array[(Int, Int, TextureId, SamplerId)]
+  pub scissor : Option[(Int, Int, Int, Int)]
+}
+
+///| An instanced draw call with optional extra vertex streams submitted to
+///| `GpuBackend::render_pass_instanced` (mirrors `gpu::InstancedDraw`).
+pub struct BackendInstancedDraw {
+  pub call : BackendDrawCall
+  pub extra_vertex_buffers : Array[BufferId]
+  pub instance_count : Int
+}
+
+///| Function-table GPU backend consumed by `WebGLRenderer`.
+///|
+///| Implementations manage their own resource handles and may back a renderer with
+///| either an owned `gpu::Device` (`GpuBackend::from_device`) or a shared host device.
+pub struct GpuBackend {
+  pub backend_name : () -> String
+  pub create_buffer : (gpu::BufferUsage, Bytes) -> Result[BufferId, gpu::GpuError]
+  pub update_buffer : (BufferId, Int, Bytes) -> Result[Unit, gpu::GpuError]
+  pub destroy_buffer : (BufferId) -> Unit
+  pub create_texture_2d : (Int, Int, gpu::TextureFormat, Bool, Bytes) -> Result[TextureId, gpu::GpuError]
+  pub destroy_texture_2d : (TextureId) -> Unit
+  pub generate_mipmaps : (TextureId) -> Result[Unit, gpu::GpuError]
+  pub create_sampler : (gpu::SamplerDesc) -> Result[SamplerId, gpu::GpuError]
+  pub destroy_sampler : (SamplerId) -> Unit
+  pub create_render_target_ex : (gpu::RenderTargetDesc) -> Result[RenderTargetId, gpu::GpuError]
+  ///| Returns an independent `TextureId` handle referencing the render target's color
+  ///| attachment. Every returned handle must be paired with `destroy_texture_2d`
+  ///| (before or after `destroy_render_target`); do not use it after the render target
+  ///| itself is destroyed.
+  pub render_target_texture : (RenderTargetId) -> Result[TextureId, gpu::GpuError]
+  ///| Returns an independent `TextureId` handle referencing the render target's depth
+  ///| attachment. Every returned handle must be paired with `destroy_texture_2d`
+  ///| (before or after `destroy_render_target`); do not use it after the render target
+  ///| itself is destroyed.
+  pub render_target_depth_texture : (RenderTargetId) -> Result[TextureId, gpu::GpuError]
+  pub destroy_render_target : (RenderTargetId) -> Unit
+  pub create_pipeline_with : (gpu::PipelineDesc, gpu::PipelineOptions) -> Result[PipelineId, gpu::GpuError]
+  pub create_pipelines_with : (Array[(gpu::PipelineDesc, gpu::PipelineOptions)]) -> Result[Array[PipelineId], gpu::GpuError]
+  pub destroy_pipeline : (PipelineId) -> Unit
+  pub render_pass_instanced : (RenderTargetId, gpu::RenderPassDesc, Array[BackendInstancedDraw]) -> Result[Unit, gpu::GpuError]
+  pub read_rgba8 : (RenderTargetId) -> Result[Bytes, gpu::GpuError]
+  pub close : () -> Unit
+}
+
+///| Monotonic handle ID source shared across all `GpuBackend::from_device` instances
+///| so handles created by one instance never collide with another instance's tables.
+///| Relies on Pion's single-threaded runtime; switch to atomic increments if shared
+///| across threads in the future.
+let next_device_handle_id : Array[Int64] = [1L]
+
+fn alloc_device_handle_id() -> Int64 {
+  let id = next_device_handle_id[0]
+  next_device_handle_id[0] = id + 1L
+  id
+}
+
+struct DeviceHandles {
+  buffers : Map[Int64, gpu::Buffer]
+  textures : Map[Int64, gpu::Texture]
+  samplers : Map[Int64, gpu::Sampler]
+  targets : Map[Int64, gpu::RenderTarget]
+  pipelines : Map[Int64, gpu::Pipeline]
+  tex_color_owner : Map[Int64, Int64]
+  tex_depth_owner : Map[Int64, Int64]
+  rt_color_view : Map[Int64, (gpu::Texture, Int)]
+  rt_depth_view : Map[Int64, (gpu::Texture, Int)]
+}
+
+fn DeviceHandles::destroy_texture(
+  self : DeviceHandles,
+  dev : gpu::Device,
+  tex : TextureId,
+  on_tex_destroy : () -> Unit,
+) -> Unit {
+  if self.textures.get(tex.id) is Some(t) {
+    self.textures.remove(tex.id)
+    if self.tex_color_owner.get(tex.id) is Some(rt_id) {
+      self.tex_color_owner.remove(tex.id)
+      if self.rt_color_view.get(rt_id) is Some((cached_tex, refs)) {
+        if refs <= 1 {
+          self.rt_color_view.remove(rt_id)
+          on_tex_destroy()
+          dev.destroy_texture(cached_tex)
+        } else {
+          self.rt_color_view.set(rt_id, (cached_tex, refs - 1))
+        }
+      }
+    } else if self.tex_depth_owner.get(tex.id) is Some(rt_id) {
+      self.tex_depth_owner.remove(tex.id)
+      if self.rt_depth_view.get(rt_id) is Some((cached_tex, refs)) {
+        if refs <= 1 {
+          self.rt_depth_view.remove(rt_id)
+          on_tex_destroy()
+          dev.destroy_texture(cached_tex)
+        } else {
+          self.rt_depth_view.set(rt_id, (cached_tex, refs - 1))
+        }
+      }
+    } else {
+      on_tex_destroy()
+      dev.destroy_texture(t)
+    }
+  }
+}
+
+fn DeviceHandles::to_gpu_draw(self : DeviceHandles, d : BackendDrawCall) -> Result[gpu::DrawCall, gpu::GpuError] {
+  let pipeline = match self.pipelines.get(d.pipeline.id) {
+    Some(p) => p
+    None => return Err(gpu::GpuError::InvalidHandle)
+  }
+  let vertex_buffer = match self.buffers.get(d.vertex_buffer.id) {
+    Some(b) => b
+    None => return Err(gpu::GpuError::InvalidHandle)
+  }
+  let index_buffer = match d.index_buffer {
+    Some(ib) =>
+    match self.buffers.get(ib.id) {
+      Some(b) => Some(b)
+      None => return Err(gpu::GpuError::InvalidHandle)
+    }
+    None => None
+  }
+  let uniforms : Array[(Int, gpu::Buffer)] = []
+  for u in d.uniforms {
+    match self.buffers.get(u.1.id) {
+      Some(b) => uniforms.push((u.0, b))
+      None => return Err(gpu::GpuError::InvalidHandle)
+    }
+  }
+  let textures : Array[(Int, Int, gpu::Texture, gpu::Sampler)] = []
+  for t in d.textures {
+    let tex = match self.textures.get(t.2.id) {
+      Some(x) => x
+      None => return Err(gpu::GpuError::InvalidHandle)
+    }
+    let samp = match self.samplers.get(t.3.id) {
+      Some(x) => x
+      None => return Err(gpu::GpuError::InvalidHandle)
+    }
+    textures.push((t.0, t.1, tex, samp))
+  }
+  Ok(gpu::DrawCall::{
+    pipeline,
+    vertex_buffer,
+    index_buffer,
+    index_is_u32: d.index_is_u32,
+    count: d.count,
+    first: d.first,
+    uniforms,
+    textures,
+    scissor: d.scissor,
+  })
+}
+
+///| Wraps a native `gpu::Device` as the default `GpuBackend`.
+///|
+///| Handle IDs are globally unique across all `from_device` instances, so passing a
+///| handle from one instance to another fails with `InvalidHandle` (or is a no-op on
+///| `destroy_*`). Each `render_target_texture` / `render_target_depth_texture` call
+///| returns an independent `TextureId` that must be paired with `destroy_texture_2d`;
+///| a single underlying attachment view is cached and reference-counted per render
+///| target so native getter and `destroy_texture` calls pair strictly 1:1.
+///| Calling `close` clears the handle tables and closes `dev`.
+pub fn GpuBackend::from_device(dev : gpu::Device) -> GpuBackend {
+  from_device_with_hooks(dev, fn() {}, fn() {}, fn() {})
+}
+
+fn from_device_with_hooks(
+  dev : gpu::Device,
+  on_color_get : () -> Unit,
+  on_depth_get : () -> Unit,
+  on_tex_destroy : () -> Unit,
+) -> GpuBackend {
+  let h = DeviceHandles::{
+    buffers: Map::new(),
+    textures: Map::new(),
+    samplers: Map::new(),
+    targets: Map::new(),
+    pipelines: Map::new(),
+    tex_color_owner: Map::new(),
+    tex_depth_owner: Map::new(),
+    rt_color_view: Map::new(),
+    rt_depth_view: Map::new(),
+  }
+  GpuBackend::{
+    backend_name: fn() { dev.backend_name() },
+    create_buffer: fn(usage, data) {
+      match dev.create_buffer(usage, data) {
+        Ok(b) => {
+          let id = alloc_device_handle_id()
+          h.buffers.set(id, b)
+          Ok(BufferId::{ id })
+        }
+        Err(e) => Err(e)
+      }
+    },
+    update_buffer: fn(buf, offset, data) {
+      match h.buffers.get(buf.id) {
+        Some(b) => dev.update_buffer(b, offset, data)
+        None => Err(gpu::GpuError::InvalidHandle)
+      }
+    },
+    destroy_buffer: fn(buf) {
+      if h.buffers.get(buf.id) is Some(b) {
+        h.buffers.remove(buf.id)
+        dev.destroy_buffer(b)
+      }
+    },
+    create_texture_2d: fn(width, height, format, mipmaps, data) {
+      match dev.create_texture_2d(width, height, format, mipmaps, data) {
+        Ok(t) => {
+          let id = alloc_device_handle_id()
+          h.textures.set(id, t)
+          Ok(TextureId::{ id })
+        }
+        Err(e) => Err(e)
+      }
+    },
+    destroy_texture_2d: fn(tex) { h.destroy_texture(dev, tex, on_tex_destroy) },
+    generate_mipmaps: fn(tex) {
+      match h.textures.get(tex.id) {
+        Some(t) => dev.generate_mipmaps(t)
+        None => Err(gpu::GpuError::InvalidHandle)
+      }
+    },
+    create_sampler: fn(desc) {
+      match dev.create_sampler(desc) {
+        Ok(s) => {
+          let id = alloc_device_handle_id()
+          h.samplers.set(id, s)
+          Ok(SamplerId::{ id })
+        }
+        Err(e) => Err(e)
+      }
+    },
+    destroy_sampler: fn(samp) {
+      if h.samplers.get(samp.id) is Some(s) {
+        h.samplers.remove(samp.id)
+        dev.destroy_sampler(s)
+      }
+    },
+    create_render_target_ex: fn(desc) {
+      match dev.create_render_target_ex(desc) {
+        Ok(t) => {
+          let id = alloc_device_handle_id()
+          h.targets.set(id, t)
+          Ok(RenderTargetId::{ id })
+        }
+        Err(e) => Err(e)
+      }
+    },
+    render_target_texture: fn(rt) {
+      match h.targets.get(rt.id) {
+        Some(t) =>
+        match h.rt_color_view.get(rt.id) {
+          Some((cached_tex, refs)) => {
+            let id = alloc_device_handle_id()
+            h.textures.set(id, cached_tex)
+            h.tex_color_owner.set(id, rt.id)
+            h.rt_color_view.set(rt.id, (cached_tex, refs + 1))
+            Ok(TextureId::{ id })
+          }
+          None =>
+          match dev.render_target_texture(t) {
+            Ok(tex) => {
+              on_color_get()
+              let id = alloc_device_handle_id()
+              h.textures.set(id, tex)
+              h.tex_color_owner.set(id, rt.id)
+              h.rt_color_view.set(rt.id, (tex, 1))
+              Ok(TextureId::{ id })
+            }
+            Err(e) => Err(e)
+          }
+        }
+        None => Err(gpu::GpuError::InvalidHandle)
+      }
+    },
+    render_target_depth_texture: fn(rt) {
+      match h.targets.get(rt.id) {
+        Some(t) =>
+        match h.rt_depth_view.get(rt.id) {
+          Some((cached_tex, refs)) => {
+            let id = alloc_device_handle_id()
+            h.textures.set(id, cached_tex)
+            h.tex_depth_owner.set(id, rt.id)
+            h.rt_depth_view.set(rt.id, (cached_tex, refs + 1))
+            Ok(TextureId::{ id })
+          }
+          None =>
+          match dev.render_target_depth_texture(t) {
+            Ok(tex) => {
+              on_depth_get()
+              let id = alloc_device_handle_id()
+              h.textures.set(id, tex)
+              h.tex_depth_owner.set(id, rt.id)
+              h.rt_depth_view.set(rt.id, (tex, 1))
+              Ok(TextureId::{ id })
+            }
+            Err(e) => Err(e)
+          }
+        }
+        None => Err(gpu::GpuError::InvalidHandle)
+      }
+    },
+    destroy_render_target: fn(rt) {
+      if h.targets.get(rt.id) is Some(t) {
+        h.targets.remove(rt.id)
+        dev.destroy_render_target(t)
+      }
+    },
+    create_pipeline_with: fn(desc, opts) {
+      match dev.create_pipeline_with(desc, opts) {
+        Ok(p) => {
+          let id = alloc_device_handle_id()
+          h.pipelines.set(id, p)
+          Ok(PipelineId::{ id })
+        }
+        Err(e) => Err(e)
+      }
+    },
+    create_pipelines_with: fn(items) {
+      match dev.create_pipelines_with(items) {
+        Ok(pipes) => {
+          let out : Array[PipelineId] = []
+          for p in pipes {
+            let id = alloc_device_handle_id()
+            h.pipelines.set(id, p)
+            out.push(PipelineId::{ id })
+          }
+          Ok(out)
+        }
+        Err(e) => Err(e)
+      }
+    },
+    destroy_pipeline: fn(pipe) {
+      if h.pipelines.get(pipe.id) is Some(p) {
+        h.pipelines.remove(pipe.id)
+        dev.destroy_pipeline(p)
+      }
+    },
+    render_pass_instanced: fn(rt, pass, draws) {
+      let target = match h.targets.get(rt.id) {
+        Some(t) => t
+        None => return Err(gpu::GpuError::InvalidHandle)
+      }
+      if draws.length() == 0 {
+        return dev.render_pass(target, pass, [])
+      }
+      let gpu_draws : Array[gpu::InstancedDraw] = []
+      for d in draws {
+        let call = match h.to_gpu_draw(d.call) {
+          Ok(c) => c
+          Err(e) => return Err(e)
+        }
+        let extra : Array[gpu::Buffer] = []
+        for eb in d.extra_vertex_buffers {
+          match h.buffers.get(eb.id) {
+            Some(b) => extra.push(b)
+            None => return Err(gpu::GpuError::InvalidHandle)
+          }
+        }
+        gpu_draws.push(gpu::InstancedDraw::{ call, extra_vertex_buffers: extra, instance_count: d.instance_count })
+      }
+      dev.render_pass_instanced(target, pass, gpu_draws)
+    },
+    read_rgba8: fn(rt) {
+      match h.targets.get(rt.id) {
+        Some(t) => dev.read_rgba8(t)
+        None => Err(gpu::GpuError::InvalidHandle)
+      }
+    },
+    close: fn() {
+      h.buffers.clear()
+      h.textures.clear()
+      h.samplers.clear()
+      h.targets.clear()
+      h.pipelines.clear()
+      h.tex_color_owner.clear()
+      h.tex_depth_owner.clear()
+      h.rt_color_view.clear()
+      h.rt_depth_view.clear()
+      dev.close()
+    },
+  }
+}
+
+fn GpuBackend::create_render_target(
+  self : GpuBackend,
+  width : Int,
+  height : Int,
+  color_format : gpu::TextureFormat,
+  has_depth : Bool,
+  sample_count : Int,
+) -> Result[RenderTargetId, gpu::GpuError] {
+  let depth_format : Option[gpu::TextureFormat] = if has_depth { Some(SHADOW_DEPTH_FORMAT) } else { None }
+  (self.create_render_target_ex)(gpu::RenderTargetDesc::{
+    width,
+    height,
+    color_format: Some(color_format),
+    depth_format,
+    sample_count,
+    mipmaps: false,
+  })
+}
+
+fn GpuBackend::create_depth_render_target(
+  self : GpuBackend,
+  width : Int,
+  height : Int,
+  depth_format : gpu::TextureFormat,
+) -> Result[RenderTargetId, gpu::GpuError] {
+  (self.create_render_target_ex)(gpu::RenderTargetDesc::{
+    width,
+    height,
+    color_format: None,
+    depth_format: Some(depth_format),
+    sample_count: 1,
+    mipmaps: false,
+  })
+}
+
+fn GpuBackend::render_pass(
+  self : GpuBackend,
+  target : RenderTargetId,
+  pass : gpu::RenderPassDesc,
+  draws : Array[BackendDrawCall],
+) -> Result[Unit, gpu::GpuError] {
+  let instanced : Array[BackendInstancedDraw] = []
+  for d in draws {
+    instanced.push(BackendInstancedDraw::{ call: d, extra_vertex_buffers: [], instance_count: 1 })
+  }
+  (self.render_pass_instanced)(target, pass, instanced)
+}
