@@ -1,0 +1,214 @@
+// What a renderer does when the device tells only later that it ran out of memory.
+//
+// WebGL2 answers for the memory of an upload with the next read back or `is_idle` (`gpu` 0.10), when the texture,
+// buffer or target is cached here as made. `gpu` refuses from then on whatever was made since its last answer, so the
+// caches must let go of the same objects: the next frame makes them again, and one failure costs one frame.
+//
+// What the renderer cannot make again is what its caller drew: a `RenderTarget` drawn once, a PMREM from
+// `PMREMGenerator`. After an `Err` the caller draws or generates it again; until then a draw that samples it says so.
+
+import "gpu"
+
+///| What the backend made that no answer covers yet. Another backend than WebGL2 answers at once and keeps nothing.
+struct Unanswered {
+  made : Map[Int64, Bool]
+  ///| Memory ran out in one of the calls that made them.
+  mut lost : Bool
+}
+
+fn Unanswered::new() -> Unanswered {
+  Unanswered::{ made: Map::new(), lost: false }
+}
+
+fn Unanswered::note[T](self : Unanswered, r : Result[T, gpu::GpuError]) -> Result[T, gpu::GpuError] {
+  if r is Err(.OutOfMemory) {
+    self.lost = true
+  }
+  r
+}
+
+///| `b`, with what it makes and answers noted in `u`.
+fn GpuBackend::noting(b : GpuBackend, u : Unanswered) -> GpuBackend {
+  let answered = fn() {
+    if !u.lost {
+      u.made.clear()
+    }
+  }
+  GpuBackend::{
+    ..b,
+    create_buffer: fn(usage, data) {
+      let r = u.note((b.create_buffer)(usage, data))
+      if r is Ok(x) {
+        u.made.set(x.id, true)
+      }
+      r
+    },
+    update_buffer: fn(buf, offset, data) { u.note((b.update_buffer)(buf, offset, data)) },
+    destroy_buffer: fn(buf) {
+      u.made.remove(buf.id)
+      (b.destroy_buffer)(buf)
+    },
+    create_texture_2d: fn(w, h, format, mipmaps, data) {
+      let r = u.note((b.create_texture_2d)(w, h, format, mipmaps, data))
+      if r is Ok(x) {
+        u.made.set(x.id, true)
+      }
+      r
+    },
+    destroy_texture_2d: fn(tex) {
+      u.made.remove(tex.id)
+      (b.destroy_texture_2d)(tex)
+    },
+    generate_mipmaps: fn(tex) { u.note((b.generate_mipmaps)(tex)) },
+    create_render_target_ex: fn(desc) {
+      let r = u.note((b.create_render_target_ex)(desc))
+      if r is Ok(x) {
+        u.made.set(x.id, true)
+      }
+      r
+    },
+    destroy_render_target: fn(rt) {
+      u.made.remove(rt.id)
+      (b.destroy_render_target)(rt)
+    },
+    render_pass_instanced: fn(rt, desc, draws) { u.note((b.render_pass_instanced)(rt, desc, draws)) },
+    read_rgba8: fn(rt) {
+      let r = u.note((b.read_rgba8)(rt))
+      if r is Ok(_) {
+        answered()
+      }
+      r
+    },
+    is_idle: fn() {
+      let r = u.note((b.is_idle)())
+      if r is Ok(true) {
+        answered()
+      }
+      r
+    },
+  }
+}
+
+///| Lets go of every cached object the device refuses since it ran out of memory. Called before a frame or a
+///| `PMREMGenerator` run, never within one: its draws name the objects. The caller's own targets among them go too, and
+///| stay named in `lost_targets` until the caller draws them again (after the `Err` that told it) or disposes them.
+fn WebGLRenderer::drop_lost(self : WebGLRenderer) -> Unit {
+  let u = self.unanswered
+  if !u.lost {
+    return
+  }
+  // (a copy: what is let go of leaves `u.made`)
+  let lost : Map[Int64, Bool] = Map::new()
+  for id in u.made.keys() {
+    lost.set(id, true)
+  }
+  let bad = fn(b : BufferId) -> Bool { lost.contains(b.id) }
+  self.flush_retired()
+  for k in self.geometries.keys() {
+    if self.geometries.get(k) is Some(e) &&
+    (bad(e.vertex) || e.index is Some(i) && bad(i) || e.wire is Some(w) && w.index is Some(i) && bad(i)) {
+      self.destroy_geometry_buffers(e)
+      self.geometries.remove(k)
+    }
+  }
+  // (their owners stay noted: the draw that makes a buffer again is one of theirs)
+  for k in self.instance_buffers.keys() {
+    if self.instance_buffers.get(k) is Some(e) && bad(e.buffer) {
+      (self.backend.destroy_buffer)(e.buffer)
+      self.instance_buffers.remove(k)
+    }
+  }
+  if self.dfg is Some(e) && lost.contains(e.texture.id) {
+    self.dfg = None
+  }
+  if self.white is Some(e) && lost.contains(e.texture.id) {
+    self.white = None
+  }
+  for k in self.textures.keys() {
+    if self.textures.get(k) is Some(e) && lost.contains(e.texture.id) {
+      (self.backend.destroy_texture_2d)(e.texture)
+      self.textures.remove(k)
+    }
+  }
+  // (the atlases kept here are made again by the next frame, so nobody is told of them)
+  let own : Map[Int, Bool] = Map::new()
+  for k in self.env_cache.keys() {
+    if self.env_cache.get(k) is Some((_, rt)) && self.targets.get(rt.texture.id) is Some(e) && lost.contains(e.target.id) {
+      own.set(rt.texture.id, true)
+      self.env_cache.remove(k)
+    }
+  }
+  for k in self.targets.keys() {
+    if self.targets.get(k) is Some(e) && lost.contains(e.target.id) {
+      if !own.contains(k) {
+        self.lost_targets.set(k, true)
+        if e.depth_texture_id >= 0 {
+          self.lost_targets.set(e.depth_texture_id, true)
+        }
+      }
+      self.destroy_target_entry(e)
+      self.targets.remove(k)
+      self.unmap_depth_textures(k)
+    }
+  }
+  for k in self.shadow_maps.keys() {
+    if self.shadow_maps.get(k) is Some(e) && lost.contains(e.target.id) {
+      (self.backend.destroy_texture_2d)(e.depth_texture)
+      (self.backend.destroy_render_target)(e.target)
+      self.shadow_maps.remove(k)
+    }
+  }
+  self.object_buffers = self.kept_buffers(self.object_buffers, bad)
+  self.shadow_frame = self.kept_buffers(self.shadow_frame, bad)
+  // (by draw slot, so all of them go)
+  let mut skins = false
+  for s in self.skin_uniforms {
+    skins = skins || bad(s.1)
+  }
+  if skins {
+    for s in self.skin_uniforms {
+      (self.backend.destroy_buffer)(s.1)
+    }
+    self.skin_uniforms = []
+  }
+  self.frame_buffer = self.kept_buffer(self.frame_buffer, bad)
+  self.clear_frame = self.kept_buffer(self.clear_frame, bad)
+  self.clear_object = self.kept_buffer(self.clear_object, bad)
+  self.clear_quad = self.kept_buffer(self.clear_quad, bad)
+  if self.target is Some(t) && lost.contains(t.id) {
+    (self.backend.destroy_render_target)(t)
+    self.target = None
+  }
+  u.made.clear()
+  u.lost = false
+}
+
+///| `rt` holds what its caller drew again, or is disposed.
+fn WebGLRenderer::found_target(self : WebGLRenderer, rt : textures::RenderTarget) -> Unit {
+  self.lost_targets.remove(rt.texture.id)
+  if rt.depth_texture is Some(t) {
+    self.lost_targets.remove(t.id)
+  }
+}
+
+fn lost_target(t : textures::Texture) -> String {
+  "render target texture \{t.id} was lost when the device ran out of memory: draw it again"
+}
+
+fn WebGLRenderer::kept_buffer(self : WebGLRenderer, b : Option[BufferId], bad : (BufferId) -> Bool) -> Option[BufferId] {
+  if b is Some(x) && bad(x) {
+    (self.backend.destroy_buffer)(x)
+    return None
+  }
+  b
+}
+
+fn WebGLRenderer::kept_buffers(self : WebGLRenderer, of : Array[BufferId], bad : (BufferId) -> Bool) -> Array[BufferId] {
+  let out : Array[BufferId] = []
+  for b in of {
+    if self.kept_buffer(Some(b), bad) is Some(x) {
+      out.push(x)
+    }
+  }
+  out
+}

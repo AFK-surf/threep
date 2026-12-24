@@ -573,6 +573,8 @@ pub fn PMREMGenerator::from_equirectangular(self : PMREMGenerator, equirect : te
   if self.renderer.disposed {
     return Err("renderer is disposed")
   }
+  // (here, not in `pmrem_from_equirect`: `render` calls that within a frame)
+  self.renderer.drop_lost()
   self.renderer.pmrem_from_equirect(equirect)
 }
 
@@ -778,6 +780,8 @@ fn WebGLRenderer::env_entry(self : WebGLRenderer, t : textures::Texture) -> Resu
         let s = self.sampler_desc(gpu::SamplerDesc::{ wrap_s: .ClampToEdge, wrap_t: .ClampToEdge, mag_filter: .Linear, min_filter: .Linear, compare: .None })?
         Ok(Some(EnvEntry::{ entry: TextureEntry::{ version: t.version, texture: e.texture, sampler: s }, size, max_lod }))
       }
+      None if self.lost_targets.contains(t.id) =>
+      Err("environment \{t.id}: this PMREM was lost when the device ran out of memory: generate it again")
       None => Err("environment \{t.id}: a PMREM texture of another renderer")
     }
     EquirectangularReflectionMapping => {

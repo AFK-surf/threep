@@ -92,9 +92,19 @@ pub struct GpuBackend {
   pub destroy_render_target : (RenderTargetId) -> Unit
   pub create_pipeline_with : (gpu::PipelineDesc, gpu::PipelineOptions) -> Result[PipelineId, gpu::GpuError]
   pub create_pipelines_with : (Array[(gpu::PipelineDesc, gpu::PipelineOptions)]) -> Result[Array[PipelineId], gpu::GpuError]
+  ///| `create_pipelines_with` for a caller that must not wait for the shader compiler: where
+  ///| the driver lets it (WebGL2) the shaders are only sent, and `pipeline_ready` tells later
+  ///| whether they compiled. A backend without such a way creates the pipelines here.
+  pub begin_pipelines_with : (Array[(gpu::PipelineDesc, gpu::PipelineOptions)]) -> Result[Array[PipelineId], gpu::GpuError]
+  ///| Whether a pipeline can be drawn with; never waits. `Err`: it does not compile (it is
+  ///| still destroyed with `destroy_pipeline`).
+  pub pipeline_ready : (PipelineId) -> Result[Bool, gpu::GpuError]
   pub destroy_pipeline : (PipelineId) -> Unit
   pub render_pass_instanced : (RenderTargetId, gpu::RenderPassDesc, Array[BackendInstancedDraw]) -> Result[Unit, gpu::GpuError]
   pub read_rgba8 : (RenderTargetId) -> Result[Bytes, gpu::GpuError]
+  ///| Whether the GPU is through with everything sent so far, so that `read_rgba8` does not
+  ///| wait; never waits itself.
+  pub is_idle : () -> Result[Bool, gpu::GpuError]
   pub close : () -> Unit
 }
 
@@ -157,6 +167,19 @@ fn DeviceHandles::destroy_texture(
       dev.destroy_texture(t)
     }
   }
+}
+
+fn DeviceHandles::add_pipelines(
+  self : DeviceHandles,
+  made : Result[Array[gpu::Pipeline], gpu::GpuError],
+) -> Result[Array[PipelineId], gpu::GpuError] {
+  let out : Array[PipelineId] = []
+  for p in made? {
+    let id = alloc_device_handle_id()
+    self.pipelines.set(id, p)
+    out.push(PipelineId::{ id })
+  }
+  Ok(out)
 }
 
 fn DeviceHandles::to_gpu_draw(self : DeviceHandles, d : BackendDrawCall) -> Result[gpu::DrawCall, gpu::GpuError] {
@@ -375,18 +398,12 @@ fn from_device_with_hooks(
         Err(e) => Err(e)
       }
     },
-    create_pipelines_with: fn(items) {
-      match dev.create_pipelines_with(items) {
-        Ok(pipes) => {
-          let out : Array[PipelineId] = []
-          for p in pipes {
-            let id = alloc_device_handle_id()
-            h.pipelines.set(id, p)
-            out.push(PipelineId::{ id })
-          }
-          Ok(out)
-        }
-        Err(e) => Err(e)
+    create_pipelines_with: fn(items) { h.add_pipelines(dev.create_pipelines_with(items)) },
+    begin_pipelines_with: fn(items) { h.add_pipelines(dev.begin_pipelines_with(items)) },
+    pipeline_ready: fn(pipe) {
+      match h.pipelines.get(pipe.id) {
+        Some(p) => dev.pipeline_ready(p)
+        None => Err(gpu::GpuError::InvalidHandle)
       }
     },
     destroy_pipeline: fn(pipe) {
@@ -426,6 +443,7 @@ fn from_device_with_hooks(
         None => Err(gpu::GpuError::InvalidHandle)
       }
     },
+    is_idle: fn() { dev.is_idle() },
     close: fn() {
       h.buffers.clear()
       h.textures.clear()

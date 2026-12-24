@@ -548,7 +548,8 @@ fn WebGLRenderer::validate_glsl_inputs(
           }
           None => false
         }
-        if !bound {
+        // (a lost one is told by `texture_entry` as the draw takes it)
+        if !bound && !self.lost_targets.contains(t.id) {
           return Err("ShaderMaterial: sampler \{s.name}: depth texture \{t.id} is not the depth texture of a rendered render target")
         }
       } else if !self.is_target_texture(t) && !t.is_valid() {
