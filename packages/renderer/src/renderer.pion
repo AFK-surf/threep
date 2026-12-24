@@ -61,10 +61,16 @@ struct GeometryBuffers {
   index : Option[BufferId]
   index_u32 : Bool
   element_count : Int
-  wire_index : Option[BufferId]
-  wire_u32 : Bool
-  wire_count : Int
+  ///| Made by the first wireframe draw (`wireframe_index`): most geometries never have one.
+  mut wire : Option[WireframeIndex]
   vertex_alpha : Bool
+}
+
+///| `WebGLGeometries.getWireframeAttribute`; `index` is `None` for a geometry without triangles.
+struct WireframeIndex {
+  index : Option[BufferId]
+  u32 : Bool
+  count : Int
 }
 
 struct TextureEntry {
@@ -787,7 +793,7 @@ fn WebGLRenderer::destroy_geometry_buffers(self : WebGLRenderer, e : GeometryBuf
   if e.index is Some(b) {
     (self.backend.destroy_buffer)(b)
   }
-  if e.wire_index is Some(b) {
+  if e.wire is Some(w) && w.index is Some(b) {
     (self.backend.destroy_buffer)(b)
   }
 }
@@ -797,7 +803,7 @@ fn WebGLRenderer::retire_geometry_buffers(self : WebGLRenderer, e : GeometryBuff
   if e.index is Some(b) {
     self.retired.push(b)
   }
-  if e.wire_index is Some(b) {
+  if e.wire is Some(w) && w.index is Some(b) {
     self.retired.push(b)
   }
 }
@@ -899,6 +905,47 @@ fn WebGLRenderer::index_buffer(self : WebGLRenderer, values : Array[Int]) -> Res
   }
 }
 
+///| The vertices of `g` in drawing order: its index, or every vertex once.
+fn element_vertices(g : core::BufferGeometry) -> Array[Int] {
+  match g.get_index() {
+    Some(idx) => {
+      let a : Array[Int] = []
+      for i in 0..idx.count() {
+        a.push(idx.get_index(i))
+      }
+      a
+    }
+    None => iota(g.vertex_count())
+  }
+}
+
+///| Wireframe index of `g` (a, b, b, c, c, a per triangle), made once for the buffers `gb` that
+///| `geometry_buffers` has just returned for `g` in `MODE_TRIANGLES`.
+fn WebGLRenderer::wireframe_index(self : WebGLRenderer, g : core::BufferGeometry, gb : GeometryBuffers) -> Result[WireframeIndex, String] {
+  if gb.wire is Some(w) {
+    return Ok(w)
+  }
+  let base = element_vertices(g)
+  let wire : Array[Int] = []
+  let mut t = 0
+  while t + 2 < base.length() {
+    let a = base[t]
+    let b = base[t + 1]
+    let c = base[t + 2]
+    wire.push(a)
+    wire.push(b)
+    wire.push(b)
+    wire.push(c)
+    wire.push(c)
+    wire.push(a)
+    t += 3
+  }
+  let (index, u32) = self.index_buffer(wire)?
+  let w = WireframeIndex::{ index, u32, count: wire.length() }
+  gb.wire = Some(w)
+  Ok(w)
+}
+
 ///| GPU buffers of `g` drawn in `mode` (`MODE_*`), rebuilt when the geometry, an
 ///| attribute or (line strips / loops) the draw range changed. Replaced buffers are
 ///| retired, not destroyed: an earlier draw of this frame may still use them.
@@ -929,11 +976,7 @@ fn WebGLRenderer::geometry_buffers(self : WebGLRenderer, g : core::BufferGeometr
   let uv = g.get_attribute("uv")
   let col = g.get_attribute("color")
   let tan = g.get_attribute("tangent")
-  let base : Array[Int] = []
-  match g.get_index() {
-    Some(idx) => { for i in 0..idx.count() { base.push(idx.get_index(i)) } }
-    None => { for i in 0..n { base.push(i) } }
-  }
+  let base = element_vertices(g)
   // Points: every element becomes a 6-vertex sprite (draw range: 6 vertices per point).
   let sources : Array[Int] = if mode == MODE_POINTS { base } else { iota(n) }
   let per = if mode == MODE_POINTS { 6 } else { 1 }
@@ -987,24 +1030,6 @@ fn WebGLRenderer::geometry_buffers(self : WebGLRenderer, g : core::BufferGeometr
     use_index = false
   }
   let (index, index_u32) = if use_index { self.index_buffer(elements)? } else { (None, false) }
-  // Wireframe index (`WebGLGeometries.getWireframeAttribute`): a, b, b, c, c, a per triangle.
-  let wire : Array[Int] = []
-  if mode == MODE_TRIANGLES {
-    let mut t = 0
-    while t + 2 < base.length() {
-      let a = base[t]
-      let b = base[t + 1]
-      let c = base[t + 2]
-      wire.push(a)
-      wire.push(b)
-      wire.push(b)
-      wire.push(c)
-      wire.push(c)
-      wire.push(a)
-      t += 3
-    }
-  }
-  let (wire_index, wire_u32) = self.index_buffer(wire)?
   let entry = GeometryBuffers::{
     geometry_version: g.version,
     attribute_version: av,
@@ -1013,9 +1038,7 @@ fn WebGLRenderer::geometry_buffers(self : WebGLRenderer, g : core::BufferGeometr
     index,
     index_u32,
     element_count: if use_index { elements.length() } else { sources.length() * per },
-    wire_index,
-    wire_u32,
-    wire_count: wire.length(),
+    wire: None,
     vertex_alpha: vertex_alpha(g),
   }
   match self.geometries.get(key) {
@@ -2801,7 +2824,8 @@ fn WebGLRenderer::render_shadow_maps(
       let ob = self.object_buffer(nbuf[0], ob_data)?
       nbuf[0] = nbuf[0] + 1
       let (ibuf, u32, count, factor) = if sd.wire {
-        (gb.wire_index, gb.wire_u32, gb.wire_count, 2)
+        let w = self.wireframe_index(g, gb)?
+        (w.index, w.u32, w.count, 2)
       } else {
         (gb.index, gb.index_u32, gb.element_count, 1)
       }
@@ -3355,7 +3379,8 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     // per element (rangeFactor = 2), a sprite 6 vertices per point; line strips and
     // loops already hold only their range.
     let (ibuf, u32, count, factor) = if s.wire {
-      (gb.wire_index, gb.wire_u32, gb.wire_count, 2)
+      let w = self.wireframe_index(g, gb)?
+      (w.index, w.u32, w.count, 2)
     } else if points {
       (gb.index, gb.index_u32, gb.element_count, 6)
     } else {

@@ -491,6 +491,50 @@ test "draw range: line strips and wireframes draw only the range" {
   r.dispose()
 }
 
+test "a geometry drawn solid first has the wireframe it has when drawn as one first, edits included" {
+  let g = geometries::PlaneGeometry::new(width=1.375, height=1.375)
+  let m = materials::MeshBasicMaterial::new(color=0xffffff)
+  let scene = core::Scene::new()
+  scene.add(core::Mesh::new(g, m))
+  let r = renderer(N, N)
+  let fresh = fn() {
+    let f = renderer(N, N)
+    let px = draw(f, scene, ortho())
+    f.dispose()
+    px
+  }
+  let solid = draw(r, scene, ortho())
+  expect_px(solid, N, 5, 8, 255, 255, 255, "inside")
+  m.wireframe = true
+  let wire = draw(r, scene, ortho())
+  expect_px(wire, N, 5, 5, 0, 0, 0, "between the lines")
+  expect_same(wire, fresh(), N, "wireframe after solid")
+  // Moved while solid, then drawn as a wireframe; moved again while a wireframe.
+  let move_corner = fn(x : Double) {
+    match g.get_attribute("position") {
+      Some(p) => {
+        p.set_xyz(0, x, 0.6875, 0.0)
+        p.needs_update()
+      }
+      None => panic("no position")
+    }
+  }
+  m.wireframe = false
+  move_corner(-0.3125)
+  expect_same(draw(r, scene, ortho()), fresh(), N, "solid, moved")
+  m.wireframe = true
+  let moved = draw(r, scene, ortho())
+  if moved == wire {
+    panic("the moved wireframe is the old one")
+  }
+  expect_same(moved, fresh(), N, "wireframe, moved while solid")
+  move_corner(0.1875)
+  expect_same(draw(r, scene, ortho()), fresh(), N, "wireframe, moved while a wireframe")
+  m.wireframe = false
+  expect_same(draw(r, scene, ortho()), fresh(), N, "solid again")
+  r.dispose()
+}
+
 test "65535 and above need 32-bit indices" {
   if needs_u32([0, 65534]) || !needs_u32([65535]) {
     panic("arrayNeedsUint32")
