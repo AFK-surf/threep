@@ -5,3 +5,6 @@ license = "MIT"
 
 [dependencies]
 threep = { path = "../../packages/threep" }
+
+[native]
+allow_deps = ["gpu"]
