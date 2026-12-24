@@ -49,6 +49,14 @@ struct SpyState {
   mut create_rt_calls : Int
   mut create_pipeline_calls : Int
   mut create_pipelines_calls : Int
+  mut begin_pipelines_calls : Int
+  ///| Whether what `begin_pipelines_with` sent is compiled, the pipeline that turns out not
+  ///| to compile, and the pipelines asked about.
+  mut begun_ready : Bool
+  mut begun_bad : Int64
+  ready_asked : Array[Int64]
+  begun : Map[Int64, Bool]
+  mut idle : Bool
   mut read_rgba8_calls : Int
   mut close_calls : Int
 }
@@ -89,6 +97,12 @@ fn SpyState::new() -> SpyState {
     create_rt_calls: 0,
     create_pipeline_calls: 0,
     create_pipelines_calls: 0,
+    begin_pipelines_calls: 0,
+    begun_ready: true,
+    begun_bad: 0L,
+    ready_asked: [],
+    begun: Map::new(),
+    idle: true,
     read_rgba8_calls: 0,
     close_calls: 0,
   }
@@ -156,6 +170,20 @@ fn SpyState::assert_no_leaks(self : SpyState, what : String) -> Unit {
   if self.invalid_uses.length() != 0 {
     panic("\{what}: invalid handle uses: \{self.invalid_uses[0]}")
   }
+}
+
+fn SpyState::make_pipelines(self : SpyState, items : Array[(gpu::PipelineDesc, gpu::PipelineOptions)]) -> Array[PipelineId] {
+  let out : Array[PipelineId] = []
+  for item in items {
+    self.created_pipeline_samples.push(item.0.sample_count)
+    let id = self.alloc()
+    self.live_pipelines.set(id, true)
+    self.pipeline_samples.set(id, item.0.sample_count)
+    self.pipeline_has_depth.set(id, item.0.has_depth)
+    self.pipeline_depth_states.set(id, item.0.depth_state)
+    out.push(PipelineId::{ id })
+  }
+  out
 }
 
 fn SpyState::backend(self : SpyState) -> GpuBackend {
@@ -282,17 +310,26 @@ fn SpyState::backend(self : SpyState) -> GpuBackend {
     },
     create_pipelines_with: fn(items) {
       s.create_pipelines_calls = s.create_pipelines_calls + 1
-      let out : Array[PipelineId] = []
-      for item in items {
-        s.created_pipeline_samples.push(item.0.sample_count)
-        let id = s.alloc()
-        s.live_pipelines.set(id, true)
-        s.pipeline_samples.set(id, item.0.sample_count)
-        s.pipeline_has_depth.set(id, item.0.has_depth)
-        s.pipeline_depth_states.set(id, item.0.depth_state)
-        out.push(PipelineId::{ id })
+      Ok(s.make_pipelines(items))
+    },
+    begin_pipelines_with: fn(items) {
+      s.begin_pipelines_calls = s.begin_pipelines_calls + 1
+      let out = s.make_pipelines(items)
+      for p in out {
+        s.begun.set(p.id, true)
       }
       Ok(out)
+    },
+    pipeline_ready: fn(pipe) {
+      s.ready_asked.push(pipe.id)
+      if !s.live_pipelines.contains(pipe.id) {
+        s.invalid_uses.push("pipeline_ready:\{pipe.id}")
+        return Err(gpu::GpuError::InvalidHandle)
+      }
+      if s.begun_ready && pipe.id == s.begun_bad {
+        return Err(gpu::GpuError::InvalidArgument("the shader is broken"))
+      }
+      Ok(s.begun_ready || !s.begun.contains(pipe.id))
     },
     destroy_pipeline: fn(pipe) {
       if s.live_pipelines.contains(pipe.id) {
@@ -366,6 +403,7 @@ fn SpyState::backend(self : SpyState) -> GpuBackend {
       }
       Ok(Bytes::new(4))
     },
+    is_idle: fn() { Ok(s.idle) },
     close: fn() {
       s.closed = true
       s.close_calls = s.close_calls + 1
@@ -624,7 +662,8 @@ test "spy backend: owns_backend=true closes once and disposed renderer rejects a
   if r.set_size(64, 64) is Ok(_) || r.set_pixel_ratio(2.0) is Ok(_) {
     panic("set_size/set_pixel_ratio after dispose must fail")
   }
-  if r.compile(scene, cam) is Ok(_) || r.compile_passes([(scene, cam, None)]) is Ok(_) || r.end_compile_batch() is Ok(_) {
+  if r.compile(scene, cam) is Ok(_) || r.compile_passes([(scene, cam, None)]) is Ok(_) || r.end_compile_batch() is Ok(_) ||
+  r.submit_compile_batch() is Ok(_) || r.compile_ready() is Ok(_) || r.gpu_idle() is Ok(_) {
     panic("compile* after dispose must fail")
   }
   let eq = textures::DataTexture::new(Bytes::new(16), 2, 2)
@@ -1606,4 +1645,69 @@ test "spy backend: a wireframe caster's shadow and picture share one wireframe i
   if made(true) != made(false) + 1 {
     panic("\{made(true)} index buffers with a wireframe caster, \{made(false)} without")
   }
+}
+
+///| A renderer whose batch of `textured_lit_scene` (shadow pass included) was sent.
+fn submitted(spy : SpyState) -> (WebGLRenderer, core::Object3D, core::Object3D) {
+  let r = WebGLRenderer::new_with_backend(spy.backend(), 64, 64)
+  r.shadow_map_enabled = true
+  let (scene, cam) = textured_lit_scene()
+  scene.traverse(fn(o) { o.cast_shadow = true })
+  spy.begun_ready = false
+  r.begin_compile_batch()
+  if r.compile(scene, cam) is Err(e) { panic(e) }
+  if r.submit_compile_batch() is Err(e) { panic(e) }
+  (r, scene, cam)
+}
+
+test "submit_compile_batch sends every pipeline in one call and waits for none" {
+  let spy = SpyState::new()
+  let (r, scene, cam) = submitted(spy)
+  let made = spy.live_pipelines.length()
+  if made < 2 || spy.begin_pipelines_calls != 1 || spy.create_pipelines_calls != 0 || spy.create_pipeline_calls != 0 {
+    panic("\{made} pipelines, begin \{spy.begin_pipelines_calls}, batch \{spy.create_pipelines_calls}, single \{spy.create_pipeline_calls}")
+  }
+  if spy.ready_asked.length() != 0 { panic("submit asked about a pipeline") }
+  // One question a frame while the first one asked still compiles.
+  for frame in 1..4 {
+    if !(r.compile_ready() is Ok(false)) { panic("ready while compiling") }
+    if spy.ready_asked.length() != frame { panic("asked \{spy.ready_asked.length()} times in \{frame} frames") }
+  }
+  spy.begun_ready = true
+  if !(r.compile_ready() is Ok(true)) { panic("not ready") }
+  if spy.ready_asked.length() != 3 + made { panic("a pipeline was never asked about") }
+  if !(r.compile_ready() is Ok(true)) || spy.ready_asked.length() != 3 + made { panic("asked again") }
+  // The frame then creates nothing.
+  if r.render(scene, cam) is Err(e) { panic(e) }
+  if spy.live_pipelines.length() != made || spy.create_pipelines_calls + spy.create_pipeline_calls != 0 { panic("the frame compiled") }
+  spy.idle = false
+  if !(r.gpu_idle() is Ok(false)) { panic("idle while drawing") }
+  spy.idle = true
+  if !(r.gpu_idle() is Ok(true)) { panic("not idle") }
+  r.dispose()
+  spy.assert_no_leaks("after submit and render")
+}
+
+test "compile_ready names a pipeline that does not compile and drops it" {
+  let spy = SpyState::new()
+  let (r, _, _) = submitted(spy)
+  let made = spy.live_pipelines.length()
+  spy.begun_bad = spy.begun.keys()[0]
+  spy.begun_ready = true
+  match r.compile_ready() {
+    Err(e) => if !e.starts_with("pipeline ") || !e.contains("the shader is broken") { panic(e) }
+    Ok(_) => panic("the failure was lost")
+  }
+  if spy.live_pipelines.contains(spy.begun_bad) || spy.live_pipelines.length() != made - 1 { panic("the broken pipeline stays") }
+  if !(r.compile_ready() is Ok(true)) { panic("the others are not ready") }
+  r.dispose()
+  spy.assert_no_leaks("after a failed compile")
+}
+
+test "a renderer disposed while its pipelines compile leaves nothing" {
+  let spy = SpyState::new()
+  let (r, _, _) = submitted(spy)
+  if !(r.compile_ready() is Ok(false)) { panic("ready while compiling") }
+  r.dispose()
+  spy.assert_no_leaks("disposed while compiling")
 }

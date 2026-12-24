@@ -50,7 +50,7 @@ obj = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "obj-v0.1.0
 stl = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "stl-v0.1.0", subdir = "packages/stl" }
 
 # pion-native (native GPU device).
-gpu = { git = "https://github.com/AFK-surf/pion-native.git", tag = "gpu-v0.9.2", subdir = "packages/gpu" }
+gpu = { git = "https://github.com/AFK-surf/pion-native.git", tag = "gpu-v0.10.0", subdir = "packages/gpu" }
 
 [native]
 allow_deps = ["gpu"]
