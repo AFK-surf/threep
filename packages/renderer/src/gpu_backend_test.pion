@@ -41,6 +41,7 @@ struct SpyState {
   mut closed : Bool
   mut backend_name_calls : Int
   mut create_buffer_calls : Int
+  mut index_buffers_made : Int
   mut update_buffer_calls : Int
   mut create_texture_calls : Int
   mut generate_mipmaps_calls : Int
@@ -80,6 +81,7 @@ fn SpyState::new() -> SpyState {
     closed: false,
     backend_name_calls: 0,
     create_buffer_calls: 0,
+    index_buffers_made: 0,
     update_buffer_calls: 0,
     create_texture_calls: 0,
     generate_mipmaps_calls: 0,
@@ -166,8 +168,11 @@ fn SpyState::backend(self : SpyState) -> GpuBackend {
       s.backend_name_calls = s.backend_name_calls + 1
       "gles3"
     },
-    create_buffer: fn(_usage, _data) {
+    create_buffer: fn(usage, _data) {
       s.create_buffer_calls = s.create_buffer_calls + 1
+      if usage is Index16 || usage is Index32 {
+        s.index_buffers_made = s.index_buffers_made + 1
+      }
       let id = s.alloc()
       s.live_buffers.set(id, true)
       Ok(BufferId::{ id })
@@ -1512,5 +1517,93 @@ test "spy backend: external_target with has_depth=false omits depth attachment a
     if id == ext_rt.id || id == ext_rt_depth.id {
       panic("external target \{id} was destroyed by renderer")
     }
+  }
+}
+
+test "spy backend: a wireframe index is made by the first wireframe draw of a geometry alone" {
+  let plane = fn() { geometries::PlaneGeometry::new(width=1.0, height=1.0) }
+  let bare = core::BufferGeometry::new()
+  bare.set_attribute("position", core::BufferAttribute::float32([-0.5, -0.5, 0.0, 0.5, -0.5, 0.0, 0.0, 0.5, 0.0], 3))
+  let vs = "void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }"
+  let fs = "void main() { gl_FragColor = vec4( 1.0 ); }"
+  let shader = fn() { materials::ShaderMaterial::new(vertex_shader=vs, fragment_shader=fs, uniforms=Map::new()) }
+  // (what, geometry, material, index buffers of the solid draw)
+  let cases = [
+    ("indexed", plane(), materials::MeshBasicMaterial::new(color=0xffffff), 1),
+    ("not indexed", bare, materials::MeshBasicMaterial::new(color=0xffffff), 0),
+    ("ShaderMaterial", plane(), shader(), 1),
+  ]
+  for c in cases {
+    let (what, g, m, solid) = c
+    let spy = SpyState::new()
+    let r = WebGLRenderer::new_with_backend(spy.backend(), 16, 16)
+    r.set_external_target(Some((spy.register_external_target(9000L), 16, 16)))
+    let scene = core::Scene::new()
+    scene.add(core::Mesh::new(g, m))
+    let cam = core::OrthographicCamera::new(left=-1.0, right=1.0, top=1.0, bottom=-1.0, near=0.1, far=10.0)
+    cam.set_position(0.0, 0.0, 5.0)
+    let made = fn(want : Int, step : String) {
+      let before = spy.index_buffers_made
+      match r.render(scene, cam) {
+        Ok(_) => ()
+        Err(e) => panic("\{what}, \{step}: \{e}")
+      }
+      let got = spy.index_buffers_made - before
+      if got != want {
+        panic("\{what}, \{step}: \{got} index buffers made, want \{want}")
+      }
+    }
+    let edit = fn() {
+      match g.get_attribute("position") {
+        Some(p) => p.needs_update()
+        None => panic("no position")
+      }
+    }
+    made(solid, "first solid draw")
+    made(0, "solid again")
+    edit()
+    made(solid, "solid after an edit")
+    m.wireframe = true
+    made(1, "first wireframe draw")
+    made(0, "wireframe again")
+    m.wireframe = false
+    made(0, "solid after wireframe")
+    edit()
+    made(solid, "solid after an edit, the wireframe index gone")
+    m.wireframe = true
+    made(1, "wireframe after that")
+    edit()
+    made(solid + 1, "wireframe after an edit")
+    r.dispose()
+    spy.assert_no_leaks(what)
+  }
+}
+
+test "spy backend: a wireframe caster's shadow and picture share one wireframe index" {
+  let made = fn(wireframe : Bool) {
+    let spy = SpyState::new()
+    let r = WebGLRenderer::new_with_backend(spy.backend(), 16, 16)
+    r.set_external_target(Some((spy.register_external_target(9000L), 16, 16)))
+    r.shadow_map_enabled = true
+    let (scene, cam) = textured_lit_scene()
+    let m = materials::MeshStandardMaterial::new(color=0xffffff)
+    m.wireframe = wireframe
+    let mesh = core::Mesh::new(geometries::PlaneGeometry::new(width=1.0, height=1.0), m)
+    mesh.cast_shadow = true
+    scene.add(mesh)
+    match r.render(scene, cam) {
+      Ok(_) => ()
+      Err(e) => panic("render: \{e}")
+    }
+    let shadow_passes = spy.render_passes.length()
+    r.dispose()
+    spy.assert_no_leaks("wireframe caster")
+    if shadow_passes < 2 {
+      panic("the light casts no shadow")
+    }
+    spy.index_buffers_made
+  }
+  if made(true) != made(false) + 1 {
+    panic("\{made(true)} index buffers with a wireframe caster, \{made(false)} without")
   }
 }

@@ -903,7 +903,8 @@ fn WebGLRenderer::shader_material_draw(
   }
   // Draw range (renderBufferDirect).
   let (ibuf, u32, count, factor) = if s.wire {
-    (gb.wire_index, gb.wire_u32, gb.wire_count, 2)
+    let w = self.wireframe_index(g, gb)?
+    (w.index, w.u32, w.count, 2)
   } else if s.point_quads {
     // Six vertices per point of the geometry's (index) order.
     (gb.index, gb.index_u32, gb.element_count, 6)
