@@ -1,0 +1,1325 @@
+import "gpu"
+import "threep_math" as math
+import "threep_core" as core
+import "threep_geometries" as geometries
+import "threep_textures" as textures
+import "threep_materials" as materials
+import "threep_lights" as lights
+
+struct SpyDrawRecord {
+  pipeline_id : Int64
+  scissor : Option[(Int, Int, Int, Int)]
+  instance_count : Int
+  bound_texture_ids : Array[Int64]
+}
+
+struct SpyState {
+  mut next_id : Int64
+  live_buffers : Map[Int64, Bool]
+  live_textures : Map[Int64, Bool]
+  live_samplers : Map[Int64, Bool]
+  live_targets : Map[Int64, Bool]
+  live_pipelines : Map[Int64, Bool]
+  external_targets : Map[Int64, Bool]
+  created_rts : Map[Int64, gpu::RenderTargetDesc]
+  created_rt_descs : Array[(Int64, gpu::RenderTargetDesc)]
+  created_pipeline_samples : Array[Int]
+  pipeline_samples : Map[Int64, Int]
+  rt_color_textures : Map[Int64, Array[Int64]]
+  rt_depth_textures : Map[Int64, Array[Int64]]
+  destroyed_targets : Array[Int64]
+  double_destroyed : Array[String]
+  invalid_uses : Array[String]
+  render_passes : Array[(Int64, Int, Int, Int, Int, Int)]
+  pass_draws : Array[Array[SpyDrawRecord]]
+  read_targets : Array[Int64]
+  mut fail_next_rt : Bool
+  mut closed : Bool
+  mut backend_name_calls : Int
+  mut create_buffer_calls : Int
+  mut update_buffer_calls : Int
+  mut create_texture_calls : Int
+  mut generate_mipmaps_calls : Int
+  mut create_sampler_calls : Int
+  mut create_rt_calls : Int
+  mut create_pipeline_calls : Int
+  mut create_pipelines_calls : Int
+  mut read_rgba8_calls : Int
+  mut close_calls : Int
+}
+
+fn SpyState::new() -> SpyState {
+  SpyState::{
+    next_id: 1L,
+    live_buffers: Map::new(),
+    live_textures: Map::new(),
+    live_samplers: Map::new(),
+    live_targets: Map::new(),
+    live_pipelines: Map::new(),
+    external_targets: Map::new(),
+    created_rts: Map::new(),
+    created_rt_descs: [],
+    created_pipeline_samples: [],
+    pipeline_samples: Map::new(),
+    rt_color_textures: Map::new(),
+    rt_depth_textures: Map::new(),
+    destroyed_targets: [],
+    double_destroyed: [],
+    invalid_uses: [],
+    render_passes: [],
+    pass_draws: [],
+    read_targets: [],
+    fail_next_rt: false,
+    closed: false,
+    backend_name_calls: 0,
+    create_buffer_calls: 0,
+    update_buffer_calls: 0,
+    create_texture_calls: 0,
+    generate_mipmaps_calls: 0,
+    create_sampler_calls: 0,
+    create_rt_calls: 0,
+    create_pipeline_calls: 0,
+    create_pipelines_calls: 0,
+    read_rgba8_calls: 0,
+    close_calls: 0,
+  }
+}
+
+fn SpyState::rt_has_color_tex(self : SpyState, rt_id : Int64, tex_id : Int64) -> Bool {
+  match self.rt_color_textures.get(rt_id) {
+    Some(list) => {
+      for id in list {
+        if id == tex_id {
+          return true
+        }
+      }
+      false
+    }
+    None => false
+  }
+}
+
+fn SpyState::alloc(self : SpyState) -> Int64 {
+  let id = self.next_id
+  self.next_id = id + 1L
+  id
+}
+
+fn SpyState::register_external_target(self : SpyState, id : Int64) -> RenderTargetId {
+  self.external_targets.set(id, true)
+  RenderTargetId::{ id }
+}
+
+fn SpyState::is_valid_target(self : SpyState, id : Int64) -> Bool {
+  self.live_targets.contains(id) || self.external_targets.contains(id)
+}
+
+fn SpyState::snapshot(self : SpyState) -> (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int) {
+  (
+    self.create_buffer_calls,
+    self.update_buffer_calls,
+    self.create_texture_calls,
+    self.generate_mipmaps_calls,
+    self.create_sampler_calls,
+    self.create_rt_calls,
+    self.create_pipeline_calls,
+    self.create_pipelines_calls,
+    self.render_passes.length(),
+    self.read_rgba8_calls,
+    self.destroyed_targets.length(),
+    self.close_calls,
+  )
+}
+
+fn SpyState::assert_no_leaks(self : SpyState, what : String) -> Unit {
+  if self.live_buffers.length() != 0 ||
+  self.live_textures.length() != 0 ||
+  self.live_samplers.length() != 0 ||
+  self.live_targets.length() != 0 ||
+  self.live_pipelines.length() != 0 {
+    panic(
+      "\{what}: leaked resources buffers=\{self.live_buffers.length()} textures=\{self.live_textures.length()} samplers=\{self.live_samplers.length()} targets=\{self.live_targets.length()} pipelines=\{self.live_pipelines.length()}",
+    )
+  }
+  if self.double_destroyed.length() != 0 {
+    panic("\{what}: double destroyed handles: \{self.double_destroyed[0]}")
+  }
+  if self.invalid_uses.length() != 0 {
+    panic("\{what}: invalid handle uses: \{self.invalid_uses[0]}")
+  }
+}
+
+fn SpyState::backend(self : SpyState) -> GpuBackend {
+  let s = self
+  GpuBackend::{
+    backend_name: fn() {
+      if s.closed {
+        panic("backend_name called after close")
+      }
+      s.backend_name_calls = s.backend_name_calls + 1
+      "gles3"
+    },
+    create_buffer: fn(_usage, _data) {
+      s.create_buffer_calls = s.create_buffer_calls + 1
+      let id = s.alloc()
+      s.live_buffers.set(id, true)
+      Ok(BufferId::{ id })
+    },
+    update_buffer: fn(buf, _offset, _data) {
+      s.update_buffer_calls = s.update_buffer_calls + 1
+      if !s.live_buffers.contains(buf.id) {
+        s.invalid_uses.push("update_buffer:\{buf.id}")
+        return Err(gpu::GpuError::InvalidHandle)
+      }
+      Ok(())
+    },
+    destroy_buffer: fn(buf) {
+      if s.live_buffers.contains(buf.id) {
+        s.live_buffers.remove(buf.id)
+      } else {
+        s.double_destroyed.push("buffer:\{buf.id}")
+      }
+    },
+    create_texture_2d: fn(_w, _h, _fmt, _mips, _data) {
+      s.create_texture_calls = s.create_texture_calls + 1
+      let id = s.alloc()
+      s.live_textures.set(id, true)
+      Ok(TextureId::{ id })
+    },
+    destroy_texture_2d: fn(tex) {
+      if s.live_textures.contains(tex.id) {
+        s.live_textures.remove(tex.id)
+      } else {
+        s.double_destroyed.push("texture:\{tex.id}")
+      }
+    },
+    generate_mipmaps: fn(tex) {
+      s.generate_mipmaps_calls = s.generate_mipmaps_calls + 1
+      if !s.live_textures.contains(tex.id) {
+        s.invalid_uses.push("generate_mipmaps:\{tex.id}")
+        return Err(gpu::GpuError::InvalidHandle)
+      }
+      Ok(())
+    },
+    create_sampler: fn(_desc) {
+      s.create_sampler_calls = s.create_sampler_calls + 1
+      let id = s.alloc()
+      s.live_samplers.set(id, true)
+      Ok(SamplerId::{ id })
+    },
+    destroy_sampler: fn(samp) {
+      if s.live_samplers.contains(samp.id) {
+        s.live_samplers.remove(samp.id)
+      } else {
+        s.double_destroyed.push("sampler:\{samp.id}")
+      }
+    },
+    create_render_target_ex: fn(desc) {
+      s.create_rt_calls = s.create_rt_calls + 1
+      if s.fail_next_rt {
+        s.fail_next_rt = false
+        return Err(gpu::GpuError::OutOfMemory)
+      }
+      let id = s.alloc()
+      s.live_targets.set(id, true)
+      s.created_rts.set(id, desc)
+      s.created_rt_descs.push((id, desc))
+      Ok(RenderTargetId::{ id })
+    },
+    render_target_texture: fn(rt) {
+      if !s.live_targets.contains(rt.id) {
+        s.invalid_uses.push("render_target_texture:\{rt.id}")
+        return Err(gpu::GpuError::InvalidHandle)
+      }
+      let id = s.alloc()
+      s.live_textures.set(id, true)
+      let list = s.rt_color_textures.get(rt.id).unwrap_or([])
+      list.push(id)
+      s.rt_color_textures.set(rt.id, list)
+      Ok(TextureId::{ id })
+    },
+    render_target_depth_texture: fn(rt) {
+      if !s.live_targets.contains(rt.id) {
+        s.invalid_uses.push("render_target_depth_texture:\{rt.id}")
+        return Err(gpu::GpuError::InvalidHandle)
+      }
+      let id = s.alloc()
+      s.live_textures.set(id, true)
+      let list = s.rt_depth_textures.get(rt.id).unwrap_or([])
+      list.push(id)
+      s.rt_depth_textures.set(rt.id, list)
+      Ok(TextureId::{ id })
+    },
+    destroy_render_target: fn(rt) {
+      s.destroyed_targets.push(rt.id)
+      if s.live_targets.contains(rt.id) {
+        s.live_targets.remove(rt.id)
+      } else {
+        s.double_destroyed.push("target:\{rt.id}")
+      }
+    },
+    create_pipeline_with: fn(desc, _opts) {
+      s.create_pipeline_calls = s.create_pipeline_calls + 1
+      s.created_pipeline_samples.push(desc.sample_count)
+      let id = s.alloc()
+      s.live_pipelines.set(id, true)
+      s.pipeline_samples.set(id, desc.sample_count)
+      Ok(PipelineId::{ id })
+    },
+    create_pipelines_with: fn(items) {
+      s.create_pipelines_calls = s.create_pipelines_calls + 1
+      let out : Array[PipelineId] = []
+      for item in items {
+        s.created_pipeline_samples.push(item.0.sample_count)
+        let id = s.alloc()
+        s.live_pipelines.set(id, true)
+        s.pipeline_samples.set(id, item.0.sample_count)
+        out.push(PipelineId::{ id })
+      }
+      Ok(out)
+    },
+    destroy_pipeline: fn(pipe) {
+      if s.live_pipelines.contains(pipe.id) {
+        s.live_pipelines.remove(pipe.id)
+      } else {
+        s.double_destroyed.push("pipeline:\{pipe.id}")
+      }
+    },
+    render_pass_instanced: fn(rt, pass, draws) {
+      if !s.is_valid_target(rt.id) {
+        s.invalid_uses.push("render_pass_target:\{rt.id}")
+        return Err(gpu::GpuError::InvalidHandle)
+      }
+      let records : Array[SpyDrawRecord] = []
+      for d in draws {
+        if !s.live_pipelines.contains(d.call.pipeline.id) {
+          s.invalid_uses.push("render_pass_pipeline:\{d.call.pipeline.id}")
+          return Err(gpu::GpuError::InvalidHandle)
+        }
+        if !s.live_buffers.contains(d.call.vertex_buffer.id) {
+          s.invalid_uses.push("render_pass_vertex:\{d.call.vertex_buffer.id}")
+          return Err(gpu::GpuError::InvalidHandle)
+        }
+        if d.call.index_buffer is Some(ib) && !s.live_buffers.contains(ib.id) {
+          s.invalid_uses.push("render_pass_index:\{ib.id}")
+          return Err(gpu::GpuError::InvalidHandle)
+        }
+        for eb in d.extra_vertex_buffers {
+          if !s.live_buffers.contains(eb.id) {
+            s.invalid_uses.push("render_pass_extra:\{eb.id}")
+            return Err(gpu::GpuError::InvalidHandle)
+          }
+        }
+        for u in d.call.uniforms {
+          if !s.live_buffers.contains(u.1.id) {
+            s.invalid_uses.push("render_pass_uniform:\{u.1.id}")
+            return Err(gpu::GpuError::InvalidHandle)
+          }
+        }
+        let bound_tex : Array[Int64] = []
+        for t in d.call.textures {
+          if !s.live_textures.contains(t.2.id) {
+            s.invalid_uses.push("render_pass_texture:\{t.2.id}")
+            return Err(gpu::GpuError::InvalidHandle)
+          }
+          if !s.live_samplers.contains(t.3.id) {
+            s.invalid_uses.push("render_pass_sampler:\{t.3.id}")
+            return Err(gpu::GpuError::InvalidHandle)
+          }
+          bound_tex.push(t.2.id)
+        }
+        records.push(SpyDrawRecord::{
+          pipeline_id: d.call.pipeline.id,
+          scissor: d.call.scissor,
+          instance_count: d.instance_count,
+          bound_texture_ids: bound_tex,
+        })
+      }
+      s.render_passes.push((rt.id, pass.viewport_x, pass.viewport_y, pass.viewport_w, pass.viewport_h, draws.length()))
+      s.pass_draws.push(records)
+      Ok(())
+    },
+    read_rgba8: fn(rt) {
+      s.read_rgba8_calls = s.read_rgba8_calls + 1
+      s.read_targets.push(rt.id)
+      if !s.is_valid_target(rt.id) {
+        s.invalid_uses.push("read_rgba8:\{rt.id}")
+        return Err(gpu::GpuError::InvalidHandle)
+      }
+      Ok(Bytes::new(4))
+    },
+    close: fn() {
+      s.closed = true
+      s.close_calls = s.close_calls + 1
+    },
+  }
+}
+
+fn textured_lit_scene() -> (core::Object3D, core::Object3D) {
+  let scene = core::Scene::new()
+  let data = Bytes::new(16)
+  let raw = [255, 64, 32, 255, 32, 192, 255, 255, 128, 255, 64, 255, 255, 255, 255, 255]
+  for i, v in raw {
+    data[i] = v.to_byte()
+  }
+  let tex = textures::DataTexture::new(data, 2, 2)
+  let mat = materials::MeshStandardMaterial::new(color=0xffffff, roughness=0.4, metalness=0.1)
+  mat.map = Some(tex)
+  let mesh = core::Mesh::new(geometries::BoxGeometry::new(width=1.0, height=1.0, depth=1.0), mat)
+  scene.add(mesh)
+  let light = lights::DirectionalLight::new(color=0xffffff, intensity=2.0)
+  light.set_position(2.0, 3.0, 4.0)
+  light.cast_shadow = true
+  scene.add(light)
+  let cam = core::PerspectiveCamera::new(fov=50.0, aspect=320.0 / 200.0, near=0.1, far=50.0)
+  cam.set_position(0.0, 0.0, 4.0)
+  (scene, cam)
+}
+
+fn minimal_pipeline_desc() -> (gpu::PipelineDesc, gpu::PipelineOptions) {
+  let desc = gpu::PipelineDesc::{
+    glsl_vertex: "#version 300 es\nlayout(location = 0) in vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n",
+    glsl_fragment: "#version 300 es\nprecision mediump float;\nout vec4 o;\nvoid main() { o = vec4(1.0, 0.0, 0.0, 1.0); }\n",
+    msl_source: "using namespace metal;\nstruct VIn { float2 p [[attribute(0)]]; };\nvertex float4 vs(VIn in [[stage_in]]) { return float4(in.p, 0.0, 1.0); }\nfragment float4 fs() { return float4(1.0, 0.0, 0.0, 1.0); }\n",
+    msl_vertex_entry: "vs",
+    msl_fragment_entry: "fs",
+    uniform_blocks: [],
+    texture_bindings: [],
+    vertex_layout: gpu::VertexBufferLayout::{ stride: 8, attrs: [gpu::VertexAttr::{ location: 0, format: .Float32x2, offset: 0 }] },
+    color_format: .Rgba8Unorm,
+    has_depth: false,
+    sample_count: 1,
+    topology: .TriangleList,
+    cull_mode: .None,
+    front_face: .Ccw,
+    depth_state: gpu::DepthState::{ test_enabled: false, write_enabled: false, compare: .Always },
+    blend_state: gpu::BlendState::{
+      enabled: false,
+      src_rgb: .One,
+      dst_rgb: .Zero,
+      op_rgb: .Add,
+      src_alpha: .One,
+      dst_alpha: .Zero,
+      op_alpha: .Add,
+    },
+  }
+  let opts = gpu::PipelineOptions::{
+    ..gpu::PipelineOptions::default(),
+    hlsl: Some(gpu::HlslShader::{
+      source: "struct VIn { float2 p : ATTR0; };\nfloat4 vs(VIn i) : SV_Position { return float4(i.p, 0.0, 1.0); }\nfloat4 fs() : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }\n",
+      vertex_entry: "vs",
+      fragment_entry: "fs",
+    }),
+  }
+  (desc, opts)
+}
+
+fn depth_sample_pipeline_desc() -> (gpu::PipelineDesc, gpu::PipelineOptions) {
+  let desc = gpu::PipelineDesc::{
+    glsl_vertex: "#version 300 es\nlayout(location = 0) in vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n",
+    glsl_fragment: "#version 300 es\nprecision mediump float;\nuniform highp sampler2D u_tex;\nout vec4 o;\nvoid main() { float d = texture(u_tex, vec2(0.5, 0.5)).r; o = vec4(d, d, d, 1.0); }\n",
+    msl_source: "#include <metal_stdlib>\nusing namespace metal;\nstruct VIn { float2 p [[attribute(0)]]; };\nvertex float4 vs(VIn in [[stage_in]]) { return float4(in.p, 0.0, 1.0); }\nfragment float4 fs(depth2d<float> u_tex [[texture(0)]], sampler u_samp [[sampler(0)]]) { float d = u_tex.sample(u_samp, float2(0.5, 0.5)); return float4(d, d, d, 1.0); }\n",
+    msl_vertex_entry: "vs",
+    msl_fragment_entry: "fs",
+    uniform_blocks: [],
+    texture_bindings: [(0, 0, "u_tex")],
+    vertex_layout: gpu::VertexBufferLayout::{ stride: 8, attrs: [gpu::VertexAttr::{ location: 0, format: .Float32x2, offset: 0 }] },
+    color_format: .Rgba8Unorm,
+    has_depth: false,
+    sample_count: 1,
+    topology: .TriangleList,
+    cull_mode: .None,
+    front_face: .Ccw,
+    depth_state: gpu::DepthState::{ test_enabled: false, write_enabled: false, compare: .Always },
+    blend_state: gpu::BlendState::{
+      enabled: false,
+      src_rgb: .One,
+      dst_rgb: .Zero,
+      op_rgb: .Add,
+      src_alpha: .One,
+      dst_alpha: .Zero,
+      op_alpha: .Add,
+    },
+  }
+  let opts = gpu::PipelineOptions::{
+    ..gpu::PipelineOptions::default(),
+    hlsl: Some(gpu::HlslShader::{
+      source: "Texture2D<float> u_tex : register(t0);\nSamplerState u_samp : register(s0);\nstruct VIn { float2 p : ATTR0; };\nfloat4 vs(VIn i) : SV_Position { return float4(i.p, 0.0, 1.0); }\nfloat4 fs() : SV_Target { float d = u_tex.Sample(u_samp, float2(0.5, 0.5)); return float4(d, d, d, 1.0); }\n",
+      vertex_entry: "vs",
+      fragment_entry: "fs",
+    }),
+  }
+  (desc, opts)
+}
+
+test "spy backend: external_target renders directly with zero readback, borrowed dispose, and zero leaks" {
+  let spy = SpyState::new()
+  let ext_rt = spy.register_external_target(9001L)
+  let ext_rt_2 = spy.register_external_target(9002L)
+  let r = WebGLRenderer::new_with_backend(spy.backend(), 320, 200)
+  r.set_external_target(Some((ext_rt, 320, 200)))
+  if r.drawing_buffer_size() != (320, 200) {
+    panic("external drawing_buffer_size mismatch")
+  }
+  let (scene, cam) = textured_lit_scene()
+  match r.render(scene, cam) {
+    Ok(_) => ()
+    Err(e) => panic("render to external target failed: \{e}")
+  }
+  if spy.render_passes.length() != 1 {
+    panic("expected 1 render pass, got \{spy.render_passes.length()}")
+  }
+  let (target_id, vx, vy, vw, vh, draw_count) = spy.render_passes[0]
+  if target_id != ext_rt.id || vx != 0 || vy != 0 || vw != 320 || vh != 200 || draw_count <= 0 {
+    panic("unexpected pass: target=\{target_id} vp=(\{vx},\{vy},\{vw},\{vh}) draws=\{draw_count}")
+  }
+  if spy.read_rgba8_calls != 0 || spy.create_rt_calls != 0 {
+    panic("expected 0 read_rgba8 and 0 internal RT allocations")
+  }
+  if spy.create_buffer_calls == 0 || spy.create_texture_calls == 0 || spy.create_sampler_calls == 0 {
+    panic("expected mesh/texture/sampler uploads on spy backend")
+  }
+  // Valid resizes under external_target update logical size without touching render targets.
+  match r.set_size(640, 480) {
+    Ok(_) => ()
+    Err(e) => panic("set_size failed: \{e}")
+  }
+  match r.set_pixel_ratio(2.0) {
+    Ok(_) => ()
+    Err(e) => panic("set_pixel_ratio failed: \{e}")
+  }
+  // Invalid size returns Err and keeps previous logical size intact.
+  if r.set_size(0, 0) is Ok(_) {
+    panic("expected set_size(0, 0) to fail")
+  }
+  if r.get_size() != (640, 480) {
+    panic("set_size(0, 0) mutated logical size")
+  }
+  if spy.create_rt_calls != 0 || spy.destroyed_targets.length() != 0 {
+    panic("set_size/set_pixel_ratio touched render targets under external_target")
+  }
+  // Replacing the external target must not destroy the previous external target.
+  r.set_external_target(Some((ext_rt_2, 400, 300)))
+  if r.drawing_buffer_size() != (400, 300) || spy.destroyed_targets.length() != 0 {
+    panic("replacing external_target behaved unexpectedly")
+  }
+  match r.render(scene, cam) {
+    Ok(_) => ()
+    Err(e) => panic("render to replaced external target failed: \{e}")
+  }
+  let (t2, _, _, w2, h2, _) = spy.render_passes[spy.render_passes.length() - 1]
+  if t2 != ext_rt_2.id || w2 != 400 || h2 != 300 || spy.read_rgba8_calls != 0 {
+    panic("expected pass on ext_rt_2 (400x300) with 0 readbacks")
+  }
+  // Explicit read_pixels_rgba routes directly to backend.read_rgba8 for the active external target.
+  match r.read_pixels_rgba() {
+    Ok(_) => ()
+    Err(e) => panic("read_pixels_rgba failed: \{e}")
+  }
+  if spy.read_rgba8_calls != 1 || spy.read_targets[0] != ext_rt_2.id {
+    panic("explicit read_pixels_rgba did not route to ext_rt_2")
+  }
+  // Switching back to None refreshes drawing_buffer_size without allocating eagerly or destroying ext_rt_2.
+  r.set_external_target(None)
+  let (dbw, dbh) = r.drawing_buffer_size()
+  if dbw != 1280 || dbh != 960 {
+    panic("expected refreshed drawing_buffer_size (1280, 960), got (\{dbw}, \{dbh})")
+  }
+  match r.set_size(160, 100) {
+    Ok(_) => ()
+    Err(e) => panic("set_size after clearing external target failed: \{e}")
+  }
+  match r.set_pixel_ratio(1.0) {
+    Ok(_) => ()
+    Err(e) => panic("set_pixel_ratio(1.0) failed: \{e}")
+  }
+  if spy.destroyed_targets.length() != 0 || spy.create_rt_calls != 0 {
+    panic("clearing external_target should not destroy external or eagerly allocate internal target")
+  }
+  match r.render(scene, cam) {
+    Ok(_) => ()
+    Err(e) => panic("render to restored internal backbuffer failed: \{e}")
+  }
+  if spy.create_rt_calls != 1 {
+    panic("expected 1 lazy internal backbuffer allocation, got \{spy.create_rt_calls}")
+  }
+  let (t3, _, _, w3, h3, _) = spy.render_passes[spy.render_passes.length() - 1]
+  if t3 == ext_rt.id || t3 == ext_rt_2.id || w3 != 160 || h3 != 100 {
+    panic("expected restored pass on internal backbuffer (160x100), got target=\{t3} size=\{w3}x\{h3}")
+  }
+  // Default owns_backend=false: dispose() frees every internal resource without closing the host backend.
+  r.dispose()
+  spy.assert_no_leaks("dispose after external_target cycle")
+  for id in spy.destroyed_targets {
+    if id == ext_rt.id || id == ext_rt_2.id {
+      panic("external target \{id} was destroyed by renderer")
+    }
+  }
+  if spy.close_calls != 0 {
+    panic("borrowed backend must not be closed by dispose(), got \{spy.close_calls}")
+  }
+  // Calling dispose() twice is a safe no-op.
+  r.dispose()
+  if spy.close_calls != 0 || spy.double_destroyed.length() != 0 {
+    panic("second dispose was not idempotent")
+  }
+}
+
+test "spy backend: owns_backend=true closes once and disposed renderer rejects all GPU calls" {
+  let spy = SpyState::new()
+  let ext_rt = spy.register_external_target(9050L)
+  let r = WebGLRenderer::new_with_backend(spy.backend(), 32, 32, owns_backend=true)
+  if spy.backend_name_calls != 1 {
+    panic("expected backend_name to be cached once at construction, got \{spy.backend_name_calls}")
+  }
+  r.set_external_target(Some((ext_rt, 32, 32)))
+  let (scene, cam) = textured_lit_scene()
+  match r.render(scene, cam) {
+    Ok(_) => ()
+    Err(e) => panic("render failed: \{e}")
+  }
+  r.dispose()
+  r.dispose()
+  if spy.close_calls != 1 {
+    panic("expected owns_backend=true to close exactly once, got \{spy.close_calls}")
+  }
+  if r.backend_name() != "gles3" || spy.backend_name_calls != 1 {
+    panic("expected cached backend_name after close with 1 total backend call, got name=\{r.backend_name()} calls=\{spy.backend_name_calls}")
+  }
+  spy.assert_no_leaks("dispose with owns_backend=true")
+  let before = spy.snapshot()
+  if r.render(scene, cam) is Ok(_) {
+    panic("render after dispose must fail")
+  }
+  if r.clear() is Ok(_) {
+    panic("clear after dispose must fail")
+  }
+  if r.clear_color_buffer() is Ok(_) || r.clear_depth_buffer() is Ok(_) {
+    panic("clear_* after dispose must fail")
+  }
+  if r.read_pixels_rgba() is Ok(_) {
+    panic("read_pixels_rgba after dispose must fail")
+  }
+  if r.to_png() is Ok(_) {
+    panic("to_png after dispose must fail")
+  }
+  if r.set_size(64, 64) is Ok(_) || r.set_pixel_ratio(2.0) is Ok(_) {
+    panic("set_size/set_pixel_ratio after dispose must fail")
+  }
+  if r.compile(scene, cam) is Ok(_) || r.compile_passes([(scene, cam, None)]) is Ok(_) || r.end_compile_batch() is Ok(_) {
+    panic("compile* after dispose must fail")
+  }
+  let eq = textures::DataTexture::new(Bytes::new(16), 2, 2)
+  eq.mapping = .EquirectangularReflectionMapping
+  if PMREMGenerator::new(r).from_equirectangular(eq) is Ok(_) {
+    panic("PMREMGenerator::from_equirectangular after dispose must fail")
+  }
+  r.set_external_target(None)
+  r.begin_compile_batch()
+  r.cancel_compile_batch()
+  if spy.snapshot() != before {
+    panic("disposed renderer touched the GPU backend")
+  }
+  spy.assert_no_leaks("calls after dispose")
+}
+
+test "spy backend: shadow depth-only RT, offscreen RT readback, 4x MSAA, pre-allocated backbuffer release, scissor and composite back to ext_rt" {
+  let spy = SpyState::new()
+  let ext_rt = spy.register_external_target(9100L)
+  let r = WebGLRenderer::new_with_backend(spy.backend(), 128, 96, antialias=true)
+  r.shadow_map_enabled = true
+  let (scene, cam) = textured_lit_scene()
+  let inst = core::InstancedMesh::new(
+    geometries::PlaneGeometry::new(width=0.5, height=0.5),
+    materials::MeshBasicMaterial::new(color=0x00ff88),
+    2,
+  )
+  match inst.instances() {
+    Some(i) => {
+      i.set_matrix_at(0, math::Matrix4::make_translation(-0.5, 0.0, 0.0))
+      i.set_matrix_at(1, math::Matrix4::make_translation(0.5, 0.0, 0.0))
+    }
+    None => panic("expected InstancedMesh")
+  }
+  scene.add(inst)
+  // First render allocates a 4x MSAA internal backbuffer.
+  match r.render(scene, cam) {
+    Ok(_) => ()
+    Err(e) => panic("initial MSAA internal render failed: \{e}")
+  }
+  let mut internal_rt_id = -1L
+  for item in spy.created_rt_descs {
+    if item.1.color_format is Some(_) && item.1.sample_count == 4 {
+      internal_rt_id = item.0
+    }
+  }
+  if internal_rt_id < 0L {
+    panic("expected 4x MSAA internal backbuffer creation")
+  }
+  // Switching to external_target must immediately destroy the old internal backbuffer.
+  r.set_external_target(Some((ext_rt, 128, 96)))
+  let mut destroyed_internal = false
+  for id in spy.destroyed_targets {
+    if id == internal_rt_id {
+      destroyed_internal = true
+    }
+  }
+  if !destroyed_internal {
+    panic("switching to external_target did not release the previous internal backbuffer")
+  }
+  // Verify direct MSAA render to ext_rt submits 4x MSAA pipelines and instanced draws.
+  let passes_before_ext = spy.render_passes.length()
+  match r.render(scene, cam) {
+    Ok(_) => ()
+    Err(e) => panic("direct MSAA render to ext_rt failed: \{e}")
+  }
+  let mut saw_ext_msaa_draw = false
+  let mut saw_ext_instanced = false
+  for i in passes_before_ext..spy.render_passes.length() {
+    if spy.render_passes[i].0 == ext_rt.id {
+      for d in spy.pass_draws[i] {
+        if spy.pipeline_samples.get(d.pipeline_id) == Some(4) {
+          saw_ext_msaa_draw = true
+        }
+        if d.instance_count == 2 {
+          saw_ext_instanced = true
+        }
+      }
+    }
+  }
+  if !saw_ext_msaa_draw || !saw_ext_instanced {
+    panic("expected 4x MSAA pipeline and instance_count==2 draw directly on ext_rt")
+  }
+  // Verify at least one 4x MSAA pipeline was created for the antialiased main target.
+  let mut saw_msaa_pipe = false
+  for sc in spy.created_pipeline_samples {
+    if sc == 4 {
+      saw_msaa_pipe = true
+    }
+  }
+  if !saw_msaa_pipe {
+    panic("expected 4x MSAA pipeline for antialiased renderer")
+  }
+  // Render into an offscreen color RT with depth texture and mipmaps, and read it back explicitly.
+  let offscreen = textures::RenderTarget::new(64, 64, depth_buffer=true)
+  offscreen.texture.generate_mipmaps = true
+  offscreen.texture.min_filter = .LinearMipmapLinear
+  offscreen.depth_texture = Some(textures::DepthTexture::new(64, 64))
+  r.set_render_target(target=offscreen)
+  let passes_before_offscreen = spy.render_passes.length()
+  match r.render(scene, cam) {
+    Ok(_) => ()
+    Err(e) => panic("offscreen render failed: \{e}")
+  }
+  if spy.generate_mipmaps_calls != 1 {
+    panic("expected 1 generate_mipmaps call for offscreen target")
+  }
+  let mut shadow_rt_id = -1L
+  let mut offscreen_rt_id = -1L
+  for item in spy.created_rt_descs {
+    if item.1.color_format is None && item.1.depth_format is Some(_) {
+      shadow_rt_id = item.0
+    } else if item.1.color_format is Some(_) && item.1.width == 64 && item.1.height == 64 && item.1.mipmaps {
+      offscreen_rt_id = item.0
+    }
+  }
+  if shadow_rt_id < 0L || offscreen_rt_id < 0L {
+    panic("missing expected depth-only shadow RT or 64x64 mipmapped offscreen RT")
+  }
+  let mut saw_shadow_pass = false
+  let mut saw_offscreen_pass = false
+  for i in passes_before_offscreen..spy.render_passes.length() {
+    let tid = spy.render_passes[i].0
+    if tid == shadow_rt_id {
+      saw_shadow_pass = true
+    } else if tid == offscreen_rt_id {
+      saw_offscreen_pass = true
+    }
+  }
+  if !saw_shadow_pass || !saw_offscreen_pass {
+    panic("expected distinct shadow depth-only pass and offscreen color pass")
+  }
+  match r.read_pixels_rgba() {
+    Ok(_) => ()
+    Err(e) => panic("offscreen read_pixels_rgba failed: \{e}")
+  }
+  if spy.read_rgba8_calls != 1 || spy.read_targets[0] != offscreen_rt_id {
+    panic("read_pixels_rgba while offscreen bound did not read offscreen_rt_id")
+  }
+  // Composite the offscreen texture back to main output (ext_rt) with scissor active (no readback).
+  let post_scene = core::Scene::new()
+  post_scene.add(
+    core::Mesh::new(
+      geometries::PlaneGeometry::new(width=2.0, height=2.0),
+      materials::MeshBasicMaterial::new(map=offscreen.texture),
+    ),
+  )
+  r.set_render_target()
+  r.set_scissor(Some((8, 8, 64, 48)))
+  r.set_scissor_test(true)
+  let passes_before_post = spy.render_passes.length()
+  match r.render(post_scene, ortho()) {
+    Ok(_) => ()
+    Err(e) => panic("scissor composite render to external target failed: \{e}")
+  }
+  if spy.read_rgba8_calls != 1 {
+    panic("composite render to external_target must not invoke read_rgba8")
+  }
+  if spy.render_passes.length() - passes_before_post < 2 {
+    panic("expected scissor clear pass and composite draw pass on ext_rt")
+  }
+  let want_scissor = Some((8, 40, 64, 48))
+  let mut saw_scissor_clear = false
+  let mut saw_composite_draw = false
+  for i in passes_before_post..spy.render_passes.length() {
+    let p = spy.render_passes[i]
+    if p.0 != ext_rt.id {
+      panic("expected scissor clear and composite pass on ext_rt, got \{p.0}")
+    }
+    for d in spy.pass_draws[i] {
+      if d.scissor != want_scissor {
+        let got_sc = match d.scissor {
+          Some((sx, sy, sw, sh)) => "Some((\{sx}, \{sy}, \{sw}, \{sh}))"
+          None => "None"
+        }
+        panic("expected scissor Some((8, 40, 64, 48)), got \{got_sc}")
+      }
+      if spy.pipeline_samples.get(d.pipeline_id) != Some(4) {
+        let got_sp = match spy.pipeline_samples.get(d.pipeline_id) {
+          Some(n) => "Some(\{n})"
+          None => "None"
+        }
+        panic("expected 4x MSAA pipeline on ext_rt draw, got \{got_sp}")
+      }
+      if i == passes_before_post {
+        saw_scissor_clear = true
+      } else {
+        for tex_id in d.bound_texture_ids {
+          if spy.rt_has_color_tex(offscreen_rt_id, tex_id) && d.instance_count >= 1 {
+            saw_composite_draw = true
+          }
+        }
+      }
+    }
+  }
+  if !saw_scissor_clear {
+    panic("expected scissor clear draw on ext_rt")
+  }
+  if !saw_composite_draw {
+    panic("expected composite draw on ext_rt binding offscreen color texture with instance_count >= 1")
+  }
+  r.dispose()
+  spy.assert_no_leaks("dispose after shadow + offscreen + 4x MSAA + scissor + composite")
+  for id in spy.destroyed_targets {
+    if id == ext_rt.id {
+      panic("external target was destroyed by renderer")
+    }
+  }
+}
+
+test "spy backend: invalid external target sizes, NaN/overflow pixel ratio, and atomic rollback on RT alloc failure" {
+  let spy = SpyState::new()
+  let ext_rt = spy.register_external_target(9200L)
+  let r = WebGLRenderer::new_with_backend(spy.backend(), 0, 0)
+  let (scene, cam) = textured_lit_scene()
+  for bad in [(0, 200), (320, 0), (-16, -8)] {
+    let (bw, bh) = bad
+    r.set_external_target(Some((ext_rt, bw, bh)))
+    let (dw, dh) = r.drawing_buffer_size()
+    if dw < 0 || dh < 0 {
+      panic("negative drawing_buffer_size (\{dw}, \{dh}) for invalid external target \{bw}x\{bh}")
+    }
+    if r.render(scene, cam) is Ok(_) ||
+    r.clear() is Ok(_) ||
+    r.read_pixels_rgba() is Ok(_) ||
+    r.to_png() is Ok(_) {
+      panic("expected error for invalid external target \{bw}x\{bh}")
+    }
+  }
+  if spy.render_passes.length() != 0 || spy.read_rgba8_calls != 0 || spy.create_rt_calls != 0 {
+    panic("invalid external targets must not hit GPU pass, readback, or RT creation")
+  }
+  // NaN, Inf, zero, negative, and overflowing pixel ratios must be rejected without mutating state.
+  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+  for bad_ratio in [nan, inf, 0.0, -2.0, 1.0e20] {
+    if r.set_pixel_ratio(bad_ratio) is Ok(_) {
+      panic("expected set_pixel_ratio error for \{bad_ratio}")
+    }
+  }
+  if r.get_pixel_ratio() != 1.0 {
+    panic("invalid pixel ratio mutated state to \{r.get_pixel_ratio()}")
+  }
+  // Valid external target works even when renderer started with (0, 0) logical size.
+  r.set_external_target(Some((ext_rt, 64, 64)))
+  let deg_scene = core::Scene::new()
+  let flat = core::Mesh::new(
+    geometries::PlaneGeometry::new(width=2.0, height=2.0),
+    materials::MeshBasicMaterial::new(color=0xff0000),
+  )
+  flat.set_scale(0.0, 0.0, 0.0)
+  deg_scene.add(flat)
+  let g = core::BufferGeometry::new()
+  g.set_attribute("position", core::BufferAttribute::float32([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 3))
+  g.set_attribute("normal", core::BufferAttribute::float32([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 3))
+  deg_scene.add(core::Mesh::new(g, materials::MeshStandardMaterial::new(color=0xffffff, roughness=0.0)))
+  deg_scene.add(lights::PointLight::new(color=0xffffff, intensity=10.0, distance=0.0, decay=2.0))
+  match r.render(deg_scene, ortho()) {
+    Ok(_) => ()
+    Err(e) => panic("degenerate scene on external target failed: \{e}")
+  }
+  let (dt, dx, dy, dw, dh, _) = spy.render_passes[0]
+  if dt != ext_rt.id || dx != 0 || dy != 0 || dw != 64 || dh != 64 || spy.read_rgba8_calls != 0 || spy.create_rt_calls != 0 {
+    panic("unexpected pass, readback, or internal RT creation")
+  }
+  r.dispose()
+  spy.assert_no_leaks("dispose after boundary tests")
+  if spy.destroyed_targets.length() != 0 {
+    panic("external target was destroyed during boundary tests")
+  }
+
+  // Atomic rollback when replacing an existing internal backbuffer fails.
+  let spy2 = SpyState::new()
+  let r2 = WebGLRenderer::new_with_backend(spy2.backend(), 32, 24)
+  match r2.render(core::Scene::new(), ortho()) {
+    Ok(_) => ()
+    Err(e) => panic("initial render failed: \{e}")
+  }
+  if r2.get_size() != (32, 24) || r2.get_pixel_ratio() != 1.0 || r2.drawing_buffer_size() != (32, 24) {
+    panic("unexpected initial sizes")
+  }
+  spy2.fail_next_rt = true
+  if r2.set_size(64, 48) is Ok(_) {
+    panic("expected set_size to fail when RT allocation fails")
+  }
+  if r2.get_size() != (32, 24) || r2.get_pixel_ratio() != 1.0 || r2.drawing_buffer_size() != (32, 24) {
+    panic("failed set_size mutated renderer state")
+  }
+  spy2.fail_next_rt = true
+  if r2.set_pixel_ratio(2.0) is Ok(_) {
+    panic("expected set_pixel_ratio to fail when RT allocation fails")
+  }
+  if r2.get_size() != (32, 24) || r2.get_pixel_ratio() != 1.0 || r2.drawing_buffer_size() != (32, 24) {
+    panic("failed set_pixel_ratio mutated renderer state")
+  }
+  if r2.set_pixel_ratio(2.0) is Err(e) {
+    panic("expected set_pixel_ratio(2.0) to succeed: \{e}")
+  }
+  if r2.set_size(2000000000, 10) is Ok(_) {
+    panic("expected set_size overflow to fail")
+  }
+  if r2.get_size() != (32, 24) || r2.get_pixel_ratio() != 2.0 || r2.drawing_buffer_size() != (64, 48) {
+    panic("overflow set_size mutated renderer state")
+  }
+  if r2.set_pixel_ratio(1.0e20) is Ok(_) {
+    panic("expected set_pixel_ratio overflow to fail")
+  }
+  if r2.get_size() != (32, 24) || r2.get_pixel_ratio() != 2.0 || r2.drawing_buffer_size() != (64, 48) {
+    panic("overflow set_pixel_ratio mutated renderer state")
+  }
+  if WebGLRenderer::new(0, 16) is Ok(_) || WebGLRenderer::new(16, -1) is Ok(_) {
+    panic("expected WebGLRenderer::new to reject non-positive dimensions")
+  }
+  r2.dispose()
+  spy2.assert_no_leaks("dispose after rollback test")
+}
+
+test "GpuBackend::from_device isolates handles across instances and ref-counts RT texture views" {
+  let dev_a = match gpu::Device::new_headless() {
+    Ok(d) => d
+    Err(e) => panic("no gpu device A: \{e.message()}")
+  }
+  let dev_b = match gpu::Device::new_headless() {
+    Ok(d) => d
+    Err(e) => panic("no gpu device B: \{e.message()}")
+  }
+  let color_gets : Array[Int] = [0]
+  let depth_gets : Array[Int] = [0]
+  let tex_destroys : Array[Int] = [0]
+  let a = GpuBackend::from_device(dev_a)
+  let b = from_device_with_hooks(
+    dev_b,
+    fn() { color_gets[0] = color_gets[0] + 1 },
+    fn() { depth_gets[0] = depth_gets[0] + 1 },
+    fn() { tex_destroys[0] = tex_destroys[0] + 1 },
+  )
+  let vdata = Bytes::new(24)
+  let tdata = Bytes::new(4)
+  let sdesc = gpu::SamplerDesc::{ wrap_s: .ClampToEdge, wrap_t: .ClampToEdge, mag_filter: .Nearest, min_filter: .Nearest, compare: .None }
+  let rdesc = gpu::RenderTargetDesc::{
+    width: 4,
+    height: 4,
+    color_format: Some(.Rgba8Unorm),
+    depth_format: Some(gpu::TextureFormat::Depth24Stencil8),
+    sample_count: 1,
+    mipmaps: true,
+  }
+  let sample_rdesc = gpu::RenderTargetDesc::{
+    width: 4,
+    height: 4,
+    color_format: Some(.Rgba8Unorm),
+    depth_format: None,
+    sample_count: 1,
+    mipmaps: false,
+  }
+  let (pdesc, popts) = minimal_pipeline_desc()
+  let (dpdesc, dpopts) = depth_sample_pipeline_desc()
+  let buf_a = match (a.create_buffer)(.Vertex, vdata) {
+    Ok(x) => x
+    Err(e) => panic("buf_a: \{e.message()}")
+  }
+  let buf_b = match (b.create_buffer)(.Vertex, vdata) {
+    Ok(x) => x
+    Err(e) => panic("buf_b: \{e.message()}")
+  }
+  let tex_a = match (a.create_texture_2d)(1, 1, .Rgba8Unorm, true, tdata) {
+    Ok(x) => x
+    Err(e) => panic("tex_a: \{e.message()}")
+  }
+  let tex_b = match (b.create_texture_2d)(1, 1, .Rgba8Unorm, true, tdata) {
+    Ok(x) => x
+    Err(e) => panic("tex_b: \{e.message()}")
+  }
+  let samp_a = match (a.create_sampler)(sdesc) {
+    Ok(x) => x
+    Err(e) => panic("samp_a: \{e.message()}")
+  }
+  let samp_b = match (b.create_sampler)(sdesc) {
+    Ok(x) => x
+    Err(e) => panic("samp_b: \{e.message()}")
+  }
+  let rt_a = match (a.create_render_target_ex)(rdesc) {
+    Ok(x) => x
+    Err(e) => panic("rt_a: \{e.message()}")
+  }
+  let rt_b = match (b.create_render_target_ex)(rdesc) {
+    Ok(x) => x
+    Err(e) => panic("rt_b: \{e.message()}")
+  }
+  let pipe_a = match (a.create_pipeline_with)(pdesc, popts) {
+    Ok(x) => x
+    Err(e) => panic("pipe_a: \{e.message()}")
+  }
+  let pipe_b = match (b.create_pipeline_with)(pdesc, popts) {
+    Ok(x) => x
+    Err(e) => panic("pipe_b: \{e.message()}")
+  }
+  if buf_a == buf_b || tex_a == tex_b || samp_a == samp_b || rt_a == rt_b || pipe_a == pipe_b {
+    panic("handle IDs collided across GpuBackend::from_device instances")
+  }
+  let pass = gpu::RenderPassDesc::{
+    clear_color: Some(((0.0).to_float(), (1.0).to_float(), (0.0).to_float(), (1.0).to_float())),
+    clear_depth: None,
+    viewport_x: 0,
+    viewport_y: 0,
+    viewport_w: 4,
+    viewport_h: 4,
+  }
+  let draw_a = BackendInstancedDraw::{
+    call: BackendDrawCall::{
+      pipeline: pipe_a,
+      vertex_buffer: buf_a,
+      index_buffer: None,
+      index_is_u32: false,
+      count: 3,
+      first: 0,
+      uniforms: [],
+      textures: [],
+      scissor: None,
+    },
+    extra_vertex_buffers: [],
+    instance_count: 1,
+  }
+  if (b.update_buffer)(buf_a, 0, vdata) != Err(gpu::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance update_buffer")
+  }
+  if (b.generate_mipmaps)(tex_a) != Err(gpu::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance generate_mipmaps")
+  }
+  if (b.render_target_texture)(rt_a) != Err(gpu::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance render_target_texture")
+  }
+  if (b.render_target_depth_texture)(rt_a) != Err(gpu::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance render_target_depth_texture")
+  }
+  if (b.render_pass_instanced)(rt_a, pass, []) != Err(gpu::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance render_pass target")
+  }
+  if (b.render_pass_instanced)(rt_b, pass, [draw_a]) != Err(gpu::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance render_pass draw handles")
+  }
+  if (b.read_rgba8)(rt_a) != Err(gpu::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance read_rgba8")
+  }
+  // Cross-instance destroys must be safe no-ops and leave B's handles intact.
+  (b.destroy_buffer)(buf_a)
+  (b.destroy_texture_2d)(tex_a)
+  (b.destroy_sampler)(samp_a)
+  (b.destroy_render_target)(rt_a)
+  (b.destroy_pipeline)(pipe_a)
+  // B's own handles remain fully usable.
+  match (b.update_buffer)(buf_b, 0, vdata) {
+    Ok(_) => ()
+    Err(e) => panic("B update_buffer failed after cross-instance ops: \{e.message()}")
+  }
+  match (b.render_pass_instanced)(rt_b, pass, []) {
+    Ok(_) => ()
+    Err(e) => panic("B render_pass_instanced failed: \{e.message()}")
+  }
+  match (b.read_rgba8)(rt_b) {
+    Ok(px) => if px[1].to_int() != 255 { panic("B read_rgba8 got unexpected pixel") }
+    Err(e) => panic("B read_rgba8 failed: \{e.message()}")
+  }
+  let rt_sample = match (b.create_render_target_ex)(sample_rdesc) {
+    Ok(x) => x
+    Err(e) => panic("rt_sample: \{e.message()}")
+  }
+  let depth_pipe = match (b.create_pipeline_with)(dpdesc, dpopts) {
+    Ok(x) => x
+    Err(e) => panic("depth_pipe: \{e.message()}")
+  }
+  let clear_depth_pass = gpu::RenderPassDesc::{
+    clear_color: Some(((0.0).to_float(), (1.0).to_float(), (0.0).to_float(), (1.0).to_float())),
+    clear_depth: Some((1.0).to_float()),
+    viewport_x: 0,
+    viewport_y: 0,
+    viewport_w: 4,
+    viewport_h: 4,
+  }
+  let sample_pass = gpu::RenderPassDesc::{
+    clear_color: Some(((0.0).to_float(), (0.0).to_float(), (0.0).to_float(), (1.0).to_float())),
+    clear_depth: None,
+    viewport_x: 0,
+    viewport_y: 0,
+    viewport_w: 4,
+    viewport_h: 4,
+  }
+  match (b.render_pass_instanced)(rt_b, clear_depth_pass, []) {
+    Ok(_) => ()
+    Err(e) => panic("B clear_depth_pass failed: \{e.message()}")
+  }
+  // Color attachment: double fetch triggers 1 native getter; destroying both triggers 1 native destroy.
+  let view1 = match (b.render_target_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("view1: \{e.message()}")
+  }
+  let view2 = match (b.render_target_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("view2: \{e.message()}")
+  }
+  if view1 == view2 {
+    panic("render_target_texture returned duplicate handle")
+  }
+  if color_gets[0] != 1 || tex_destroys[0] != 0 {
+    panic("expected 1 native color get and 0 destroys, got gets=\{color_gets[0]} destroys=\{tex_destroys[0]}")
+  }
+  (b.destroy_texture_2d)(view1)
+  if tex_destroys[0] != 0 {
+    panic("color view destroyed prematurely while view2 is still live")
+  }
+  match (b.generate_mipmaps)(view2) {
+    Ok(_) => ()
+    Err(e) => panic("view2 invalidated after destroying view1: \{e.message()}")
+  }
+  (b.destroy_texture_2d)(view2)
+  if tex_destroys[0] != 1 {
+    panic("expected 1 native destroy after releasing both color views, got \{tex_destroys[0]}")
+  }
+  // Re-acquiring while parent RT is alive creates a fresh usable view (2nd native get / destroy).
+  let view3 = match (b.render_target_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("view3: \{e.message()}")
+  }
+  if color_gets[0] != 2 {
+    panic("expected 2nd native color get after refcount dropped to zero, got \{color_gets[0]}")
+  }
+  match (b.generate_mipmaps)(view3) {
+    Ok(_) => ()
+    Err(e) => panic("re-acquired view3 failed: \{e.message()}")
+  }
+  (b.destroy_texture_2d)(view3)
+  if tex_destroys[0] != 2 {
+    panic("expected 2 native destroys after releasing view3, got \{tex_destroys[0]}")
+  }
+  // Depth attachment: double fetch triggers 1 native getter; sampling survives destroying first handle.
+  let dview1 = match (b.render_target_depth_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("dview1: \{e.message()}")
+  }
+  let dview2 = match (b.render_target_depth_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("dview2: \{e.message()}")
+  }
+  if dview1 == dview2 {
+    panic("render_target_depth_texture returned duplicate handle")
+  }
+  if depth_gets[0] != 1 || tex_destroys[0] != 2 {
+    panic("expected 1 native depth get and 2 total destroys, got gets=\{depth_gets[0]} destroys=\{tex_destroys[0]}")
+  }
+  (b.destroy_texture_2d)(dview1)
+  if tex_destroys[0] != 2 {
+    panic("depth view destroyed prematurely while dview2 is still live")
+  }
+  let draw_depth = fn(dtex : TextureId) -> BackendInstancedDraw {
+    BackendInstancedDraw::{
+      call: BackendDrawCall::{
+        pipeline: depth_pipe,
+        vertex_buffer: buf_b,
+        index_buffer: None,
+        index_is_u32: false,
+        count: 3,
+        first: 0,
+        uniforms: [],
+        textures: [(0, 0, dtex, samp_b)],
+        scissor: None,
+      },
+      extra_vertex_buffers: [],
+      instance_count: 1,
+    }
+  }
+  match (b.render_pass_instanced)(rt_sample, sample_pass, [draw_depth(dview2)]) {
+    Ok(_) => ()
+    Err(e) => panic("sampling dview2 after destroying dview1 failed: \{e.message()}")
+  }
+  (b.destroy_texture_2d)(dview2)
+  if tex_destroys[0] != 3 {
+    panic("expected 3 total destroys after releasing both depth views, got \{tex_destroys[0]}")
+  }
+  // Re-acquiring depth view while parent RT is alive creates a fresh usable view.
+  let dview3 = match (b.render_target_depth_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("dview3: \{e.message()}")
+  }
+  if depth_gets[0] != 2 {
+    panic("expected 2nd native depth get after refcount dropped to zero, got \{depth_gets[0]}")
+  }
+  match (b.render_pass_instanced)(rt_sample, sample_pass, [draw_depth(dview3)]) {
+    Ok(_) => ()
+    Err(e) => panic("sampling re-acquired dview3 failed: \{e.message()}")
+  }
+  (b.destroy_texture_2d)(dview3)
+  if tex_destroys[0] != 4 {
+    panic("expected 4 total destroys after releasing dview3, got \{tex_destroys[0]}")
+  }
+  // Destroying parent RT before releasing views: new fetches return InvalidHandle and late releases pair 1:1.
+  let c_late1 = match (b.render_target_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("c_late1: \{e.message()}")
+  }
+  let c_late2 = match (b.render_target_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("c_late2: \{e.message()}")
+  }
+  let d_late1 = match (b.render_target_depth_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("d_late1: \{e.message()}")
+  }
+  let d_late2 = match (b.render_target_depth_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("d_late2: \{e.message()}")
+  }
+  if color_gets[0] != 3 || depth_gets[0] != 3 || tex_destroys[0] != 4 {
+    panic("unexpected counts before parent RT destroy: c=\{color_gets[0]} d=\{depth_gets[0]} del=\{tex_destroys[0]}")
+  }
+  (b.destroy_render_target)(rt_b)
+  if (b.render_target_texture)(rt_b) != Err(gpu::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle for render_target_texture after destroy_render_target")
+  }
+  if (b.render_target_depth_texture)(rt_b) != Err(gpu::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle for render_target_depth_texture after destroy_render_target")
+  }
+  if color_gets[0] != 3 || depth_gets[0] != 3 {
+    panic("fetches on destroyed RT must not call native getters")
+  }
+  (b.destroy_texture_2d)(c_late1)
+  if tex_destroys[0] != 4 {
+    panic("c_late1 destroyed cached color view prematurely")
+  }
+  (b.destroy_texture_2d)(c_late2)
+  if tex_destroys[0] != 5 {
+    panic("c_late2 did not release cached color view once")
+  }
+  (b.destroy_texture_2d)(d_late1)
+  if tex_destroys[0] != 5 {
+    panic("d_late1 destroyed cached depth view prematurely")
+  }
+  (b.destroy_texture_2d)(d_late2)
+  if tex_destroys[0] != 6 {
+    panic("d_late2 did not release cached depth view once")
+  }
+  if color_gets[0] + depth_gets[0] != tex_destroys[0] {
+    panic("native view get/destroy mismatch: c=\{color_gets[0]} d=\{depth_gets[0]} del=\{tex_destroys[0]}")
+  }
+  (b.destroy_buffer)(buf_b)
+  (b.destroy_texture_2d)(tex_b)
+  if tex_destroys[0] != 7 {
+    panic("expected standalone tex_b destroy to increment count to 7, got \{tex_destroys[0]}")
+  }
+  (b.destroy_sampler)(samp_b)
+  (b.destroy_render_target)(rt_sample)
+  (b.destroy_pipeline)(pipe_b)
+  (b.destroy_pipeline)(depth_pipe)
+  (a.destroy_buffer)(buf_a)
+  (a.destroy_texture_2d)(tex_a)
+  (a.destroy_sampler)(samp_a)
+  (a.destroy_render_target)(rt_a)
+  (a.destroy_pipeline)(pipe_a)
+  (a.close)()
+  (b.close)()
+}
+
+test "GpuBackend::from_device borrowed shared backend stays open across renderer.dispose()" {
+  let dev = match gpu::Device::new_headless() {
+    Ok(d) => d
+    Err(e) => panic("no gpu device: \{e.message()}")
+  }
+  let inner = GpuBackend::from_device(dev)
+  let closes : Array[Int] = [0]
+  let shared = GpuBackend::{
+    ..inner,
+    close: fn() {
+      closes[0] = closes[0] + 1
+      (inner.close)()
+    },
+  }
+  let ext_rt = match (shared.create_render_target_ex)(gpu::RenderTargetDesc::{
+    width: N,
+    height: N,
+    color_format: Some(.Rgba8Unorm),
+    depth_format: Some(gpu::TextureFormat::Depth24Stencil8),
+    sample_count: 1,
+    mipmaps: false,
+  }) {
+    Ok(t) => t
+    Err(e) => panic("ext_rt: \{e.message()}")
+  }
+  let r_default = renderer(N, N)
+  let r_shared = WebGLRenderer::new_with_backend(shared, N, N)
+  r_shared.set_external_target(Some((ext_rt, N, N)))
+  let scene = core::Scene::new()
+  scene.add(quad(0x2299dd, 2.0, 2.0, 0.0, 0.0, 0.0))
+  let a = draw(r_default, scene, ortho())
+  match r_shared.render(scene, ortho()) {
+    Ok(_) => ()
+    Err(e) => panic("render to shared external target failed: \{e}")
+  }
+  r_shared.dispose()
+  if closes[0] != 0 {
+    panic("borrowed shared backend was closed by renderer.dispose()")
+  }
+  // Host can still read and destroy its external target after renderer.dispose().
+  let b = match (shared.read_rgba8)(ext_rt) {
+    Ok(px) => px
+    Err(e) => panic("host read_rgba8 after renderer.dispose() failed: \{e.message()}")
+  }
+  if a != b {
+    panic("shared external_target output differs from WebGLRenderer::new")
+  }
+  expect_all(b, N, N, 0x22, 0x99, 0xdd, "shared from_device")
+  (shared.destroy_render_target)(ext_rt)
+  (shared.close)()
+  if closes[0] != 1 {
+    panic("expected host close count 1, got \{closes[0]}")
+  }
+  r_default.dispose()
+}

@@ -41,7 +41,7 @@ fn geometry_key(g : core::BufferGeometry, mode : Int) -> Int {
 struct AttributeBuffer {
   version : Int
   repeat : Int
-  buffer : gpu::Buffer
+  buffer : BufferId
   ///| Geometry ids (>= 0) and instanced meshes (`object_owner`) using the buffer.
   owners : Array[Int]
 }
@@ -57,11 +57,11 @@ struct GeometryBuffers {
   attribute_version : String
   ///| Draw range baked into line strip / loop index lists, `(0, 0)` otherwise.
   range : (Int, Int)
-  vertex : gpu::Buffer
-  index : Option[gpu::Buffer]
+  vertex : BufferId
+  index : Option[BufferId]
   index_u32 : Bool
   element_count : Int
-  wire_index : Option[gpu::Buffer]
+  wire_index : Option[BufferId]
   wire_u32 : Bool
   wire_count : Int
   vertex_alpha : Bool
@@ -69,9 +69,9 @@ struct GeometryBuffers {
 
 struct TextureEntry {
   version : Int
-  texture : gpu::Texture
+  texture : TextureId
   ///| Shared from the sampler cache (`sampler_for`), never destroyed with the texture.
-  sampler : gpu::Sampler
+  sampler : SamplerId
 }
 
 struct RenderTargetEntry {
@@ -81,11 +81,11 @@ struct RenderTargetEntry {
   depth : Bool
   hdr : Bool
   mipmaps : Bool
-  target : gpu::RenderTarget
+  target : RenderTargetId
   ///| The target's color texture handle (owned by the target).
-  texture : gpu::Texture
+  texture : TextureId
   ///| The depth buffer as a texture (`renderTarget.depthTexture`), owned by the target.
-  depth_texture : Option[gpu::Texture]
+  depth_texture : Option[TextureId]
   ///| Id of the `DepthTexture` currently mapped to `depth_texture` (-1: none).
   mut depth_texture_id : Int
 }
@@ -94,8 +94,8 @@ struct RenderTargetEntry {
 struct ShadowMapEntry {
   width : Int
   height : Int
-  target : gpu::RenderTarget
-  depth_texture : gpu::Texture
+  target : RenderTargetId
+  depth_texture : TextureId
 }
 
 ///| `renderer.shadowMap.type` (r187: `PCFSoftShadowMap` is drawn as `PCFShadowMap`).
@@ -118,14 +118,22 @@ struct RenderItem {
 
 ///| The renderer (`WebGLRenderer`; also exported as `Renderer`).
 pub struct WebGLRenderer {
-  device : gpu::Device
+  backend : GpuBackend
+  priv cached_backend_name : String
   priv mut width : Int
   priv mut height : Int
   priv mut pixel_ratio : Double
   antialias : Bool
-  priv mut target : gpu::RenderTarget
+  priv mut target : Option[RenderTargetId]
   priv mut target_w : Int
   priv mut target_h : Int
+  ///| Caller-owned output render target `(rt, pixel_width, pixel_height)`. When set,
+  ///| main output renders straight into `rt` without allocating or destroying an internal
+  ///| backbuffer; `rt` is never destroyed by `set_size`, `set_pixel_ratio`, replacing the
+  ///| external target, or `dispose`.
+  priv mut external_target : Option[(RenderTargetId, Int, Int)]
+  priv owns_backend : Bool
+  priv mut disposed : Bool
   mut clear_color : math::Color
   mut clear_alpha : Double
   ///| The context's clear value (`WebGLState` color buffer `setClear`): premultiplied RGBA,
@@ -143,20 +151,20 @@ pub struct WebGLRenderer {
   mut auto_clear_depth : Bool
   priv mut render_target : Option[textures::RenderTarget]
   priv programs : Map[String, shaders::CompiledProgram]
-  priv pipelines : Map[String, gpu::Pipeline]
+  priv pipelines : Map[String, PipelineId]
   priv geometries : Map[Int, GeometryBuffers]
   priv textures : Map[Int, TextureEntry]
   priv targets : Map[Int, RenderTargetEntry]
   ///| `DepthTexture` id -> id of the render target (color texture id) it belongs to.
   priv depth_textures : Map[Int, Int]
-  priv mut object_buffers : Array[gpu::Buffer]
-  priv mut frame_buffer : Option[gpu::Buffer]
+  priv mut object_buffers : Array[BufferId]
+  priv mut frame_buffer : Option[BufferId]
   priv mut dfg : Option[TextureEntry]
   priv mut white : Option[TextureEntry]
-  priv samplers : Map[String, gpu::Sampler]
+  priv samplers : Map[String, SamplerId]
   ///| Buffers replaced during a frame; destroyed once its pass has completed.
-  priv mut retired : Array[gpu::Buffer]
-  priv mut retired_textures : Array[gpu::Texture]
+  priv mut retired : Array[BufferId]
+  priv mut retired_textures : Array[TextureId]
   ///| `setViewport` / `setScissor` in CSS pixels, bottom-left origin (Three.js).
   priv mut viewport : Option[(Int, Int, Int, Int)]
   priv mut scissor : Option[(Int, Int, Int, Int)]
@@ -169,9 +177,9 @@ pub struct WebGLRenderer {
   priv mut rt_viewport : Option[(Int, Int, Int, Int)]
   priv mut rt_scissor : Option[(Int, Int, Int, Int)]
   priv mut rt_scissor_test : Bool
-  priv mut clear_frame : Option[gpu::Buffer]
-  priv mut clear_object : Option[gpu::Buffer]
-  priv mut clear_quad : Option[gpu::Buffer]
+  priv mut clear_frame : Option[BufferId]
+  priv mut clear_object : Option[BufferId]
+  priv mut clear_quad : Option[BufferId]
   ///| `renderer.shadowMap.enabled` / `.type`.
   mut shadow_map_enabled : Bool
   mut shadow_map_type : ShadowMapType
@@ -184,7 +192,7 @@ pub struct WebGLRenderer {
   ///| PMREM atlases generated for equirectangular `scene.environment` / `env_map`
   ///| textures: texture id -> (texture version, PMREM render target).
   priv env_cache : Map[Int, (Int, textures::RenderTarget)]
-  priv mut shadow_frame : Array[gpu::Buffer]
+  priv mut shadow_frame : Array[BufferId]
   ///| Compiled `ShaderMaterial` programs by prefix flags and sources.
   priv glsl_programs : Map[String, GlslProgram]
   ///| Most pipelines one device call creates (`gpu::MAX_BATCH_PIPELINES`; tests lower it
@@ -198,32 +206,37 @@ pub struct WebGLRenderer {
   ///| Pipelines `compile` collected since `begin_compile_batch` (`None`: no batch open).
   priv mut compile_batch : Option[Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)]]
   ///| `Skin` uniform buffers by draw slot of a pass, with their size in floats.
-  priv mut skin_uniforms : Array[(Int, gpu::Buffer)]
+  priv mut skin_uniforms : Array[(Int, BufferId)]
 }
 
-///| `new WebGLRenderer({ antialias })` with a `width` x `height` drawing buffer.
-pub fn WebGLRenderer::new(width : Int, height : Int, antialias~ : Bool = false) -> Result[WebGLRenderer, String] {
-  let device = match gpu::Device::new_headless() {
-    Ok(d) => d
-    Err(e) => return Err("gpu: " + e.message())
-  }
-  let samples = if antialias { 4 } else { 1 }
-  let target = match device.create_render_target(width, height, .Rgba8Unorm, true, samples) {
-    Ok(t) => t
-    Err(e) => {
-      device.close()
-      return Err("render target: " + e.message())
-    }
-  }
-  Ok(WebGLRenderer::{
-    device,
+///| Creates a `WebGLRenderer` backed by a caller-supplied `GpuBackend` without eagerly
+///| allocating an internal backbuffer. When paired with `set_external_target`, the main
+///| output renders directly into the caller's target with zero internal backbuffer
+///| allocation and zero readback.
+///|
+///| `owns_backend` defaults to `false`: `dispose` releases every GPU resource created by
+///| this renderer (never destroying an external target) and leaves the shared backend open.
+///| Pass `owns_backend=true` when the renderer owns the backend and should call `close`.
+pub fn WebGLRenderer::new_with_backend(
+  backend : GpuBackend,
+  width : Int,
+  height : Int,
+  antialias~ : Bool = false,
+  owns_backend~ : Bool = false,
+) -> WebGLRenderer {
+  WebGLRenderer::{
+    backend,
+    cached_backend_name: (backend.backend_name)(),
     width,
     height,
     pixel_ratio: 1.0,
     antialias,
-    target,
-    target_w: width,
-    target_h: height,
+    target: None,
+    target_w: width.max(1),
+    target_h: height.max(1),
+    external_target: None,
+    owns_backend,
+    disposed: false,
     clear_color: math::Color::black(),
     clear_alpha: 1.0,
     clear_value: (0.0, 0.0, 0.0, 1.0),
@@ -270,13 +283,36 @@ pub fn WebGLRenderer::new(width : Int, height : Int, antialias~ : Bool = false) 
     point_quads_always: false,
     compile_batch: None,
     skin_uniforms: [],
-  })
+  }
+}
+
+///| `new WebGLRenderer({ antialias })` with a `width` x `height` drawing buffer.
+pub fn WebGLRenderer::new(width : Int, height : Int, antialias~ : Bool = false) -> Result[WebGLRenderer, String] {
+  if width <= 0 || height <= 0 {
+    return Err("render target: invalid size \{width}x\{height}")
+  }
+  let device = match gpu::Device::new_headless() {
+    Ok(d) => d
+    Err(e) => return Err("gpu: " + e.message())
+  }
+  let backend = GpuBackend::from_device(device)
+  let samples = if antialias { 4 } else { 1 }
+  let target = match backend.create_render_target(width, height, .Rgba8Unorm, true, samples) {
+    Ok(t) => t
+    Err(e) => {
+      (backend.close)()
+      return Err("render target: " + e.message())
+    }
+  }
+  let r = WebGLRenderer::new_with_backend(backend, width, height, antialias~, owns_backend=true)
+  r.target = Some(target)
+  Ok(r)
 }
 
 ///| The device backend: "gles3" (OpenGL ES 3), "webgl2" (WebGL2 on `wasm32`), "metal" or
 ///| "d3d11" (Direct3D 11).
 pub fn WebGLRenderer::backend_name(self : WebGLRenderer) -> String {
-  self.device.backend_name()
+  self.cached_backend_name
 }
 
 ///| Whether `backend` clips depth to `[0, 1]` (Metal, Direct3D 11) rather than `[-1, 1]`
@@ -285,36 +321,143 @@ fn clip_depth_zero_to_one(backend : String) -> Bool {
   backend == "metal" || backend == "d3d11"
 }
 
-fn WebGLRenderer::resize_target(self : WebGLRenderer) -> Result[Unit, String] {
-  let w = (self.width.to_double() * self.pixel_ratio).floor().to_int()
-  let h = (self.height.to_double() * self.pixel_ratio).floor().to_int()
-  if w == self.target_w && h == self.target_h {
+///| Upper bound for drawing buffer dimensions so `Double::to_int` never overflows Int32.
+let MAX_TARGET_DIM : Double = 2147483647.0
+
+///| Drawing buffer dimensions in physical pixels, rejecting non-positive logical sizes,
+///| non-finite or non-positive pixel ratios, and products that overflow Int32.
+fn compute_target_size(width : Int, height : Int, pixel_ratio : Double) -> Result[(Int, Int), String] {
+  if width <= 0 || height <= 0 {
+    return Err("invalid renderer size \{width}x\{height}")
+  }
+  if !pixel_ratio.is_finite() || pixel_ratio <= 0.0 {
+    return Err("invalid pixel ratio")
+  }
+  let wf = (width.to_double() * pixel_ratio).floor()
+  let hf = (height.to_double() * pixel_ratio).floor()
+  if !wf.is_finite() || !hf.is_finite() || wf > MAX_TARGET_DIM || hf > MAX_TARGET_DIM {
+    return Err("renderer drawing buffer size overflows Int32")
+  }
+  let w = if wf >= 1.0 { wf.to_int() } else { 1 }
+  let h = if hf >= 1.0 { hf.to_int() } else { 1 }
+  Ok((w, h))
+}
+
+fn WebGLRenderer::ensure_target(self : WebGLRenderer) -> Result[RenderTargetId, String] {
+  match self.target {
+    Some(t) => Ok(t)
+    None => {
+      let (w, h) = compute_target_size(self.width.max(1), self.height.max(1), self.pixel_ratio)?
+      let samples = if self.antialias { 4 } else { 1 }
+      match self.backend.create_render_target(w, h, .Rgba8Unorm, true, samples) {
+        Ok(t) => {
+          self.target = Some(t)
+          self.target_w = w
+          self.target_h = h
+          Ok(t)
+        }
+        Err(e) => Err("render target: " + e.message())
+      }
+    }
+  }
+}
+
+fn WebGLRenderer::apply_size(self : WebGLRenderer, width : Int, height : Int, pixel_ratio : Double, target_dims : (Int, Int)) -> Result[Unit, String] {
+  let (w, h) = target_dims
+  if self.external_target is Some(_) {
+    self.width = width
+    self.height = height
+    self.pixel_ratio = pixel_ratio
     return Ok(())
   }
-  let samples = if self.antialias { 4 } else { 1 }
-  match self.device.create_render_target(w.max(1), h.max(1), .Rgba8Unorm, true, samples) {
-    Ok(t) => {
-      self.device.destroy_render_target(self.target)
-      self.target = t
-      self.target_w = w.max(1)
-      self.target_h = h.max(1)
+  match self.target {
+    None => {
+      self.width = width
+      self.height = height
+      self.pixel_ratio = pixel_ratio
+      self.target_w = w
+      self.target_h = h
       Ok(())
     }
-    Err(e) => Err(e.message())
+    Some(old) => {
+      if w == self.target_w && h == self.target_h {
+        self.width = width
+        self.height = height
+        self.pixel_ratio = pixel_ratio
+        return Ok(())
+      }
+      let samples = if self.antialias { 4 } else { 1 }
+      match self.backend.create_render_target(w, h, .Rgba8Unorm, true, samples) {
+        Ok(t) => {
+          (self.backend.destroy_render_target)(old)
+          self.target = Some(t)
+          self.width = width
+          self.height = height
+          self.pixel_ratio = pixel_ratio
+          self.target_w = w
+          self.target_h = h
+          Ok(())
+        }
+        Err(e) => Err(e.message())
+      }
+    }
   }
 }
 
 ///| `setSize(width, height)` (CSS pixels; the buffer is `size * pixel_ratio`).
+///| Validates size and overflow, and allocates any replacement internal backbuffer before
+///| committing the new dimensions so failures leave state unchanged. When an external
+///| target is bound, logical CSS dimensions are updated without allocating an internal
+///| backbuffer or destroying the external target.
 pub fn WebGLRenderer::set_size(self : WebGLRenderer, width : Int, height : Int) -> Result[Unit, String] {
-  self.width = width
-  self.height = height
-  self.resize_target()
+  if self.disposed {
+    return Err("renderer is disposed")
+  }
+  let dims = compute_target_size(width, height, self.pixel_ratio)?
+  self.apply_size(width, height, self.pixel_ratio, dims)
 }
 
-///| `setPixelRatio(ratio)`.
+///| `setPixelRatio(ratio)`. Rejects non-finite, non-positive, or overflowing values and
+///| allocates any replacement internal backbuffer before committing so failures leave
+///| state unchanged.
 pub fn WebGLRenderer::set_pixel_ratio(self : WebGLRenderer, ratio : Double) -> Result[Unit, String] {
-  self.pixel_ratio = ratio
-  self.resize_target()
+  if self.disposed {
+    return Err("renderer is disposed")
+  }
+  let dims = compute_target_size(self.width.max(1), self.height.max(1), ratio)?
+  self.apply_size(self.width, self.height, ratio, dims)
+}
+
+///| Directs the main output (when no offscreen `textures::RenderTarget` is bound via
+///| `set_render_target`) straight into a caller-owned backend render target with physical
+///| pixel dimensions `(width, height)`.
+///|
+///| The caller owns the external target's lifetime: `set_size`, `set_pixel_ratio`,
+///| replacing or clearing the external target, and `dispose` never destroy it. Any
+///| previously allocated internal backbuffer is released when switching to `Some(...)`.
+///| The external target must match `Rgba8Unorm` color, depth enabled, and `antialias`
+///| sample count (4 if `true`, 1 if `false`). Passing `width <= 0` or `height <= 0` is
+///| recorded safely and causes `render`, `clear`, and `read_pixels_rgba` to return `Err`
+///| without touching the GPU. Passing `None` restores lazy internal backbuffer allocation.
+pub fn WebGLRenderer::set_external_target(self : WebGLRenderer, target : Option[(RenderTargetId, Int, Int)]) -> Unit {
+  if self.disposed {
+    return
+  }
+  self.external_target = target
+  match target {
+    Some(_) =>
+    if self.target is Some(internal_rt) {
+      (self.backend.destroy_render_target)(internal_rt)
+      self.target = None
+    }
+    None =>
+    if self.target is None {
+      if compute_target_size(self.width.max(1), self.height.max(1), self.pixel_ratio) is Ok((w, h)) {
+        self.target_w = w
+        self.target_h = h
+      }
+    }
+  }
 }
 
 ///| `getSize()`: the drawing buffer size in CSS pixels (before the pixel ratio).
@@ -334,7 +477,10 @@ pub fn WebGLRenderer::get_render_target(self : WebGLRenderer) -> Option[textures
 
 ///| Drawing buffer size in pixels (`getDrawingBufferSize`).
 pub fn WebGLRenderer::drawing_buffer_size(self : WebGLRenderer) -> (Int, Int) {
-  (self.target_w, self.target_h)
+  match self.external_target {
+    Some((_, pw, ph)) => (pw.max(0), ph.max(0))
+    None => (self.target_w, self.target_h)
+  }
 }
 
 ///| `setClearColor(color, alpha)`; `color` takes a `Color` or an sRGB hex `Int`.
@@ -402,13 +548,108 @@ pub fn WebGLRenderer::set_scissor_test(self : WebGLRenderer, enabled : Bool) -> 
   }
 }
 
-///| Releases every GPU object (`dispose`).
+///| Releases every GPU object (`dispose`) and closes the backend. Internal resources
+///| allocated by this renderer are destroyed explicitly so shared backends do not leak.
+///| An external target set with `set_external_target` is never destroyed.
+///| Calling `dispose` more than once does nothing.
 pub fn WebGLRenderer::dispose(self : WebGLRenderer) -> Unit {
-  self.device.close()
+  if self.disposed {
+    return
+  }
+  self.disposed = true
+  self.flush_retired()
+  for k in self.geometries.keys() {
+    if self.geometries.get(k) is Some(e) {
+      self.destroy_geometry_buffers(e)
+    }
+  }
+  self.geometries.clear()
+  for k in self.instance_buffers.keys() {
+    if self.instance_buffers.get(k) is Some(e) {
+      (self.backend.destroy_buffer)(e.buffer)
+    }
+  }
+  self.instance_buffers.clear()
+  self.owner_attrs.clear()
+  for k in self.textures.keys() {
+    if self.textures.get(k) is Some(e) {
+      (self.backend.destroy_texture_2d)(e.texture)
+    }
+  }
+  self.textures.clear()
+  self.dfg = None
+  self.white = None
+  self.env_cache.clear()
+  for k in self.targets.keys() {
+    if self.targets.get(k) is Some(e) {
+      self.destroy_target_entry(e)
+    }
+  }
+  self.targets.clear()
+  self.depth_textures.clear()
+  for k in self.shadow_maps.keys() {
+    if self.shadow_maps.get(k) is Some(e) {
+      (self.backend.destroy_texture_2d)(e.depth_texture)
+      (self.backend.destroy_render_target)(e.target)
+    }
+  }
+  self.shadow_maps.clear()
+  for b in self.object_buffers {
+    (self.backend.destroy_buffer)(b)
+  }
+  self.object_buffers = []
+  for b in self.shadow_frame {
+    (self.backend.destroy_buffer)(b)
+  }
+  self.shadow_frame = []
+  for item in self.skin_uniforms {
+    (self.backend.destroy_buffer)(item.1)
+  }
+  self.skin_uniforms = []
+  if self.frame_buffer is Some(b) {
+    (self.backend.destroy_buffer)(b)
+    self.frame_buffer = None
+  }
+  if self.clear_frame is Some(b) {
+    (self.backend.destroy_buffer)(b)
+    self.clear_frame = None
+  }
+  if self.clear_object is Some(b) {
+    (self.backend.destroy_buffer)(b)
+    self.clear_object = None
+  }
+  if self.clear_quad is Some(b) {
+    (self.backend.destroy_buffer)(b)
+    self.clear_quad = None
+  }
+  for k in self.samplers.keys() {
+    if self.samplers.get(k) is Some(s) {
+      (self.backend.destroy_sampler)(s)
+    }
+  }
+  self.samplers.clear()
+  for k in self.pipelines.keys() {
+    if self.pipelines.get(k) is Some(p) {
+      (self.backend.destroy_pipeline)(p)
+    }
+  }
+  self.pipelines.clear()
+  if self.target is Some(t) {
+    (self.backend.destroy_render_target)(t)
+    self.target = None
+  }
+  self.external_target = None
+  self.compile_batch = None
+  if self.owns_backend {
+    (self.backend.close)()
+  }
 }
 
 ///| `geometry.dispose()`: frees the GPU buffers of `g` in every mode.
 pub fn WebGLRenderer::dispose_geometry(self : WebGLRenderer, g : core::BufferGeometry) -> Unit {
+  if self.disposed {
+    return
+  }
   for mode in 0..MODE_COUNT {
     let k = geometry_key(g, mode)
     if self.geometries.get(k) is Some(e) {
@@ -422,16 +663,22 @@ pub fn WebGLRenderer::dispose_geometry(self : WebGLRenderer, g : core::BufferGeo
 
 ///| Releases an `InstancedMesh`'s instance matrix / color buffers (`dispose()`).
 pub fn WebGLRenderer::dispose_instanced_mesh(self : WebGLRenderer, obj : core::Object3D) -> Unit {
+  if self.disposed {
+    return
+  }
   self.release_owner(object_owner(obj))
 }
 
 ///| Releases a light's shadow map (`light.shadow.dispose()`); it is created again
 ///| if the light casts shadows in a later frame.
 pub fn WebGLRenderer::dispose_light_shadow(self : WebGLRenderer, light : core::Object3D) -> Unit {
+  if self.disposed {
+    return
+  }
   match self.shadow_maps.get(light.id) {
     Some(e) => {
-      self.device.destroy_texture(e.depth_texture)
-      self.device.destroy_render_target(e.target)
+      (self.backend.destroy_texture_2d)(e.depth_texture)
+      (self.backend.destroy_render_target)(e.target)
       self.shadow_maps.remove(light.id)
     }
     None => ()
@@ -440,8 +687,11 @@ pub fn WebGLRenderer::dispose_light_shadow(self : WebGLRenderer, light : core::O
 
 ///| `texture.dispose()`: frees the GPU texture of `t` (samplers are shared and stay).
 pub fn WebGLRenderer::dispose_texture(self : WebGLRenderer, t : textures::Texture) -> Unit {
+  if self.disposed {
+    return
+  }
   if self.textures.get(t.id) is Some(e) {
-    self.device.destroy_texture(e.texture)
+    (self.backend.destroy_texture_2d)(e.texture)
     self.textures.remove(t.id)
   }
   // The PMREM atlas converted from it as an environment.
@@ -456,6 +706,9 @@ pub fn WebGLRenderer::dispose_texture(self : WebGLRenderer, t : textures::Textur
 
 ///| `renderTarget.dispose()`: frees the GPU target of `rt` and its texture handle.
 pub fn WebGLRenderer::dispose_render_target(self : WebGLRenderer, rt : textures::RenderTarget) -> Unit {
+  if self.disposed {
+    return
+  }
   if self.targets.get(rt.texture.id) is Some(e) {
     self.destroy_target_entry(e)
     self.targets.remove(rt.texture.id)
@@ -515,12 +768,12 @@ pub val struct ResourceCounts {
 }
 
 fn WebGLRenderer::destroy_geometry_buffers(self : WebGLRenderer, e : GeometryBuffers) -> Unit {
-  self.device.destroy_buffer(e.vertex)
+  (self.backend.destroy_buffer)(e.vertex)
   if e.index is Some(b) {
-    self.device.destroy_buffer(b)
+    (self.backend.destroy_buffer)(b)
   }
   if e.wire_index is Some(b) {
-    self.device.destroy_buffer(b)
+    (self.backend.destroy_buffer)(b)
   }
 }
 
@@ -536,11 +789,11 @@ fn WebGLRenderer::retire_geometry_buffers(self : WebGLRenderer, e : GeometryBuff
 
 fn WebGLRenderer::flush_retired(self : WebGLRenderer) -> Unit {
   for b in self.retired {
-    self.device.destroy_buffer(b)
+    (self.backend.destroy_buffer)(b)
   }
   self.retired = []
   for t in self.retired_textures {
-    self.device.destroy_texture(t)
+    (self.backend.destroy_texture_2d)(t)
   }
   self.retired_textures = []
 }
@@ -620,12 +873,12 @@ fn needs_u32(values : Array[Int]) -> Bool {
   false
 }
 
-fn WebGLRenderer::index_buffer(self : WebGLRenderer, values : Array[Int]) -> Result[(Option[gpu::Buffer], Bool), String] {
+fn WebGLRenderer::index_buffer(self : WebGLRenderer, values : Array[Int]) -> Result[(Option[BufferId], Bool), String] {
   if values.length() == 0 {
     return Ok((None, false))
   }
   let u32 = needs_u32(values)
-  match self.device.create_buffer(if u32 { .Index32 } else { .Index16 }, index_bytes(values, u32)) {
+  match (self.backend.create_buffer)(if u32 { .Index32 } else { .Index16 }, index_bytes(values, u32)) {
     Ok(b) => Ok((Some(b), u32))
     Err(e) => Err(e.message())
   }
@@ -692,7 +945,7 @@ fn WebGLRenderer::geometry_buffers(self : WebGLRenderer, g : core::BufferGeometr
       }
     }
   }
-  let vertex = match self.device.create_buffer(.Vertex, to_bytes(data)) {
+  let vertex = match (self.backend.create_buffer)(.Vertex, to_bytes(data)) {
     Ok(b) => b
     Err(e) => return Err(e.message())
   }
@@ -766,7 +1019,7 @@ fn address(w : textures::Wrapping) -> gpu::AddressMode {
   }
 }
 
-fn WebGLRenderer::sampler_for(self : WebGLRenderer, t : textures::Texture, mipmaps : Bool) -> Result[gpu::Sampler, String] {
+fn WebGLRenderer::sampler_for(self : WebGLRenderer, t : textures::Texture, mipmaps : Bool) -> Result[SamplerId, String] {
   let mag : gpu::FilterMode = match t.mag_filter {
     Nearest | NearestMipmapNearest | NearestMipmapLinear => .Nearest
     _ => .Linear
@@ -786,7 +1039,7 @@ fn WebGLRenderer::sampler_for(self : WebGLRenderer, t : textures::Texture, mipma
 }
 
 ///| One sampler per distinct description, shared by every texture that uses it.
-fn WebGLRenderer::sampler_desc(self : WebGLRenderer, d : gpu::SamplerDesc) -> Result[gpu::Sampler, String] {
+fn WebGLRenderer::sampler_desc(self : WebGLRenderer, d : gpu::SamplerDesc) -> Result[SamplerId, String] {
   let cmp = match d.compare {
     None => "-"
     LessEqual => "le"
@@ -797,7 +1050,7 @@ fn WebGLRenderer::sampler_desc(self : WebGLRenderer, d : gpu::SamplerDesc) -> Re
   if self.samplers.get(key) is Some(s) {
     return Ok(s)
   }
-  match self.device.create_sampler(d) {
+  match (self.backend.create_sampler)(d) {
     Ok(s) => {
       self.samplers.set(key, s)
       Ok(s)
@@ -896,7 +1149,7 @@ fn WebGLRenderer::texture_entry(self : WebGLRenderer, t : textures::Texture) -> 
   // cached texture is replaced only once the new one exists, and released after
   // the frame's pass (an earlier draw of this frame may still sample it).
   let s = self.sampler_for(t, mipmaps)?
-  let tex = match self.device.create_texture_2d(t.image.width, t.image.height, format, mipmaps, data) {
+  let tex = match (self.backend.create_texture_2d)(t.image.width, t.image.height, format, mipmaps, data) {
     Ok(x) => x
     Err(e) => return Err(e.message())
   }
@@ -1051,7 +1304,7 @@ fn WebGLRenderer::program(self : WebGLRenderer, key : shaders::ProgramKey) -> Re
 ///| A pipeline looked up in the cache: the cached pipeline, or the cache key, descriptor
 ///| and options to create it with (`compile_pending_pipelines`).
 enum PipelineRequest {
-  Ready(gpu::Pipeline)
+  Ready(PipelineId)
   Pending(String, gpu::PipelineDesc, gpu::PipelineOptions)
 }
 
@@ -1195,12 +1448,12 @@ fn WebGLRenderer::pipeline(
   front_cw : Bool,
   points : Bool,
   pass : PassFormat,
-) -> Result[gpu::Pipeline, String] {
+) -> Result[PipelineId, String] {
   self.resolve_pipeline(self.pipeline_request(key, m, side, topology, front_cw, points, pass)?)
 }
 
 ///| The pipeline of `r`, created now when it is not cached.
-fn WebGLRenderer::resolve_pipeline(self : WebGLRenderer, r : PipelineRequest) -> Result[gpu::Pipeline, String] {
+fn WebGLRenderer::resolve_pipeline(self : WebGLRenderer, r : PipelineRequest) -> Result[PipelineId, String] {
   match r {
     Ready(p) => Ok(p)
     Pending(pkey, desc, opts) => {
@@ -1238,7 +1491,7 @@ fn WebGLRenderer::create_pending_pipeline(
 ) -> Result[Unit, String] {
   let (pkey, desc, opts) = p
   self.pipeline_calls += 1
-  match self.device.create_pipeline_with(desc, opts) {
+  match (self.backend.create_pipeline_with)(desc, opts) {
     Ok(pipe) => {
       self.pipelines.set(pkey, pipe)
       Ok(())
@@ -1279,7 +1532,7 @@ fn WebGLRenderer::compile_pending_pipelines(
         items.push((desc, opts))
       }
       self.pipeline_calls += 1
-      match self.device.create_pipelines_with(items) {
+      match (self.backend.create_pipelines_with)(items) {
         Ok(pipes) => {
           for i, pipe in pipes {
             let (pkey, _, _) = todo[at + i]
@@ -1503,16 +1756,16 @@ fn srgb3(c : math::Color, srgb : Bool) -> (Double, Double, Double) {
   }
 }
 
-fn WebGLRenderer::object_buffer(self : WebGLRenderer, i : Int, data : FixedArray[Float]) -> Result[gpu::Buffer, String] {
+fn WebGLRenderer::object_buffer(self : WebGLRenderer, i : Int, data : FixedArray[Float]) -> Result[BufferId, String] {
   let bytes = to_bytes(data)
   if i < self.object_buffers.length() {
     let b = self.object_buffers[i]
-    match self.device.update_buffer(b, 0, bytes) {
+    match (self.backend.update_buffer)(b, 0, bytes) {
       Ok(_) => Ok(b)
       Err(e) => Err(e.message())
     }
   } else {
-    match self.device.create_buffer(.Uniform, bytes) {
+    match (self.backend.create_buffer)(.Uniform, bytes) {
       Ok(b) => {
         self.object_buffers.push(b)
         Ok(b)
@@ -1574,23 +1827,23 @@ fn WebGLRenderer::target_for(self : WebGLRenderer, rt : textures::RenderTarget) 
     sample_count: samples,
     mipmaps,
   }
-  let t = match self.device.create_render_target_ex(desc) {
+  let t = match (self.backend.create_render_target_ex)(desc) {
     Ok(t) => t
     Err(e) => return Err(e.message())
   }
-  let tex = match self.device.render_target_texture(t) {
+  let tex = match (self.backend.render_target_texture)(t) {
     Ok(x) => x
     Err(e) => {
-      self.device.destroy_render_target(t)
+      (self.backend.destroy_render_target)(t)
       return Err(e.message())
     }
   }
   let depth_texture = if want_depth_tex {
-    match self.device.render_target_depth_texture(t) {
+    match (self.backend.render_target_depth_texture)(t) {
       Ok(x) => Some(x)
       Err(e) => {
-        self.device.destroy_texture(tex)
-        self.device.destroy_render_target(t)
+        (self.backend.destroy_texture_2d)(tex)
+        (self.backend.destroy_render_target)(t)
         return Err("render target \{id}: depth texture (\{samples}x): " + e.message())
       }
     }
@@ -1622,11 +1875,11 @@ fn WebGLRenderer::target_for(self : WebGLRenderer, rt : textures::RenderTarget) 
 }
 
 fn WebGLRenderer::destroy_target_entry(self : WebGLRenderer, e : RenderTargetEntry) -> Unit {
-  self.device.destroy_texture(e.texture)
+  (self.backend.destroy_texture_2d)(e.texture)
   if e.depth_texture is Some(d) {
-    self.device.destroy_texture(d)
+    (self.backend.destroy_texture_2d)(d)
   }
-  self.device.destroy_render_target(e.target)
+  (self.backend.destroy_render_target)(e.target)
 }
 
 ///| A Three.js rectangle (CSS pixels, bottom-left origin) as device pixels from the
@@ -1667,7 +1920,7 @@ fn WebGLRenderer::clear_draw(
   scissor : (Int, Int, Int, Int),
   color_write : Bool,
   depth_write : Bool,
-) -> Result[gpu::DrawCall, String] {
+) -> Result[BackendDrawCall, String] {
   let m = materials::MeshBasicMaterial::new(transparent=true, blending=.NoBlending, depth_test=false, depth_write~)
   m.depth_test = false
   m.color_write = color_write
@@ -1717,7 +1970,7 @@ fn WebGLRenderer::clear_draw(
         v[c * VERTEX_FLOATS + 1] = SPRITE_CORNERS[c * 2 + 1].to_float()
         v[c * VERTEX_FLOATS + 2] = (1.0).to_float()
       }
-      match self.device.create_buffer(.Vertex, to_bytes(v)) {
+      match (self.backend.create_buffer)(.Vertex, to_bytes(v)) {
         Ok(b) => {
           self.clear_quad = Some(b)
           b
@@ -1726,7 +1979,7 @@ fn WebGLRenderer::clear_draw(
       }
     }
   }
-  Ok(gpu::DrawCall::{
+  Ok(BackendDrawCall::{
     pipeline: pipe,
     vertex_buffer: quad,
     index_buffer: None,
@@ -1739,38 +1992,56 @@ fn WebGLRenderer::clear_draw(
   })
 }
 
-fn WebGLRenderer::upload_uniform(self : WebGLRenderer, slot : Option[gpu::Buffer], data : FixedArray[Float]) -> Result[gpu::Buffer, String] {
+fn WebGLRenderer::upload_uniform(self : WebGLRenderer, slot : Option[BufferId], data : FixedArray[Float]) -> Result[BufferId, String] {
   match slot {
     Some(b) =>
-    match self.device.update_buffer(b, 0, to_bytes(data)) {
+    match (self.backend.update_buffer)(b, 0, to_bytes(data)) {
       Ok(_) => Ok(b)
       Err(e) => Err(e.message())
     }
     None =>
-    match self.device.create_buffer(.Uniform, to_bytes(data)) {
+    match (self.backend.create_buffer)(.Uniform, to_bytes(data)) {
       Ok(b) => Ok(b)
       Err(e) => Err(e.message())
     }
   }
 }
 
-///| The target `render` and `clear` write: the current render target or the drawing
-///| buffer, its size and pass format.
-fn WebGLRenderer::current_target(self : WebGLRenderer) -> Result[(gpu::RenderTarget, Int, Int, PassFormat), String] {
+///| The target `render` and `clear` write: the current render target, the external
+///| output target, or the internal drawing buffer, with its size and pass format.
+fn WebGLRenderer::current_target(self : WebGLRenderer) -> Result[(RenderTargetId, Int, Int, PassFormat), String] {
   match self.render_target {
     Some(rt) => {
       let e = self.target_for(rt)?
       Ok((e.target, rt.width, rt.height, PassFormat::{ samples: e.samples, depth: e.depth, depth_only: false, hdr: e.hdr }))
     }
     None =>
-    Ok(
-      (
-        self.target,
-        self.target_w,
-        self.target_h,
-        PassFormat::{ samples: if self.antialias { 4 } else { 1 }, depth: true, depth_only: false, hdr: false },
-      ),
-    )
+    match self.external_target {
+      Some((ext_rt, pw, ph)) => {
+        if pw <= 0 || ph <= 0 {
+          return Err("render: external target has invalid size \{pw}x\{ph}")
+        }
+        Ok(
+          (
+            ext_rt,
+            pw,
+            ph,
+            PassFormat::{ samples: if self.antialias { 4 } else { 1 }, depth: true, depth_only: false, hdr: false },
+          ),
+        )
+      }
+      None => {
+        let t = self.ensure_target()?
+        Ok(
+          (
+            t,
+            self.target_w,
+            self.target_h,
+            PassFormat::{ samples: if self.antialias { 4 } else { 1 }, depth: true, depth_only: false, hdr: false },
+          ),
+        )
+      }
+    }
   }
 }
 
@@ -1813,7 +2084,7 @@ fn WebGLRenderer::viewport_box(self : WebGLRenderer, tw : Int, th : Int) -> (Int
 ///| target, or only the scissor box while the scissor test is on.
 fn WebGLRenderer::clear_buffers(
   self : WebGLRenderer,
-  target : gpu::RenderTarget,
+  target : RenderTargetId,
   tw : Int,
   th : Int,
   pass : PassFormat,
@@ -1834,14 +2105,14 @@ fn WebGLRenderer::clear_buffers(
         clear_color: if color { Some((r.to_float(), g.to_float(), b.to_float(), a.to_float())) } else { None },
         clear_depth: if depth { Some((1.0).to_float()) } else { None },
       }
-      match self.device.render_pass(target, desc, []) {
+      match self.backend.render_pass(target, desc, []) {
         Ok(_) => Ok(())
         Err(e) => Err("clear pass: " + e.message())
       }
     }
     Some(box) => {
       let quad = self.clear_draw((r, g, b), a, pass, box, color, depth)?
-      match self.device.render_pass(target, full, [quad]) {
+      match self.backend.render_pass(target, full, [quad]) {
         Ok(_) => Ok(())
         Err(e) => Err("clear pass: " + e.message())
       }
@@ -1853,6 +2124,9 @@ fn WebGLRenderer::clear_buffers(
 ///| buffer) to the clear color and / or depth 1, inside the scissor box while the
 ///| scissor test is on.
 pub fn WebGLRenderer::clear(self : WebGLRenderer, color~ : Bool = true, depth~ : Bool = true) -> Result[Unit, String] {
+  if self.disposed {
+    return Err("renderer is disposed")
+  }
   let (target, tw, th, pass) = self.current_target()?
   let r = self.clear_buffers(target, tw, th, pass, self.clear_value, color, depth, self.scissor_box(tw, th))
   self.flush_retired()
@@ -1871,6 +2145,9 @@ pub fn WebGLRenderer::clear_depth_buffer(self : WebGLRenderer) -> Result[Unit, S
 
 ///| `render(scene, camera)`.
 pub fn WebGLRenderer::render(self : WebGLRenderer, scene : core::Object3D, camera : core::Object3D) -> Result[Unit, String] {
+  if self.disposed {
+    return Err("renderer is disposed")
+  }
   let r = self.render_frame(scene, camera)
   // Buffers replaced during the frame are no longer referenced once its pass is done
   // (or refused).
@@ -1913,18 +2190,18 @@ fn WebGLRenderer::shadow_map_for(self : WebGLRenderer, id : Int, w : Int, h : In
     return Ok(e)
   }
   if self.shadow_maps.get(id) is Some(old) {
-    self.device.destroy_texture(old.depth_texture)
-    self.device.destroy_render_target(old.target)
+    (self.backend.destroy_texture_2d)(old.depth_texture)
+    (self.backend.destroy_render_target)(old.target)
     self.shadow_maps.remove(id)
   }
-  let t = match self.device.create_depth_render_target(w, h, SHADOW_DEPTH_FORMAT) {
+  let t = match self.backend.create_depth_render_target(w, h, SHADOW_DEPTH_FORMAT) {
     Ok(t) => t
     Err(e) => return Err("shadow map: " + e.message())
   }
-  let d = match self.device.render_target_depth_texture(t) {
+  let d = match (self.backend.render_target_depth_texture)(t) {
     Ok(d) => d
     Err(e) => {
-      self.device.destroy_render_target(t)
+      (self.backend.destroy_render_target)(t)
       return Err("shadow map: " + e.message())
     }
   }
@@ -1940,7 +2217,7 @@ fn WebGLRenderer::instance_buffer(
   a : core::BufferAttribute,
   repeat : Int,
   owner : Int,
-) -> Result[gpu::Buffer, String] {
+) -> Result[BufferId, String] {
   let r = repeat.max(1)
   // Unchanged since the last upload (`needsUpdate` bumps `version`): reuse it.
   match self.instance_buffers.get(a.id) {
@@ -1990,7 +2267,7 @@ fn WebGLRenderer::instance_buffer(
   }
   // The new buffer exists before the cached one is replaced; the old one is
   // released after the frame's pass (an earlier draw of this frame may read it).
-  let b = match self.device.create_buffer(.Vertex, data) {
+  let b = match (self.backend.create_buffer)(.Vertex, data) {
     Ok(b) => b
     Err(e) => return Err(e.message())
   }
@@ -2069,7 +2346,7 @@ fn WebGLRenderer::release_attribute_buffer(self : WebGLRenderer, id : Int, owner
         if retire {
           self.retired.push(e.buffer)
         } else {
-          self.device.destroy_buffer(e.buffer)
+          (self.backend.destroy_buffer)(e.buffer)
         }
         self.instance_buffers.remove(id)
       } else {
@@ -2123,10 +2400,10 @@ fn WebGLRenderer::skin_resources(
   g : core::BufferGeometry,
   key : shaders::ProgramKey,
   i : Int,
-) -> Result[(Array[gpu::Buffer], gpu::Buffer), String] {
+) -> Result[(Array[BufferId], BufferId), String] {
   guard obj.skin() is Some(skin) else { return Err("skinned draw of a node that is not a SkinnedMesh") }
   guard skin.skeleton is Some(sk) else { return Err("SkinnedMesh without a skeleton") }
-  let streams : Array[gpu::Buffer] = []
+  let streams : Array[BufferId] = []
   for name in ["skinIndex", "skinWeight"] {
     guard g.get_attribute(name) is Some(a) else { return Err("SkinnedMesh geometry without \{name}") }
     if a.item_size != 4 || a.count() < g.vertex_count() {
@@ -2150,12 +2427,12 @@ fn WebGLRenderer::skin_resources(
   let bytes = to_bytes(data)
   if i < self.skin_uniforms.length() && self.skin_uniforms[i].0 == n {
     let b = self.skin_uniforms[i].1
-    match self.device.update_buffer(b, 0, bytes) {
+    match (self.backend.update_buffer)(b, 0, bytes) {
       Ok(_) => return Ok((streams, b))
       Err(e) => return Err(e.message())
     }
   }
-  let b = match self.device.create_buffer(.Uniform, bytes) {
+  let b = match (self.backend.create_buffer)(.Uniform, bytes) {
     Ok(b) => b
     Err(e) => return Err(e.message())
   }
@@ -2174,7 +2451,7 @@ fn WebGLRenderer::instanced_mesh_buffers(
   inst : core::Instances,
   with_color : Bool,
   owner : Int,
-) -> Result[Array[gpu::Buffer], String] {
+) -> Result[Array[BufferId], String] {
   let out = [self.instance_buffer(inst.instance_matrix, 1, owner)?]
   // The mesh's current instance attributes (a depth pass reads only the matrix
   // but keeps the color).
@@ -2487,7 +2764,7 @@ fn WebGLRenderer::render_shadow_maps(
       b
     }
     nframe += 1
-    let draws : Array[gpu::InstancedDraw] = []
+    let draws : Array[BackendInstancedDraw] = []
     let nbuf : Array[Int] = [0]
     let nskin : Array[Int] = [0]
     for obj in shadow_casters(scene, camera_layers, Some(frustum)) {
@@ -2516,7 +2793,7 @@ fn WebGLRenderer::render_shadow_maps(
       if end <= start {
         continue
       }
-      let texs : Array[(Int, Int, gpu::Texture, gpu::Sampler)] = []
+      let texs : Array[(Int, Int, TextureId, SamplerId)] = []
       for t in self.program(sd.key)?.textures {
         let tex = if t.0 == "map" { sd.map } else { sd.alpha_map }
         match tex {
@@ -2544,8 +2821,8 @@ fn WebGLRenderer::render_shadow_maps(
         }
         uniforms.push((prog.uniform_blocks[2].0, sk))
       }
-      draws.push(gpu::InstancedDraw::{
-        call: gpu::DrawCall::{
+      draws.push(BackendInstancedDraw::{
+        call: BackendDrawCall::{
           pipeline: pipe,
           vertex_buffer: gb.vertex,
           index_buffer: ibuf,
@@ -2568,7 +2845,7 @@ fn WebGLRenderer::render_shadow_maps(
       viewport_w: w,
       viewport_h: h,
     }
-    match self.device.render_pass_instanced(entry.target, pass_desc, draws) {
+    match (self.backend.render_pass_instanced)(entry.target, pass_desc, draws) {
       Ok(_) => ()
       Err(e) => return Err("shadow pass: " + e.message())
     }
@@ -2882,7 +3159,7 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
   let scissor = self.scissor_box(tw, th)
   // Clip depth convention of the backend: [0, 1] on Metal and Direct3D 11, [-1, 1] on
   // OpenGL ES 3 and WebGL2.
-  let zero_to_one = clip_depth_zero_to_one(self.device.backend_name())
+  let zero_to_one = clip_depth_zero_to_one(self.cached_backend_name)
   let cs : math::CoordinateSystem = if zero_to_one { .WebGPU } else { .WebGL }
   // The projection in the backend's clip convention, computed locally: rendering
   // never changes the caller's camera (its matrices keep its own convention).
@@ -2962,14 +3239,14 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     viewport_width: vw,
     viewport_height: vh,
     // refreshUniformsPoints: scale = canvas height * 0.5 (CSS pixels).
-    point_scale: self.height.to_double() * 0.5,
+    point_scale: self.height.max(1).to_double() * 0.5,
     target_width: tw,
     target_height: th,
     shadows: shadows.packed,
   })
   let frame_buf = self.upload_uniform(self.frame_buffer, frame)?
   self.frame_buffer = Some(frame_buf)
-  let draws : Array[gpu::InstancedDraw] = []
+  let draws : Array[BackendInstancedDraw] = []
   let nbuf : Array[Int] = [0]
   let nskin : Array[Int] = [0]
   let glsl_frame = GlslFrame::{
@@ -3022,7 +3299,7 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     )
     let ob = self.object_buffer(nbuf[0], ob_data)?
     nbuf[0] = nbuf[0] + 1
-    let texs : Array[(Int, Int, gpu::Texture, gpu::Sampler)] = []
+    let texs : Array[(Int, Int, TextureId, SamplerId)] = []
     for t in prog.textures {
       let (role, tslot, sslot, _) = t
       let entry = if role == "dfg" {
@@ -3092,8 +3369,8 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
       }
       uniforms.push((prog.uniform_blocks[2].0, sk))
     }
-    draws.push(gpu::InstancedDraw::{
-      call: gpu::DrawCall::{
+    draws.push(BackendInstancedDraw::{
+      call: BackendDrawCall::{
         pipeline: pipe,
         vertex_buffer: gb.vertex,
         index_buffer: ibuf,
@@ -3141,7 +3418,7 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
   }
   let result = match scissor {
     None =>
-    match self.device.render_pass_instanced(target, pass_desc, draws) {
+    match (self.backend.render_pass_instanced)(target, pass_desc, draws) {
       Ok(_) => Ok(())
       Err(e) => Err("render pass: " + e.message())
     }
@@ -3149,7 +3426,7 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
       // The clear honours the scissor box: clear it with a quad over the whole target,
       // then draw with the viewport, keeping what lies outside the box.
       self.clear_buffers(target, tw, th, pass, (r, gg, b, alpha), clear_color, clear_depth, scissor)?
-      match self.device.render_pass_instanced(target, gpu::RenderPassDesc::{ ..pass_desc, clear_color: None, clear_depth: None }, draws) {
+      match (self.backend.render_pass_instanced)(target, gpu::RenderPassDesc::{ ..pass_desc, clear_color: None, clear_depth: None }, draws) {
         Ok(_) => Ok(())
         Err(e) => Err("render pass: " + e.message())
       }
@@ -3162,7 +3439,7 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
       match self.targets.get(rt.texture.id) {
         Some(e) =>
         if e.mipmaps {
-          match self.device.generate_mipmaps(e.texture) {
+          match (self.backend.generate_mipmaps)(e.texture) {
             Ok(_) => ()
             Err(err) => return Err("generate mipmaps: " + err.message())
           }
@@ -3199,6 +3476,9 @@ fn visible_lights(obj : core::Object3D, camera_layers : Int, out : Array[core::O
 ///| stands in for every material as it does in `render`. With shadows on and a
 ///| shadow-casting light, the depth pipelines of every `castShadow` mesh join the same batch.
 pub fn WebGLRenderer::compile(self : WebGLRenderer, scene : core::Object3D, camera : core::Object3D) -> Result[Unit, String] {
+  if self.disposed {
+    return Err("renderer is disposed")
+  }
   match self.compile_batch {
     // Inside a batch: collect only (`end_compile_batch` creates them).
     Some(pending) => self.collect_scene_pipelines(scene, camera, pending)
@@ -3220,12 +3500,18 @@ pub fn WebGLRenderer::compile(self : WebGLRenderer, scene : core::Object3D, came
 ///| `compile` where it would call `render` (an `EffectComposer` chain), has all of them
 ///| created together. A batch already open is restarted.
 pub fn WebGLRenderer::begin_compile_batch(self : WebGLRenderer) -> Unit {
+  if self.disposed {
+    return
+  }
   self.compile_batch = Some([])
 }
 
 ///| Drops the open compile batch without creating any of its pipelines (a caller whose
 ///| compile failed part-way). Without an open batch it does nothing.
 pub fn WebGLRenderer::cancel_compile_batch(self : WebGLRenderer) -> Unit {
+  if self.disposed {
+    return
+  }
   self.compile_batch = None
   self.flush_retired()
 }
@@ -3235,6 +3521,9 @@ pub fn WebGLRenderer::cancel_compile_batch(self : WebGLRenderer) -> Unit {
 ///| `gpu::MAX_BATCH_PIPELINES`; Metal compiles a call's shaders concurrently). Without an
 ///| open batch it does nothing.
 pub fn WebGLRenderer::end_compile_batch(self : WebGLRenderer) -> Result[Unit, String] {
+  if self.disposed {
+    return Err("renderer is disposed")
+  }
   let r = match self.compile_batch {
     Some(pending) => {
       self.compile_batch = None
@@ -3259,6 +3548,9 @@ pub fn WebGLRenderer::compile_passes(
   self : WebGLRenderer,
   passes : Array[(core::Object3D, core::Object3D, Option[textures::RenderTarget])],
 ) -> Result[Unit, String] {
+  if self.disposed {
+    return Err("renderer is disposed")
+  }
   let saved = self.render_target
   let outer = self.compile_batch
   let pending : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)] = []
@@ -3345,12 +3637,27 @@ fn WebGLRenderer::collect_scene_pipelines(
 }
 
 ///| The drawing buffer (or current render target) as top-down RGBA8.
+///| When an external target is bound and no offscreen render target is active, routes
+///| explicitly to `backend.read_rgba8` for that external target; normal rendering never
+///| invokes readback.
 pub fn WebGLRenderer::read_pixels_rgba(self : WebGLRenderer) -> Result[Bytes, String] {
+  if self.disposed {
+    return Err("renderer is disposed")
+  }
   let target = match self.render_target {
     Some(rt) => self.target_for(rt)?.target
-    None => self.target
+    None =>
+    match self.external_target {
+      Some((ext_rt, pw, ph)) => {
+        if pw <= 0 || ph <= 0 {
+          return Err("read_pixels_rgba: external target has invalid size \{pw}x\{ph}")
+        }
+        ext_rt
+      }
+      None => self.ensure_target()?
+    }
   }
-  match self.device.read_rgba8(target) {
+  match (self.backend.read_rgba8)(target) {
     Ok(b) => Ok(b)
     Err(e) => Err(e.message())
   }
@@ -3358,10 +3665,13 @@ pub fn WebGLRenderer::read_pixels_rgba(self : WebGLRenderer) -> Result[Bytes, St
 
 ///| Encodes the drawing buffer as PNG (`png::encode_rgba`).
 pub fn WebGLRenderer::to_png(self : WebGLRenderer) -> Result[Bytes, String] {
+  if self.disposed {
+    return Err("renderer is disposed")
+  }
   let px = self.read_pixels_rgba()?
   let (w, h) = match self.render_target {
     Some(rt) => (rt.width, rt.height)
-    None => (self.target_w, self.target_h)
+    None => self.drawing_buffer_size()
   }
   match png::encode_rgba(w, h, px) {
     Ok(b) => Ok(b)
@@ -3371,6 +3681,9 @@ pub fn WebGLRenderer::to_png(self : WebGLRenderer) -> Result[Bytes, String] {
 
 ///| Writes the drawing buffer to `path` as PNG.
 pub fn WebGLRenderer::save_png(self : WebGLRenderer, world : World, path : String) -> Result[Unit, String] {
+  if self.disposed {
+    return Err("renderer is disposed")
+  }
   let bytes = self.to_png()?
   fs_write_bytes(world, path, bytes)
 }

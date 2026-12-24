@@ -402,7 +402,7 @@ fn atlas_shader(size : Int, max_level : Int, from_atlas : Bool) -> String {
 
 ///| A compiled PMREM pass program.
 struct PmremProgram {
-  pipeline : gpu::Pipeline
+  pipeline : PipelineId
   ///| (texture slot, sampler slot) of each texture, in declaration order.
   textures : Array[(Int, Int)]
   uniform_slot : Int
@@ -458,7 +458,7 @@ fn WebGLRenderer::pmrem_program(
     ..gpu::PipelineOptions::default(),
     hlsl: Some(gpu::HlslShader::{ source: tm.hlsl_source, vertex_entry: "vs_main", fragment_entry: "fs_main" }),
   }
-  match self.device.create_pipeline_with(desc, opts) {
+  match (self.backend.create_pipeline_with)(desc, opts) {
     Ok(pipe) => Ok(PmremProgram::{ pipeline: pipe, textures, uniform_slot: slot_of("p") })
     Err(e) => Err("pmrem \{name} pipeline: \{e.message()}")
   }
@@ -474,25 +474,25 @@ fn k_sampler_slot(k : Int) -> Int {
 fn WebGLRenderer::pmrem_pass(
   self : WebGLRenderer,
   prog : PmremProgram,
-  target : gpu::RenderTarget,
+  target : RenderTargetId,
   vp : (Int, Int, Int, Int),
   params : FixedArray[Float],
-  textures : Array[(gpu::Texture, gpu::Sampler)],
-  ubuf : gpu::Buffer,
-  tri : gpu::Buffer,
+  textures : Array[(TextureId, SamplerId)],
+  ubuf : BufferId,
+  tri : BufferId,
   clear : Bool,
 ) -> Result[Unit, String] {
-  match self.device.update_buffer(ubuf, 0, to_bytes(params)) {
+  match (self.backend.update_buffer)(ubuf, 0, to_bytes(params)) {
     Ok(_) => ()
     Err(e) => return Err(e.message())
   }
-  let texs : Array[(Int, Int, gpu::Texture, gpu::Sampler)] = []
+  let texs : Array[(Int, Int, TextureId, SamplerId)] = []
   for k, t in textures {
     let (ts, ss) = prog.textures[k]
     texs.push((ts, ss, t.0, t.1))
   }
   let (x, y, w, h) = vp
-  let call = gpu::DrawCall::{
+  let call = BackendDrawCall::{
     pipeline: prog.pipeline,
     vertex_buffer: tri,
     index_buffer: None,
@@ -511,7 +511,7 @@ fn WebGLRenderer::pmrem_pass(
     viewport_w: w,
     viewport_h: h,
   }
-  match self.device.render_pass(target, desc, [call]) {
+  match self.backend.render_pass(target, desc, [call]) {
     Ok(_) => Ok(())
     Err(e) => Err("pmrem pass: " + e.message())
   }
@@ -569,6 +569,9 @@ pub fn PMREMGenerator::new(renderer : WebGLRenderer) -> PMREMGenerator {
 ///| `texture` (`CubeUVReflectionMapping`) is what `scene.environment` /
 ///| `env_map` take.
 pub fn PMREMGenerator::from_equirectangular(self : PMREMGenerator, equirect : textures::Texture) -> Result[textures::RenderTarget, String] {
+  if self.renderer.disposed {
+    return Err("renderer is disposed")
+  }
   self.renderer.pmrem_from_equirect(equirect)
 }
 
@@ -593,39 +596,39 @@ fn WebGLRenderer::pmrem_from_equirect(self : WebGLRenderer, equirect : textures:
   // Resources of this run, released at the end.
   let drop_src = fn() {
     if float32 {
-      self.device.destroy_texture(src.texture)
+      (self.backend.destroy_texture_2d)(src.texture)
     }
   }
-  let tri = match self.device.create_buffer(.Vertex, to_bytes([-1.0, -1.0, 3.0, -1.0, -1.0, 3.0])) {
+  let tri = match (self.backend.create_buffer)(.Vertex, to_bytes([-1.0, -1.0, 3.0, -1.0, -1.0, 3.0])) {
     Ok(b) => b
     Err(e) => {
       drop_src()
       return Err(e.message())
     }
   }
-  let ubuf = match self.device.create_buffer(.Uniform, to_bytes(FixedArray::make(8, (0.0).to_float()))) {
+  let ubuf = match (self.backend.create_buffer)(.Uniform, to_bytes(FixedArray::make(8, (0.0).to_float()))) {
     Ok(b) => b
     Err(e) => {
-      self.device.destroy_buffer(tri)
+      (self.backend.destroy_buffer)(tri)
       drop_src()
       return Err(e.message())
     }
   }
-  let rts : Array[gpu::RenderTarget] = []
-  let texs : Array[gpu::Texture] = []
-  let pipes : Array[gpu::Pipeline] = []
+  let rts : Array[RenderTargetId] = []
+  let texs : Array[TextureId] = []
+  let pipes : Array[PipelineId] = []
   let cleanup = fn() {
     for t in texs {
-      self.device.destroy_texture(t)
+      (self.backend.destroy_texture_2d)(t)
     }
     for r in rts {
-      self.device.destroy_render_target(r)
+      (self.backend.destroy_render_target)(r)
     }
     for p in pipes {
-      self.device.destroy_pipeline(p)
+      (self.backend.destroy_pipeline)(p)
     }
-    self.device.destroy_buffer(ubuf)
-    self.device.destroy_buffer(tri)
+    (self.backend.destroy_buffer)(ubuf)
+    (self.backend.destroy_buffer)(tri)
   }
   if float32 {
     texs.push(src.texture)
@@ -640,16 +643,16 @@ fn WebGLRenderer::new_target(
   w : Int,
   h : Int,
   mipmaps : Bool,
-  rts : Array[gpu::RenderTarget],
-  texs : Array[gpu::Texture],
-) -> Result[(gpu::RenderTarget, gpu::Texture), String] {
+  rts : Array[RenderTargetId],
+  texs : Array[TextureId],
+) -> Result[(RenderTargetId, TextureId), String] {
   let desc = gpu::RenderTargetDesc::{ width: w, height: h, color_format: Some(.Rgba16Float), depth_format: None, sample_count: 1, mipmaps }
-  let t = match self.device.create_render_target_ex(desc) {
+  let t = match (self.backend.create_render_target_ex)(desc) {
     Ok(t) => t
     Err(e) => return Err("pmrem target: " + e.message())
   }
   rts.push(t)
-  match self.device.render_target_texture(t) {
+  match (self.backend.render_target_texture)(t) {
     Ok(x) => {
       texs.push(x)
       Ok((t, x))
@@ -666,11 +669,11 @@ fn WebGLRenderer::pmrem_run(
   size : Int,
   src_max : Int,
   max_lod : Int,
-  tri : gpu::Buffer,
-  ubuf : gpu::Buffer,
-  rts : Array[gpu::RenderTarget],
-  texs : Array[gpu::Texture],
-  pipes : Array[gpu::Pipeline],
+  tri : BufferId,
+  ubuf : BufferId,
+  rts : Array[RenderTargetId],
+  texs : Array[TextureId],
+  pipes : Array[PipelineId],
 ) -> Result[textures::RenderTarget, String] {
   let linear = self.sampler_desc(gpu::SamplerDesc::{ wrap_s: .ClampToEdge, wrap_t: .ClampToEdge, mag_filter: .Linear, min_filter: .Linear, compare: .None })?
   // texelFetch still needs a complete texture: a mipmap filter for the mipmapped
@@ -686,12 +689,12 @@ fn WebGLRenderer::pmrem_run(
   // 1. _textureToCubemap: the equirectangular map into the six faces of the source cube.
   let eq = self.pmrem_program("equirect", EQUIRECT_SHADER, ["t_src"], true)?
   pipes.push(eq.pipeline)
-  let faces : Array[(gpu::RenderTarget, gpu::Texture)] = []
+  let faces : Array[(RenderTargetId, TextureId)] = []
   for f in 0..6 {
     let (rt, tex) = self.new_target(size, size, true, rts, texs)?
     let p = params((f.to_double(), size.to_double(), if flip { 1.0 } else { 0.0 }, 0.0), (0.0, 0.0, 0.0, 0.0))
     self.pmrem_pass(eq, rt, (0, 0, size, size), p, [(src.texture, src.sampler)], ubuf, tri, true)?
-    match self.device.generate_mipmaps(tex) {
+    match (self.backend.generate_mipmaps)(tex) {
       Ok(_) => ()
       Err(e) => return Err("pmrem mipmaps: " + e.message())
     }
@@ -702,7 +705,7 @@ fn WebGLRenderer::pmrem_run(
   let build = self.pmrem_program("atlas", atlas_shader(size, src_max, false), ["t_f0", "t_f1", "t_f2", "t_f3", "t_f4", "t_f5"], false)?
   pipes.push(build.pipeline)
   let (src_rt, src_tex) = self.new_target(sw, sh, false, rts, texs)?
-  let face_texs : Array[(gpu::Texture, gpu::Sampler)] = []
+  let face_texs : Array[(TextureId, SamplerId)] = []
   for f in faces {
     face_texs.push((f.1, nearest_mips))
   }
@@ -819,7 +822,7 @@ fn WebGLRenderer::half_float_copy(self : WebGLRenderer, t : textures::Texture) -
     min_filter: .Linear,
     compare: .None,
   })?
-  match self.device.create_texture_2d(t.image.width, t.image.height, .Rgba16Float, false, half) {
+  match (self.backend.create_texture_2d)(t.image.width, t.image.height, .Rgba16Float, false, half) {
     Ok(tex) => Ok(TextureEntry::{ version: t.version, texture: tex, sampler: s })
     Err(e) => Err(e.message())
   }

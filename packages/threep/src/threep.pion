@@ -158,6 +158,14 @@ pub use lights::PointLight
 pub use lights::SpotLight
 
 pub use renderer::WebGLRenderer
+pub use renderer::GpuBackend
+pub use renderer::BufferId
+pub use renderer::TextureId
+pub use renderer::SamplerId
+pub use renderer::RenderTargetId
+pub use renderer::PipelineId
+pub use renderer::BackendDrawCall
+pub use renderer::BackendInstancedDraw
 pub use renderer::ShadowMapType
 pub use renderer::PMREMGenerator
 pub use renderer::ResourceCounts
