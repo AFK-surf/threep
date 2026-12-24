@@ -161,11 +161,14 @@ chrome.stderr.on("data", (d) => (chromeErr += d.toString()));
 chrome.on("exit", (code) => resolveResult({ ok: false, error: `Chrome exited (${code}) before the page reported\n${chromeErr}` }));
 const timer = setTimeout(() => resolveResult({ ok: false, error: `timed out after 60 s\n${chromeErr}` }), 60000);
 
+const closed = new Promise((resolve) => chrome.once("close", resolve));
 const res = await resultPromise;
 clearTimeout(timer);
 try { chrome.kill("SIGKILL"); } catch (_) {}
 server.close();
-fs.rmSync(userDataDir, { recursive: true, force: true });
+// Chrome may still be writing its profile when the page reports the result.
+await closed;
+fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 3 });
 
 if (!res.ok) {
   console.error("WEBGL2 SMOKE ERROR: " + res.error);

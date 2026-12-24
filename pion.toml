@@ -37,7 +37,7 @@ threep = { path = "packages/threep" }
 
 # pion-packages, pinned to official release tags.
 css_color = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "css_color-v0.1.2", subdir = "packages/css_color" }
-wgsl = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "wgsl-v0.2.0", subdir = "packages/wgsl" }
+wgsl = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "wgsl-v0.2.1", subdir = "packages/wgsl" }
 png = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "png-v0.1.2", subdir = "packages/png" }
 jpeg = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "jpeg-v0.1.1", subdir = "packages/jpeg" }
 webp = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "webp-v0.2.3", subdir = "packages/webp" }

@@ -1,4 +1,4 @@
-///| One ThreeP frame that exercises every shader path of the Web target: a PBR sphere
+///| A ThreeP frame that exercises every shader path of the Web target: a PBR sphere
 ///| (`MeshStandardMaterial` + directional and ambient light), a textured `MeshBasicMaterial`
 ///| quad, a `ShaderMaterial` quad and `ShaderMaterial` points (`gl_PointSize`,
 ///| `gl_PointCoord`, custom attributes). Built natively it renders on the platform GPU
@@ -104,6 +104,33 @@ fn check(p : Bytes) -> Array[String] {
   fails
 }
 
+///| A caster at z = 0.8 lit from (5, 0, 10) casts a shadow 0.4 units
+///| to the left. Check the exposed strip against the same receiver unshadowed.
+fn check_basic_shadow(r : threep::WebGLRenderer, camera : threep::Object3D) -> Result[Unit, String] {
+  let scene = threep::Scene::new()
+  r.shadow_map_enabled = true
+  r.shadow_map_type = .BasicShadowMap
+  let receiver = threep::Mesh::new(threep::PlaneGeometry::new(width=2.0, height=2.0), threep::MeshStandardMaterial::new(color=0x996633))
+  receiver.receive_shadow = true
+  scene.add(receiver)
+  let caster = threep::Mesh::new(threep::PlaneGeometry::new(width=0.75, height=0.75), threep::MeshBasicMaterial::new(color=0x0000ff, side=.DoubleSide))
+  caster.set_position(0.0, 0.0, 0.8)
+  caster.cast_shadow = true
+  scene.add(caster)
+  let light = threep::DirectionalLight::new(color=0xffffff, intensity=2.0)
+  light.set_position(5.0, 0.0, 10.0)
+  light.cast_shadow = true
+  scene.add(light)
+  r.render(scene, camera)?
+  let pixels = r.read_pixels_rgba()?
+  let (dr, dg, db) = px(pixels, 12, 32)
+  let (lit, _, _) = px(pixels, 51, 32)
+  if dr > 1 || dg > 1 || db > 1 || lit < 100 {
+    return Err("BasicShadowMap shadow RGB = \{dr},\{dg},\{db}, lit red = \{lit}")
+  }
+  Ok(())
+}
+
 pub fn main(w : World) -> Int {
   let (scene, camera) = scene()
   let r = match threep::WebGLRenderer::new(W, W) {
@@ -128,6 +155,11 @@ pub fn main(w : World) -> Int {
       io_println(w, "FAIL read: \{e}")
       return 1
     }
+  }
+  if check_basic_shadow(r, camera) is Err(e) {
+    io_println(w, "FAIL BasicShadowMap: \{e}")
+    r.dispose()
+    return 1
   }
   r.dispose()
   let hex = "0123456789abcdef"
