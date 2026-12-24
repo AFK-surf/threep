@@ -32,7 +32,7 @@ struct GlslKey {
   tone_mapping : materials::ToneMapping
   srgb_output : Bool
   opaque : Bool
-  ///| A `Points` object drawn as screen-space quads (Direct3D 11 has no point sprites):
+  ///| A `Points` object drawn as screen-space quads (Direct3D 11 and WebGPU have no point sprites):
   ///| the shaders are wrapped by `point_quad_vertex` / `point_quad_fragment`.
   point_quads : Bool
 }
@@ -256,7 +256,7 @@ fn is_glsl3(src : String) -> Bool {
   false
 }
 
-///| The vertex shader of a point drawn as a quad (Direct3D 11 has no point sprites): the
+///| The vertex shader of a point drawn as a quad (Direct3D 11 and WebGPU have no point sprites): the
 ///| user's `main` runs unchanged with `gl_PointSize` as an ordinary variable, then the
 ///| wrapper moves the vertex to its quad corner (`_threep_quad_corner`, +-1) by half the
 ///| point size in pixels of the viewport and sets the point coordinate, (0, 0) at the
@@ -309,6 +309,9 @@ fn WebGLRenderer::glsl_program(self : WebGLRenderer, src : materials::ShaderSour
   let compiled = match glsl::compile_program_with_options(vs, fs, opts) {
     Ok(p) => p
     Err(e) => return Err("ShaderMaterial: " + glsl::glsl_error_message(e))
+  }
+  if self.cached_backend_name == "webgpu" && compiled.wgsl_error is Some(message) {
+    return Err("ShaderMaterial: " + message)
   }
   for s in compiled.samplers {
     if s.kind == glsl::SamplerKind::SamplerCube {
@@ -1017,15 +1020,20 @@ fn WebGLRenderer::glsl_pipeline_request(
     polygon_offset_factor: if po { m.polygon_offset_factor.to_float() } else { (0.0).to_float() },
     polygon_offset_units: if po { m.polygon_offset_units.to_float() } else { (0.0).to_float() },
     vertex_streams: streams,
+    wgsl: if p.wgsl_source == "" {
+      None
+    } else {
+      Some(gpu::WgslShader::{ source: p.wgsl_source, vertex_entry: "vertex_main", fragment_entry: "fragment_main" })
+    },
     hlsl: Some(gpu::HlslShader::{ source: p.hlsl_source, vertex_entry: "vertex_main", fragment_entry: "fragment_main" }),
   }
   Pending(pkey, desc, opts)
 }
 
 ///| Whether `backend` rasterizes `PointList` with `gl_PointSize` / `gl_PointCoord`
-///| (Direct3D 11 does not).
+///| (Direct3D 11 and WebGPU do not).
 fn has_point_sprites(backend : String) -> Bool {
-  backend != "d3d11"
+  backend != "d3d11" && backend != "webgpu"
 }
 
 ///| A per-vertex attribute of an indexed geometry drawn as point quads: the value of each

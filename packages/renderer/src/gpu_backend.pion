@@ -62,6 +62,12 @@ pub struct BackendInstancedDraw {
 ///|
 ///| Implementations manage their own resource handles and may back a renderer with
 ///| either an owned `gpu::Device` (`GpuBackend::from_device`) or a shared host device.
+///| Within a frame, calls to `update_buffer` and `render_pass_instanced` must
+///| take effect in order. A recording backend must not coalesce updates across
+///| a pass that reads the buffer. Shadow and color passes can reuse the same slot.
+///| Backends named `webgpu` receive WGSL in `PipelineOptions.wgsl`. In group 0,
+///| uniform blocks use their descriptor slot, textures use 16 + texture slot
+///| and samplers use 32 + sampler slot.
 pub struct GpuBackend {
   pub backend_name : () -> String
   pub create_buffer : (gpu::BufferUsage, Bytes) -> Result[BufferId, gpu::GpuError]

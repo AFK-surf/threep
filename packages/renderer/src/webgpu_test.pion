@@ -1,0 +1,126 @@
+import "gpu"
+import "threep_core" as core
+import "threep_geometries" as geometries
+import "threep_lights" as lights
+import "threep_materials" as materials
+import "threep_textures" as textures
+
+fn webgpu_scene(r : WebGLRenderer, name : String) -> Result[Unit, String] {
+  let scene = core::Scene::new()
+  if name == "points" {
+    let g = sprite_points(64, [(16, 16), (44, 42)], [15.0, 23.0], [0.25, 0.75])
+    let vs = "attribute float aSize; attribute float aTint; varying float v; void main(){v=aTint;gl_PointSize=aSize;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}"
+    let fs = "varying float v; void main(){gl_FragColor=vec4(gl_PointCoord,v,1.);}"
+    scene.add(core::Points::new(g, materials::ShaderMaterial::new(vertex_shader=vs, fragment_shader=fs)))
+  } else if name == "post" {
+    let depth = textures::DepthTexture::new(64, 64)
+    let rt = textures::RenderTarget::new(64, 64, depth_texture=depth)
+    let source = core::Scene::new()
+    source.add(quad(0xff0000, 2.0, 1.0, 0.0, 0.5, 0.5))
+    source.add(quad(0x00ff00, 2.0, 1.0, 0.0, -0.5, -0.5))
+    r.set_render_target(target=rt)
+    r.render(source, ortho())?
+    r.set_render_target()
+    let u : Map[String, materials::UniformValue] = Map::new()
+    u.set("tColor", materials::UniformValue::Texture(Some(rt.texture)))
+    u.set("tDepth", materials::UniformValue::Texture(Some(depth)))
+    let vs = "varying vec2 v; void main(){v=uv;gl_Position=vec4(position,1.);}"
+    let fs = "uniform sampler2D tColor,tDepth; varying vec2 v; void main(){gl_FragColor=vec4(texture2D(tColor,v).rg,texture2D(tDepth,v).x,1.);}"
+    scene.add(shader_quad(vs, fs, u))
+  } else {
+    r.shadow_map_enabled = true
+    if name == "basic" { r.shadow_map_type = .BasicShadowMap }
+    let receiver = core::Mesh::new(geometries::PlaneGeometry::new(width=2.0, height=2.0), materials::MeshStandardMaterial::new(color=0x996633))
+    receiver.receive_shadow = true
+    scene.add(receiver)
+    let caster = core::Mesh::new(geometries::PlaneGeometry::new(width=0.75, height=0.75), materials::MeshBasicMaterial::new(color=0x0000ff, side=.DoubleSide))
+    caster.set_position(0.0, 0.0, 0.8)
+    caster.cast_shadow = true
+    scene.add(caster)
+    let light = lights::DirectionalLight::new(color=0xffffff, intensity=2.0)
+    light.set_position(5.0, 0.0, 10.0)
+    light.cast_shadow = true
+    scene.add(light)
+  }
+  r.render(scene, ortho())
+}
+
+test "WebGPU emits a linked module for every pipeline" {
+  for name in ["points", "post", "basic", "pcf"] {
+    let spy = SpyState::new()
+    let base = spy.backend()
+    let programs : Array[(gpu::PipelineDesc, gpu::PipelineOptions)] = []
+    let backend = GpuBackend::{
+      ..base,
+      backend_name: fn() { "webgpu" },
+      create_pipeline_with: fn(d, o) {
+        programs.push((d, o))
+        (base.create_pipeline_with)(d, o)
+      },
+      create_pipelines_with: fn(items) {
+        for item in items { programs.push(item) }
+        (base.create_pipelines_with)(items)
+      },
+    }
+    let r = WebGLRenderer::new_with_backend(backend, 64, 64)
+    if webgpu_scene(r, name) is Err(e) { panic(e) }
+    if programs.length() == 0 || spy.pass_draws.length() == 0 { panic(name) }
+    let mut shadow = false
+    for p in programs {
+      let module = match p.1.wgsl { Some(m) => m; None => panic("missing WGSL") }
+      let src = module.source
+      if !src.contains("fn " + module.vertex_entry + "(") || !src.contains("fn " + module.fragment_entry + "(") {
+        panic("missing WGSL entries")
+      }
+      for b in p.0.uniform_blocks {
+        if !src.contains("@group(0) @binding(\{b.0}) var<uniform>") { panic("uniform slot") }
+      }
+      for b in p.0.texture_bindings {
+        if !src.contains("@group(0) @binding(\{16 + b.0}) var ") || !src.contains("@group(0) @binding(\{32 + b.1}) var ") { panic("texture or sampler slot") }
+      }
+      if src.contains("texture_depth_2d") {
+        shadow = true
+        if src.contains("sampler_comparison") != (name == "pcf") { panic("shadow sampler") }
+      }
+      if name == "points" && (!(p.0.topology is TriangleList) || src.contains("pointUV") || !src.contains("_threep_point_coord")) {
+        panic("point quads already supply their own top-left coordinates")
+      }
+    }
+    if (name == "basic" || name == "pcf") && !shadow { panic("missing shadow") }
+    r.dispose()
+  }
+}
+
+test "WGSL-only diagnostics reach only WebGPU" {
+  for kind in ["metal", "webgl2", "gles3", "d3d11", "webgpu"] {
+    let base = SpyState::new().backend()
+    let r = WebGLRenderer::new_with_backend(GpuBackend::{ ..base, backend_name: fn() { kind } }, 64, 64)
+    let scene = core::Scene::new()
+    scene.add(shader_quad(QUAD_VS, "void main(){int i=0;int j=++i;gl_FragColor=vec4(float(j));}", Map::new()))
+    match r.render(scene, ortho()) {
+      Ok(_) => if kind == "webgpu" { panic("lost WGSL error") }
+      Err(e) => if kind != "webgpu" || !e.contains("unsupported WGSL construct '++'") || !e.contains("column") { panic(e) }
+    }
+    r.dispose()
+  }
+}
+
+test "WebGPU PMREM uses descriptor slots for sampled and fetched textures" {
+  let base = SpyState::new().backend()
+  let backend = GpuBackend::{
+    ..base,
+    backend_name: fn() { "webgpu" },
+    create_pipeline_with: fn(d, o) {
+      let src = match o.wgsl { Some(m) => m.source; None => panic("missing WGSL") }
+      for b in d.texture_bindings {
+        if !src.contains("@group(0) @binding(\{16 + b.0}) var \{b.2} :") { panic(b.2) }
+        if b.2 == "t_src" && !src.contains("@group(0) @binding(\{32 + b.1}) var s_src :") { panic("s_src") }
+      }
+      (base.create_pipeline_with)(d, o)
+    },
+  }
+  let r = WebGLRenderer::new_with_backend(backend, 64, 64)
+  if r.pmrem_program("equirect", EQUIRECT_SHADER, ["t_src"], true) is Err(e) { panic(e) }
+  if r.pmrem_program("atlas", atlas_shader(16, 4, false), ["t_f0", "t_f1", "t_f2", "t_f3", "t_f4", "t_f5"], false) is Err(e) { panic(e) }
+  r.dispose()
+}

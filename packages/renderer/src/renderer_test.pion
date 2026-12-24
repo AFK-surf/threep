@@ -2531,11 +2531,11 @@ test "ShaderMaterial points drawn as quads (Direct3D 11) match point sprites: si
 }
 
 test "clip depth and point sprites follow the backend" {
-  if !clip_depth_zero_to_one("metal") || !clip_depth_zero_to_one("d3d11") || clip_depth_zero_to_one("gles3") || clip_depth_zero_to_one("webgl2") {
-    panic("clip depth: [0, 1] on Metal and Direct3D 11, [-1, 1] on GLES 3 and WebGL2")
+  if !clip_depth_zero_to_one("webgpu") || !clip_depth_zero_to_one("metal") || !clip_depth_zero_to_one("d3d11") || clip_depth_zero_to_one("gles3") || clip_depth_zero_to_one("webgl2") {
+    panic("clip depth: [0, 1] on Metal, WebGPU and Direct3D 11, [-1, 1] on GLES 3 and WebGL2")
   }
-  if has_point_sprites("d3d11") || !has_point_sprites("gles3") || !has_point_sprites("webgl2") || !has_point_sprites("metal") {
-    panic("point sprites everywhere but Direct3D 11")
+  if has_point_sprites("webgpu") || has_point_sprites("d3d11") || !has_point_sprites("gles3") || !has_point_sprites("webgl2") || !has_point_sprites("metal") {
+    panic("point sprites unavailable on WebGPU and Direct3D 11")
   }
 }
 

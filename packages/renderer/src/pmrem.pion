@@ -456,6 +456,7 @@ fn WebGLRenderer::pmrem_program(
   }
   let opts = gpu::PipelineOptions::{
     ..gpu::PipelineOptions::default(),
+    wgsl: self.webgpu_module(src, desc)?,
     hlsl: Some(gpu::HlslShader::{ source: tm.hlsl_source, vertex_entry: "vs_main", fragment_entry: "fs_main" }),
   }
   match (self.backend.create_pipeline_with)(desc, opts) {
