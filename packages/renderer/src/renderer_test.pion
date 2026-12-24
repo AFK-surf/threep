@@ -2027,6 +2027,49 @@ test "compile prepares every pipeline, hidden objects included, and renders the 
   lazy.dispose()
 }
 
+test "submit_compile_batch sends what compile makes, is ready and renders the same pixels" {
+  let (scene, _, _) = compile_fixture()
+  let cam = ortho()
+  let r = renderer(N, N)
+  r.shadow_map_enabled = true
+  if !(r.compile_ready() is Ok(true)) {
+    panic("nothing sent, nothing to wait for")
+  }
+  r.begin_compile_batch()
+  compile_ok(r, scene, cam)
+  ok(r.submit_compile_batch())
+  // The native backends compile inside the call.
+  if !(r.compile_ready() is Ok(true)) || !(r.gpu_idle() is Ok(true)) {
+    panic("a native backend is ready when the call returns")
+  }
+  let sent = r.resource_counts().pipelines
+  let px = draw(r, scene, cam)
+  if sent == 0 || r.resource_counts().pipelines != sent {
+    panic("render made \{r.resource_counts().pipelines - sent} pipelines after \{sent} were sent")
+  }
+  let lazy = renderer(N, N)
+  lazy.shadow_map_enabled = true
+  if draw(lazy, scene, cam) != px {
+    panic("submit_compile_batch changed the rendered pixels")
+  }
+  // A broken shader is refused with its name, as compile refuses it.
+  let bad = core::Scene::new()
+  bad.add(shader_quad(QUAD_VS, "void main() { gl_FragColor = vec4( undefinedThing ); }", Map::new()))
+  r.begin_compile_batch()
+  match r.compile(bad, cam) {
+    Ok(_) =>
+    if r.submit_compile_batch() is Ok(_) && r.compile_ready() is Ok(_) {
+      panic("a broken shader was accepted")
+    }
+    Err(e) => {
+      r.cancel_compile_batch()
+      if !e.contains("ShaderMaterial") { panic(e) }
+    }
+  }
+  r.dispose()
+  lazy.dispose()
+}
+
 test "compile warms multisampled, half-float and drawing-buffer pipelines without drawing" {
   let r = renderer(N, N)
   let scene = core::Scene::new()

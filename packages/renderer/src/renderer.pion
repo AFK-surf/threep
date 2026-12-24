@@ -197,6 +197,9 @@ pub struct WebGLRenderer {
   priv mut point_quads_always : Bool
   ///| Pipelines `compile` collected since `begin_compile_batch` (`None`: no batch open).
   priv mut compile_batch : Option[Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)]]
+  ///| Keys of the cached pipelines `submit_compile_batch` sent that `compile_ready` has not
+  ///| found ready yet, the next one to ask last.
+  priv mut compiling : Array[String]
   ///| `Skin` uniform buffers by draw slot of a pass, with their size in floats.
   priv mut skin_uniforms : Array[(Int, gpu::Buffer)]
 }
@@ -269,6 +272,7 @@ pub fn WebGLRenderer::new(width : Int, height : Int, antialias~ : Bool = false) 
     pipeline_calls: 0,
     point_quads_always: false,
     compile_batch: None,
+    compiling: [],
     skin_uniforms: [],
   })
 }
@@ -1247,16 +1251,11 @@ fn WebGLRenderer::create_pending_pipeline(
   }
 }
 
-///| Creates and caches the pipelines of `pending` that are not cached yet, each key once:
-///| a single one with `create_pipeline_with`, more in `create_pipelines_with` batches of at
-///| most `gpu::MAX_BATCH_PIPELINES`, whose shaders Metal compiles concurrently. A batch is
-///| all or nothing; when one is refused its pipelines are created one at a time in order,
-///| so the error is the first failing pipeline's, worded as for a single creation, and
-///| every pipeline that exists is in the cache.
-fn WebGLRenderer::compile_pending_pipelines(
+///| The entries of `pending` whose pipeline is not cached yet, each key once.
+fn WebGLRenderer::uncached(
   self : WebGLRenderer,
   pending : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)],
-) -> Result[Unit, String] {
+) -> Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)] {
   let todo : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)] = []
   let seen : Map[String, Bool] = Map::new()
   for p in pending {
@@ -1267,6 +1266,20 @@ fn WebGLRenderer::compile_pending_pipelines(
     seen.set(pkey, true)
     todo.push(p)
   }
+  todo
+}
+
+///| Creates and caches the pipelines of `pending` that are not cached yet, each key once:
+///| a single one with `create_pipeline_with`, more in `create_pipelines_with` batches of at
+///| most `gpu::MAX_BATCH_PIPELINES`, whose shaders Metal compiles concurrently. A batch is
+///| all or nothing; when one is refused its pipelines are created one at a time in order,
+///| so the error is the first failing pipeline's, worded as for a single creation, and
+///| every pipeline that exists is in the cache.
+fn WebGLRenderer::compile_pending_pipelines(
+  self : WebGLRenderer,
+  pending : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)],
+) -> Result[Unit, String] {
+  let todo = self.uncached(pending)
   let mut at = 0
   while at < todo.length() {
     let end = (at + self.pipeline_batch.max(1)).min(todo.length())
@@ -3244,6 +3257,89 @@ pub fn WebGLRenderer::end_compile_batch(self : WebGLRenderer) -> Result[Unit, St
   }
   self.flush_retired()
   r
+}
+
+///| `end_compile_batch` for a caller that must not wait for the shader compiler (a page's one
+///| thread): sends every pipeline of the batch and asks nothing about any. Draw once
+///| `compile_ready` answers `Ok(true)`; a `render` before that is right too, but waits for the
+///| pipelines it draws with. Only WebGL2 compiles beside the caller, the native backends do it
+///| in this call. Without an open batch it does nothing. When a pipeline is refused at once,
+///| the ones sent before stay cached, as after `compile`.
+pub fn WebGLRenderer::submit_compile_batch(self : WebGLRenderer) -> Result[Unit, String] {
+  let r = match self.compile_batch {
+    Some(pending) => {
+      self.compile_batch = None
+      self.submit_pending_pipelines(pending)
+    }
+    None => Ok(())
+  }
+  self.flush_retired()
+  r
+}
+
+fn WebGLRenderer::submit_pending_pipelines(
+  self : WebGLRenderer,
+  pending : Array[(String, gpu::PipelineDesc, gpu::PipelineOptions)],
+) -> Result[Unit, String] {
+  let todo = self.uncached(pending)
+  let mut at = 0
+  while at < todo.length() {
+    let end = (at + self.pipeline_batch.max(1)).min(todo.length())
+    let items : Array[(gpu::PipelineDesc, gpu::PipelineOptions)] = []
+    for i in at..end {
+      let (_, desc, opts) = todo[i]
+      items.push((desc, opts))
+    }
+    self.pipeline_calls += 1
+    match self.device.begin_pipelines_with(items) {
+      Ok(pipes) => {
+        for i, pipe in pipes {
+          let (pkey, _, _) = todo[at + i]
+          self.pipelines.set(pkey, pipe)
+          self.compiling.push(pkey)
+        }
+      }
+      // (one at a time, for the first failing pipeline's own error)
+      Err(_) => return self.compile_pending_pipelines(todo)
+    }
+    at = end
+  }
+  Ok(())
+}
+
+///| Whether every pipeline `submit_compile_batch` sent is compiled; never waits for one that
+///| is not, so ask again in a later frame after `Ok(false)`. A pipeline that does not compile
+///| is dropped from the cache and named by the error, as from `compile`; asking again goes on
+///| with the others.
+pub fn WebGLRenderer::compile_ready(self : WebGLRenderer) -> Result[Bool, String] {
+  while self.compiling.length() > 0 {
+    let pkey = self.compiling[self.compiling.length() - 1]
+    match self.pipelines.get(pkey) {
+      None => ()
+      Some(pipe) =>
+      match self.device.pipeline_ready(pipe) {
+        Ok(true) => ()
+        Ok(false) => return Ok(false)
+        Err(e) => {
+          let _ = self.compiling.pop()
+          self.pipelines.remove(pkey)
+          self.device.destroy_pipeline(pipe)
+          return Err(pipeline_error(pkey, e.message()))
+        }
+      }
+    }
+    let _ = self.compiling.pop()
+  }
+  Ok(true)
+}
+
+///| Whether the GPU is through with everything drawn so far, so that `read_pixels_rgba` comes
+///| back at once; never waits. The native backends are, as soon as `render` returns.
+pub fn WebGLRenderer::gpu_idle(self : WebGLRenderer) -> Result[Bool, String] {
+  match self.device.is_idle() {
+    Ok(b) => Ok(b)
+    Err(e) => Err(e.message())
+  }
 }
 
 ///| `compile` for several passes at once: every `(scene, camera, target)` is prepared as

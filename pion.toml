@@ -50,4 +50,4 @@ obj = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "obj-v0.1.0
 stl = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "stl-v0.1.0", subdir = "packages/stl" }
 
 # pion-native (native GPU device).
-gpu = { git = "https://github.com/AFK-surf/pion-native.git", rev = "c38232bfbe4a5714e249b5f8a00571cf4dcfc3ec", subdir = "packages/gpu" }
+gpu = { git = "https://github.com/AFK-surf/pion-native.git", rev = "8a093731a8f0bac3c8aba5bff466d8cfad4e47c2", subdir = "packages/gpu" }
