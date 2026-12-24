@@ -8,6 +8,7 @@ import "threep_lights" as lights
 
 struct SpyDrawRecord {
   pipeline_id : Int64
+  count : Int
   scissor : Option[(Int, Int, Int, Int)]
   instance_count : Int
   bound_texture_ids : Array[Int64]
@@ -25,12 +26,15 @@ struct SpyState {
   created_rt_descs : Array[(Int64, gpu::RenderTargetDesc)]
   created_pipeline_samples : Array[Int]
   pipeline_samples : Map[Int64, Int]
+  pipeline_has_depth : Map[Int64, Bool]
+  pipeline_depth_states : Map[Int64, gpu::DepthState]
   rt_color_textures : Map[Int64, Array[Int64]]
   rt_depth_textures : Map[Int64, Array[Int64]]
   destroyed_targets : Array[Int64]
   double_destroyed : Array[String]
   invalid_uses : Array[String]
   render_passes : Array[(Int64, Int, Int, Int, Int, Int)]
+  pass_descs : Array[gpu::RenderPassDesc]
   pass_draws : Array[Array[SpyDrawRecord]]
   read_targets : Array[Int64]
   mut fail_next_rt : Bool
@@ -61,12 +65,15 @@ fn SpyState::new() -> SpyState {
     created_rt_descs: [],
     created_pipeline_samples: [],
     pipeline_samples: Map::new(),
+    pipeline_has_depth: Map::new(),
+    pipeline_depth_states: Map::new(),
     rt_color_textures: Map::new(),
     rt_depth_textures: Map::new(),
     destroyed_targets: [],
     double_destroyed: [],
     invalid_uses: [],
     render_passes: [],
+    pass_descs: [],
     pass_draws: [],
     read_targets: [],
     fail_next_rt: false,
@@ -264,6 +271,8 @@ fn SpyState::backend(self : SpyState) -> GpuBackend {
       let id = s.alloc()
       s.live_pipelines.set(id, true)
       s.pipeline_samples.set(id, desc.sample_count)
+      s.pipeline_has_depth.set(id, desc.has_depth)
+      s.pipeline_depth_states.set(id, desc.depth_state)
       Ok(PipelineId::{ id })
     },
     create_pipelines_with: fn(items) {
@@ -274,6 +283,8 @@ fn SpyState::backend(self : SpyState) -> GpuBackend {
         let id = s.alloc()
         s.live_pipelines.set(id, true)
         s.pipeline_samples.set(id, item.0.sample_count)
+        s.pipeline_has_depth.set(id, item.0.has_depth)
+        s.pipeline_depth_states.set(id, item.0.depth_state)
         out.push(PipelineId::{ id })
       }
       Ok(out)
@@ -330,12 +341,14 @@ fn SpyState::backend(self : SpyState) -> GpuBackend {
         }
         records.push(SpyDrawRecord::{
           pipeline_id: d.call.pipeline.id,
+          count: d.call.count,
           scissor: d.call.scissor,
           instance_count: d.instance_count,
           bound_texture_ids: bound_tex,
         })
       }
       s.render_passes.push((rt.id, pass.viewport_x, pass.viewport_y, pass.viewport_w, pass.viewport_h, draws.length()))
+      s.pass_descs.push(pass)
       s.pass_draws.push(records)
       Ok(())
     },
@@ -795,7 +808,7 @@ test "spy backend: shadow depth-only RT, offscreen RT readback, 4x MSAA, pre-all
         saw_scissor_clear = true
       } else {
         for tex_id in d.bound_texture_ids {
-          if spy.rt_has_color_tex(offscreen_rt_id, tex_id) && d.instance_count >= 1 {
+          if spy.rt_has_color_tex(offscreen_rt_id, tex_id) && d.instance_count >= 1 && d.count > 0 {
             saw_composite_draw = true
           }
         }
@@ -806,7 +819,7 @@ test "spy backend: shadow depth-only RT, offscreen RT readback, 4x MSAA, pre-all
     panic("expected scissor clear draw on ext_rt")
   }
   if !saw_composite_draw {
-    panic("expected composite draw on ext_rt binding offscreen color texture with instance_count >= 1")
+    panic("expected composite draw on ext_rt binding offscreen color texture with instance_count >= 1 and count > 0")
   }
   r.dispose()
   spy.assert_no_leaks("dispose after shadow + offscreen + 4x MSAA + scissor + composite")
@@ -943,7 +956,15 @@ test "GpuBackend::from_device isolates handles across instances and ref-counts R
     fn() { depth_gets[0] = depth_gets[0] + 1 },
     fn() { tex_destroys[0] = tex_destroys[0] + 1 },
   )
-  let vdata = Bytes::new(24)
+  let tri : FixedArray[Float] = [
+    (-1.0).to_float(),
+    (-1.0).to_float(),
+    (3.0).to_float(),
+    (-1.0).to_float(),
+    (-1.0).to_float(),
+    (3.0).to_float(),
+  ]
+  let vdata = to_bytes(tri)
   let tdata = Bytes::new(4)
   let sdesc = gpu::SamplerDesc::{ wrap_s: .ClampToEdge, wrap_t: .ClampToEdge, mag_filter: .Nearest, min_filter: .Nearest, compare: .None }
   let rdesc = gpu::RenderTargetDesc::{
@@ -1080,7 +1101,7 @@ test "GpuBackend::from_device isolates handles across instances and ref-counts R
   }
   let clear_depth_pass = gpu::RenderPassDesc::{
     clear_color: Some(((0.0).to_float(), (1.0).to_float(), (0.0).to_float(), (1.0).to_float())),
-    clear_depth: Some((1.0).to_float()),
+    clear_depth: Some((0.5).to_float()),
     viewport_x: 0,
     viewport_y: 0,
     viewport_w: 4,
@@ -1177,10 +1198,29 @@ test "GpuBackend::from_device isolates handles across instances and ref-counts R
       instance_count: 1,
     }
   }
+  let check_depth_gray = fn(what : String) -> Unit {
+    match (b.read_rgba8)(rt_sample) {
+      Ok(px) => {
+        if px.length() != 4 * 4 * 4 {
+          panic("\{what}: unexpected readback length \{px.length()}")
+        }
+        let off = (2 * 4 + 2) * 4
+        let cr = px[off].to_int()
+        let cg = px[off + 1].to_int()
+        let cb = px[off + 2].to_int()
+        let ca = px[off + 3].to_int()
+        if cr < 126 || cr > 130 || cg < 126 || cg > 130 || cb < 126 || cb > 130 || ca != 255 {
+          panic("\{what}: expected center depth pixel near (128, 128, 128, 255), got (\{cr}, \{cg}, \{cb}, \{ca})")
+        }
+      }
+      Err(e) => panic("\{what}: read_rgba8 failed: \{e.message()}")
+    }
+  }
   match (b.render_pass_instanced)(rt_sample, sample_pass, [draw_depth(dview2)]) {
     Ok(_) => ()
     Err(e) => panic("sampling dview2 after destroying dview1 failed: \{e.message()}")
   }
+  check_depth_gray("dview2 depth sample")
   (b.destroy_texture_2d)(dview2)
   if tex_destroys[0] != 3 {
     panic("expected 3 total destroys after releasing both depth views, got \{tex_destroys[0]}")
@@ -1197,6 +1237,7 @@ test "GpuBackend::from_device isolates handles across instances and ref-counts R
     Ok(_) => ()
     Err(e) => panic("sampling re-acquired dview3 failed: \{e.message()}")
   }
+  check_depth_gray("dview3 depth sample")
   (b.destroy_texture_2d)(dview3)
   if tex_destroys[0] != 4 {
     panic("expected 4 total destroys after releasing dview3, got \{tex_destroys[0]}")
@@ -1322,4 +1363,154 @@ test "GpuBackend::from_device borrowed shared backend stays open across renderer
     panic("expected host close count 1, got \{closes[0]}")
   }
   r_default.dispose()
+}
+
+test "spy backend: external_target with has_depth=false omits depth attachment and depth clears" {
+  let spy = SpyState::new()
+  let ext_rt = spy.register_external_target(9300L)
+  let ext_rt_depth = spy.register_external_target(9301L)
+  let r = WebGLRenderer::new_with_backend(spy.backend(), 64, 48)
+  r.set_external_target(Some((ext_rt, 64, 48)), has_depth=false)
+  if r.external_target_has_depth {
+    panic("expected external_target_has_depth == false after set_external_target(..., has_depth=false)")
+  }
+  let scene = core::Scene::new()
+  scene.add(quad(0x33aa77, 2.0, 2.0, 0.0, 0.0, 0.0))
+  // Pass 1 (auto_clear=true): clears color only, never depth, with has_depth=false pipeline.
+  r.auto_clear = true
+  match r.render(scene, ortho()) {
+    Ok(_) => ()
+    Err(e) => panic("pass 1 on depthless external_target failed: \{e}")
+  }
+  if spy.render_passes.length() != 1 || spy.render_passes[0].0 != ext_rt.id {
+    panic("expected 1 pass on ext_rt")
+  }
+  let p1 = spy.pass_descs[0]
+  if p1.clear_color is None || p1.clear_depth is Some(_) {
+    panic("pass 1 expected clear_color=Some and clear_depth=None on depthless target")
+  }
+  if spy.pass_draws[0].length() == 0 {
+    panic("expected draw calls in pass 1")
+  }
+  for d in spy.pass_draws[0] {
+    if spy.pipeline_has_depth.get(d.pipeline_id) != Some(false) {
+      panic("pass 1 draw pipeline must have has_depth=false")
+    }
+    match spy.pipeline_depth_states.get(d.pipeline_id) {
+      Some(ds) => if ds.test_enabled || ds.write_enabled { panic("pass 1 draw must disable depth test and write") }
+      None => panic("missing depth_state for pass 1 pipeline")
+    }
+  }
+  // Pass 2 (auto_clear=false overlay): clears neither color nor depth, still has_depth=false pipeline.
+  r.auto_clear = false
+  match r.render(scene, ortho()) {
+    Ok(_) => ()
+    Err(e) => panic("pass 2 overlay on depthless external_target failed: \{e}")
+  }
+  if spy.render_passes.length() != 2 || spy.render_passes[1].0 != ext_rt.id {
+    panic("expected 2nd pass on ext_rt")
+  }
+  let p2 = spy.pass_descs[1]
+  if p2.clear_color is Some(_) || p2.clear_depth is Some(_) {
+    panic("pass 2 overlay expected clear_color=None and clear_depth=None")
+  }
+  if spy.pass_draws[1].length() == 0 {
+    panic("expected draw calls in pass 2")
+  }
+  for d in spy.pass_draws[1] {
+    if spy.pipeline_has_depth.get(d.pipeline_id) != Some(false) {
+      panic("pass 2 draw pipeline must have has_depth=false")
+    }
+  }
+  // Depth-only clear is a safe no-op on a depthless external target.
+  let passes_before_clear = spy.render_passes.length()
+  match r.clear(color=false, depth=true) {
+    Ok(_) => ()
+    Err(e) => panic("clear(color=false, depth=true) on depthless target failed: \{e}")
+  }
+  match r.clear_depth_buffer() {
+    Ok(_) => ()
+    Err(e) => panic("clear_depth_buffer() on depthless target failed: \{e}")
+  }
+  if spy.render_passes.length() != passes_before_clear {
+    panic("depth-only clear on depthless target must not submit a render pass")
+  }
+  // Color+depth clear without scissor clears color only and leaves clear_depth=None.
+  match r.clear(color=true, depth=true) {
+    Ok(_) => ()
+    Err(e) => panic("clear(color=true, depth=true) on depthless target failed: \{e}")
+  }
+  if spy.render_passes.length() != passes_before_clear + 1 {
+    panic("expected 1 color-only clear pass")
+  }
+  let pc = spy.pass_descs[passes_before_clear]
+  if pc.clear_color is None || pc.clear_depth is Some(_) {
+    panic("clear(color=true, depth=true) on depthless target must clear color only with clear_depth=None")
+  }
+  // Scissor clear + render path must keep has_depth=false, depth_write=false, and clear_depth=None.
+  r.auto_clear = true
+  r.set_scissor(Some((4, 4, 32, 24)))
+  r.set_scissor_test(true)
+  let passes_before_scissor = spy.render_passes.length()
+  match r.render(scene, ortho()) {
+    Ok(_) => ()
+    Err(e) => panic("scissor render on depthless external_target failed: \{e}")
+  }
+  if spy.render_passes.length() - passes_before_scissor != 2 {
+    panic("expected scissor clear pass and draw pass on depthless target")
+  }
+  for i in passes_before_scissor..spy.render_passes.length() {
+    let sp = spy.pass_descs[i]
+    if sp.clear_color is Some(_) || sp.clear_depth is Some(_) {
+      panic("scissor passes on depthless target must keep clear_color=None and clear_depth=None")
+    }
+    if spy.pass_draws[i].length() == 0 {
+      panic("expected draw call in scissor pass \{i}")
+    }
+    for d in spy.pass_draws[i] {
+      if spy.pipeline_has_depth.get(d.pipeline_id) != Some(false) {
+        panic("scissor pass draw pipeline must have has_depth=false")
+      }
+      match spy.pipeline_depth_states.get(d.pipeline_id) {
+        Some(ds) => if ds.test_enabled || ds.write_enabled { panic("scissor pass draw must disable depth test and write") }
+        None => panic("missing depth_state for scissor pass pipeline")
+      }
+    }
+  }
+  r.set_scissor_test(false)
+  // Replacing with default has_depth=true restores depth on the new external target.
+  r.set_external_target(Some((ext_rt_depth, 64, 48)))
+  if !r.external_target_has_depth {
+    panic("expected external_target_has_depth reset to true by default parameter")
+  }
+  // Setting back to has_depth=false then None restores external_target_has_depth to true.
+  r.set_external_target(Some((ext_rt, 64, 48)), has_depth=false)
+  r.set_external_target(None)
+  if !r.external_target_has_depth {
+    panic("expected external_target_has_depth == true after set_external_target(None)")
+  }
+  let passes_before_internal = spy.render_passes.length()
+  match r.render(scene, ortho()) {
+    Ok(_) => ()
+    Err(e) => panic("render after restoring internal backbuffer failed: \{e}")
+  }
+  if spy.render_passes.length() != passes_before_internal + 1 {
+    panic("expected 1 pass on restored internal backbuffer")
+  }
+  let pi = spy.pass_descs[passes_before_internal]
+  if pi.clear_color is None || pi.clear_depth is None {
+    panic("restored internal backbuffer pass must clear both color and depth")
+  }
+  for d in spy.pass_draws[passes_before_internal] {
+    if spy.pipeline_has_depth.get(d.pipeline_id) != Some(true) {
+      panic("restored internal backbuffer draw pipeline must have has_depth=true")
+    }
+  }
+  r.dispose()
+  spy.assert_no_leaks("dispose after depthless external_target test")
+  for id in spy.destroyed_targets {
+    if id == ext_rt.id || id == ext_rt_depth.id {
+      panic("external target \{id} was destroyed by renderer")
+    }
+  }
 }

@@ -132,6 +132,7 @@ pub struct WebGLRenderer {
   ///| backbuffer; `rt` is never destroyed by `set_size`, `set_pixel_ratio`, replacing the
   ///| external target, or `dispose`.
   priv mut external_target : Option[(RenderTargetId, Int, Int)]
+  priv mut external_target_has_depth : Bool
   priv owns_backend : Bool
   priv mut disposed : Bool
   mut clear_color : math::Color
@@ -235,6 +236,7 @@ pub fn WebGLRenderer::new_with_backend(
     target_w: width.max(1),
     target_h: height.max(1),
     external_target: None,
+    external_target_has_depth: true,
     owns_backend,
     disposed: false,
     clear_color: math::Color::black(),
@@ -435,15 +437,27 @@ pub fn WebGLRenderer::set_pixel_ratio(self : WebGLRenderer, ratio : Double) -> R
 ///| The caller owns the external target's lifetime: `set_size`, `set_pixel_ratio`,
 ///| replacing or clearing the external target, and `dispose` never destroy it. Any
 ///| previously allocated internal backbuffer is released when switching to `Some(...)`.
-///| The external target must match `Rgba8Unorm` color, depth enabled, and `antialias`
-///| sample count (4 if `true`, 1 if `false`). Passing `width <= 0` or `height <= 0` is
-///| recorded safely and causes `render`, `clear`, and `read_pixels_rgba` to return `Err`
-///| without touching the GPU. Passing `None` restores lazy internal backbuffer allocation.
-pub fn WebGLRenderer::set_external_target(self : WebGLRenderer, target : Option[(RenderTargetId, Int, Int)]) -> Unit {
+///| The external target must match `Rgba8Unorm` color and `antialias` sample count
+///| (4 if `true`, 1 if `false`), with depth attached when `has_depth` is `true` (the
+///| default). When `has_depth` is `false`, pipelines are compiled without a depth
+///| attachment (`has_depth: false`, depth test and write disabled) and depth clears are
+///| omitted. Passing `width <= 0` or `height <= 0` is recorded safely and causes
+///| `render`, `clear`, and `read_pixels_rgba` to return `Err` without touching the GPU.
+///| Passing `None` restores lazy internal backbuffer allocation and resets
+///| `external_target_has_depth` to `true`.
+pub fn WebGLRenderer::set_external_target(
+  self : WebGLRenderer,
+  target : Option[(RenderTargetId, Int, Int)],
+  has_depth~ : Bool = true,
+) -> Unit {
   if self.disposed {
     return
   }
   self.external_target = target
+  self.external_target_has_depth = match target {
+    Some(_) => has_depth
+    None => true
+  }
   match target {
     Some(_) =>
     if self.target is Some(internal_rt) {
@@ -639,6 +653,7 @@ pub fn WebGLRenderer::dispose(self : WebGLRenderer) -> Unit {
     self.target = None
   }
   self.external_target = None
+  self.external_target_has_depth = true
   self.compile_batch = None
   if self.owns_backend {
     (self.backend.close)()
@@ -1911,7 +1926,8 @@ fn clip_rect(r : (Int, Int, Int, Int), tw : Int, th : Int) -> Option[(Int, Int, 
 }
 
 ///| Draw that clears the scissor box only (`gl.clear` honours the scissor test): a
-///| full-screen quad at depth 1 with the clear color, depth test off, depth written.
+///| full-screen quad at depth 1 with the clear color, depth test off, depth written when
+///| `pass.depth` is true and depth is cleared.
 fn WebGLRenderer::clear_draw(
   self : WebGLRenderer,
   color : (Double, Double, Double),
@@ -1921,6 +1937,7 @@ fn WebGLRenderer::clear_draw(
   color_write : Bool,
   depth_write : Bool,
 ) -> Result[BackendDrawCall, String] {
+  let depth_write = depth_write && pass.depth
   let m = materials::MeshBasicMaterial::new(transparent=true, blending=.NoBlending, depth_test=false, depth_write~)
   m.depth_test = false
   m.color_write = color_write
@@ -2026,7 +2043,7 @@ fn WebGLRenderer::current_target(self : WebGLRenderer) -> Result[(RenderTargetId
             ext_rt,
             pw,
             ph,
-            PassFormat::{ samples: if self.antialias { 4 } else { 1 }, depth: true, depth_only: false, hdr: false },
+            PassFormat::{ samples: if self.antialias { 4 } else { 1 }, depth: self.external_target_has_depth, depth_only: false, hdr: false },
           ),
         )
       }
@@ -2093,7 +2110,8 @@ fn WebGLRenderer::clear_buffers(
   depth : Bool,
   scissor : Option[(Int, Int, Int, Int)],
 ) -> Result[Unit, String] {
-  if !color && !depth {
+  let clear_depth = depth && pass.depth
+  if !color && !clear_depth {
     return Ok(())
   }
   let (r, g, b, a) = rgba
@@ -2103,7 +2121,7 @@ fn WebGLRenderer::clear_buffers(
       let desc = gpu::RenderPassDesc::{
         ..full,
         clear_color: if color { Some((r.to_float(), g.to_float(), b.to_float(), a.to_float())) } else { None },
-        clear_depth: if depth { Some((1.0).to_float()) } else { None },
+        clear_depth: if clear_depth { Some((1.0).to_float()) } else { None },
       }
       match self.backend.render_pass(target, desc, []) {
         Ok(_) => Ok(())
@@ -2111,7 +2129,7 @@ fn WebGLRenderer::clear_buffers(
       }
     }
     Some(box) => {
-      let quad = self.clear_draw((r, g, b), a, pass, box, color, depth)?
+      let quad = self.clear_draw((r, g, b), a, pass, box, color, clear_depth)?
       match self.backend.render_pass(target, full, [quad]) {
         Ok(_) => Ok(())
         Err(e) => Err("clear pass: " + e.message())
@@ -3403,7 +3421,7 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
   }
   let clears = self.auto_clear || force_clear
   let clear_color = clears && self.auto_clear_color
-  let clear_depth = clears && self.auto_clear_depth
+  let clear_depth = clears && self.auto_clear_depth && pass.depth
   // `WebGLState.ColorBuffer.setClear(r, g, b, a, premultipliedAlpha)`: the context is
   // created with `premultipliedAlpha: true`, so the clear color is multiplied by alpha.
   // The context keeps it: a later `clear()` clears to it.
