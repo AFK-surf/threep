@@ -73,6 +73,42 @@ function parseFrame(text, what) {
   return { w, h, bytes };
 }
 
+// Every live process of Chrome: its process group, and any helper that left the group but
+// was started for this profile. A zombie holds no files, and may never be reaped where
+// process 1 of a container does not do it, so it does not count.
+function chromeProcesses(pgid, profile) {
+  const r = spawnSync("ps", ["-A", "-ww", "-o", "pid=,pgid=,stat=,args="], { encoding: "utf8", maxBuffer: 64 << 20 });
+  if (r.error || r.status !== 0) throw new Error(`ps failed: ${r.error || r.stderr}`);
+  const found = [];
+  for (const line of r.stdout.split("\n")) {
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
+    if (!m || m[3].startsWith("Z")) continue;
+    if (Number(m[2]) === pgid || m[4].includes(profile)) found.push({ pid: Number(m[1]), line: line.trim() });
+  }
+  return found;
+}
+
+// Kills all of them and returns once none is left, so that nothing can write to the
+// profile any more. Throws with the list of those still alive after `limitMs`.
+async function endChrome(pgid, profile, limitMs) {
+  const deadline = Date.now() + limitMs;
+  for (;;) {
+    const left = chromeProcesses(pgid, profile);
+    if (left.length === 0) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`Chrome processes still alive ${limitMs} ms after SIGKILL:\n${left.map((p) => p.line).join("\n")}`);
+    }
+    for (const { pid } of left) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch (err) {
+        if (err.code !== "ESRCH") throw err;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
 const started = Date.now();
 const rev = gpuRev();
 const bridge = await bridgeSource(rev);
@@ -154,21 +190,20 @@ const chrome = spawn(
     "--dump-dom",
     `http://127.0.0.1:${port}/`,
   ],
-  { stdio: ["ignore", "pipe", "pipe"] },
+  // A process group of its own, whose id is Chrome's pid.
+  { stdio: ["ignore", "pipe", "pipe"], detached: true },
 );
 let chromeErr = "";
 chrome.stderr.on("data", (d) => (chromeErr += d.toString()));
 chrome.on("exit", (code) => resolveResult({ ok: false, error: `Chrome exited (${code}) before the page reported\n${chromeErr}` }));
 const timer = setTimeout(() => resolveResult({ ok: false, error: `timed out after 60 s\n${chromeErr}` }), 60000);
 
-const closed = new Promise((resolve) => chrome.once("close", resolve));
 const res = await resultPromise;
 clearTimeout(timer);
-try { chrome.kill("SIGKILL"); } catch (_) {}
 server.close();
-// Chrome may still be writing its profile when the page reports the result.
-await closed;
-fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 3 });
+// Chrome's children outlive its main process and still write to the profile.
+await endChrome(chrome.pid, userDataDir, 10000);
+fs.rmSync(userDataDir, { recursive: true, force: true });
 
 if (!res.ok) {
   console.error("WEBGL2 SMOKE ERROR: " + res.error);
