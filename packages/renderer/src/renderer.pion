@@ -126,6 +126,7 @@ struct RenderItem {
 pub struct WebGLRenderer {
   backend : GpuBackend
   priv cached_backend_name : String
+  priv unanswered : Unanswered
   priv mut width : Int
   priv mut height : Int
   priv mut pixel_ratio : Double
@@ -234,9 +235,12 @@ pub fn WebGLRenderer::new_with_backend(
   antialias~ : Bool = false,
   owns_backend~ : Bool = false,
 ) -> WebGLRenderer {
+  let name = (backend.backend_name)()
+  let unanswered = Unanswered::new()
   WebGLRenderer::{
-    backend,
-    cached_backend_name: (backend.backend_name)(),
+    backend: if name == "webgl2" { backend.noting(unanswered) } else { backend },
+    cached_backend_name: name,
+    unanswered,
     width,
     height,
     pixel_ratio: 1.0,
@@ -318,6 +322,9 @@ pub fn WebGLRenderer::new(width : Int, height : Int, antialias~ : Bool = false) 
   }
   let r = WebGLRenderer::new_with_backend(backend, width, height, antialias~, owns_backend=true)
   r.target = Some(target)
+  if r.cached_backend_name == "webgl2" {
+    r.unanswered.made.set(target.id, true)
+  }
   Ok(r)
 }
 
@@ -2183,6 +2190,7 @@ pub fn WebGLRenderer::clear(self : WebGLRenderer, color~ : Bool = true, depth~ :
   if self.disposed {
     return Err("renderer is disposed")
   }
+  self.drop_lost()
   let (target, tw, th, pass) = self.current_target()?
   let r = self.clear_buffers(target, tw, th, pass, self.clear_value, color, depth, self.scissor_box(tw, th))
   self.flush_retired()
@@ -2204,6 +2212,7 @@ pub fn WebGLRenderer::render(self : WebGLRenderer, scene : core::Object3D, camer
   if self.disposed {
     return Err("renderer is disposed")
   }
+  self.drop_lost()
   let r = self.render_frame(scene, camera)
   // Buffers replaced during the frame are no longer referenced once its pass is done
   // (or refused).

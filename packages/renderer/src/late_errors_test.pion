@@ -1,0 +1,190 @@
+import "gpu"
+import "threep_core" as core
+import "threep_textures" as textures
+import "threep_materials" as materials
+import "threep_geometries" as geometries
+
+///| A spy whose device tells of memory as `gpu` 0.10 does on WebGL2: nothing at the upload, `OutOfMemory` at the next
+///| read back or `is_idle`, and from then on for every pass that uses what was made in between.
+struct LateDevice {
+  spy : SpyState
+  made : Map[Int64, Bool]
+  bad : Map[Int64, Bool]
+  ///| Uploads until the one that runs out of memory (0: none does), and whether all after it do too.
+  mut fail_in : Int
+  mut fail_all : Bool
+  mut owed : Bool
+}
+
+fn LateDevice::new() -> LateDevice {
+  LateDevice::{ spy: SpyState::new(), made: Map::new(), bad: Map::new(), fail_in: 0, fail_all: false, owed: false }
+}
+
+fn LateDevice::upload(self : LateDevice, id : Int64) -> Unit {
+  self.made.set(id, true)
+  if self.fail_in > 0 {
+    self.fail_in = self.fail_in - 1
+    if self.fail_in == 0 {
+      self.owed = true
+      if self.fail_all {
+        self.fail_in = 1
+      }
+    }
+  }
+}
+
+fn LateDevice::answer(self : LateDevice) -> Result[Unit, gpu::GpuError] {
+  let owed = self.owed
+  if owed {
+    for id in self.made.keys() {
+      self.bad.set(id, true)
+    }
+  }
+  self.made.clear()
+  self.owed = false
+  if owed { Err(.OutOfMemory) } else { Ok(()) }
+}
+
+fn LateDevice::backend(self : LateDevice) -> GpuBackend {
+  let b = self.spy.backend()
+  GpuBackend::{
+    ..b,
+    backend_name: fn() { "webgl2" },
+    create_buffer: fn(usage, data) {
+      let x = (b.create_buffer)(usage, data)?
+      self.upload(x.id)
+      Ok(x)
+    },
+    create_texture_2d: fn(w, h, format, mipmaps, data) {
+      let x = (b.create_texture_2d)(w, h, format, mipmaps, data)?
+      self.upload(x.id)
+      Ok(x)
+    },
+    create_render_target_ex: fn(desc) {
+      let x = (b.create_render_target_ex)(desc)?
+      self.upload(x.id)
+      Ok(x)
+    },
+    render_pass_instanced: fn(rt, desc, draws) {
+      let mut refused = self.bad.contains(rt.id)
+      for d in draws {
+        refused = refused || self.bad.contains(d.call.vertex_buffer.id)
+        if d.call.index_buffer is Some(i) {
+          refused = refused || self.bad.contains(i.id)
+        }
+        for u in d.call.uniforms {
+          refused = refused || self.bad.contains(u.1.id)
+        }
+        for t in d.call.textures {
+          refused = refused || self.bad.contains(t.2.id)
+        }
+      }
+      if refused {
+        return Err(.OutOfMemory)
+      }
+      (b.render_pass_instanced)(rt, desc, draws)
+    },
+    read_rgba8: fn(rt) {
+      if self.bad.contains(rt.id) {
+        return Err(.OutOfMemory)
+      }
+      self.answer()?
+      (b.read_rgba8)(rt)
+    },
+    is_idle: fn() {
+      self.answer()?
+      Ok(true)
+    },
+  }
+}
+
+fn frame(r : WebGLRenderer, scene : core::Object3D, cam : core::Object3D, idle : Bool) -> Bool {
+  if r.render(scene, cam) is Err(_) {
+    return false
+  }
+  if idle && r.gpu_idle() is Err(_) {
+    return false
+  }
+  r.read_pixels_rgba() is Ok(_)
+}
+
+fn second_mesh() -> core::Object3D {
+  let tex = textures::DataTexture::new(Bytes::new(16), 2, 2)
+  let mat = materials::MeshBasicMaterial::new(color=0xffffff)
+  mat.map = Some(tex)
+  core::Mesh::new(geometries::PlaneGeometry::new(width=0.5, height=0.5), mat)
+}
+
+test "one upload that ran out of memory costs one frame, whichever it was and whoever tells it" {
+  for idle in [false, true] {
+    // (how many uploads the first frame makes)
+    let probe = LateDevice::new()
+    let (s0, c0) = textured_lit_scene()
+    let r0 = WebGLRenderer::new_with_backend(probe.backend(), 32, 32)
+    r0.shadow_map_enabled = true
+    if !frame(r0, s0, c0, idle) {
+      panic("the scene draws")
+    }
+    let uploads = probe.spy.create_buffer_calls + probe.spy.create_texture_calls + probe.spy.create_rt_calls
+    r0.dispose()
+    if uploads < 8 {
+      panic("\{uploads} uploads: the scene has buffers, textures, a shadow map and a drawing buffer")
+    }
+    for n in 1..=uploads {
+      let d = LateDevice::new()
+      let (scene, cam) = textured_lit_scene()
+      let r = WebGLRenderer::new_with_backend(d.backend(), 32, 32)
+      r.shadow_map_enabled = true
+      d.fail_in = n
+      if frame(r, scene, cam, idle) {
+        panic("upload \{n}: the frame that made it is told")
+      }
+      for i in 0..3 {
+        if !frame(r, scene, cam, idle) {
+          panic("upload \{n}: frame \{i + 1} after it fails too")
+        }
+      }
+      r.dispose()
+      d.spy.assert_no_leaks("upload \{n}")
+    }
+  }
+}
+
+test "what was made before the memory ran out is kept" {
+  let d = LateDevice::new()
+  let (scene, cam) = textured_lit_scene()
+  let r = WebGLRenderer::new_with_backend(d.backend(), 32, 32)
+  if !frame(r, scene, cam, false) {
+    panic("the scene draws")
+  }
+  let was = d.spy.create_texture_calls
+  scene.add(second_mesh())
+  d.fail_in = 1
+  if frame(r, scene, cam, false) {
+    panic("the new mesh's upload is told")
+  }
+  if !frame(r, scene, cam, false) {
+    panic("and made again")
+  }
+  // The new texture twice; the first mesh's and the others of the first frame once.
+  if d.spy.create_texture_calls != was + 2 {
+    panic("\{d.spy.create_texture_calls - was} textures made, want 2")
+  }
+  r.dispose()
+  d.spy.assert_no_leaks("kept")
+}
+
+test "memory that stays out fails every frame and leaves nothing" {
+  let d = LateDevice::new()
+  let (scene, cam) = textured_lit_scene()
+  let r = WebGLRenderer::new_with_backend(d.backend(), 32, 32)
+  d.fail_all = true
+  d.fail_in = 1
+  for _ in 0..4 {
+    if frame(r, scene, cam, false) {
+      panic("no frame without memory")
+    }
+  }
+  r.dispose()
+  d.spy.assert_no_leaks("no memory")
+}
