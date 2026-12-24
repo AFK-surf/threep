@@ -5,6 +5,10 @@
 // ALL_PASS (exact pixel checks in src/main.pion) and, given the native run's output,
 // the two frames agree pixel by pixel within the cross-rasterizer tolerance below.
 //
+// The page then runs the same program once per entry of FAULTS, each time with one WebGL2
+// call spoilt. WebGL2 tells of most errors only at the next read back, so a run that passes
+// proves nothing unless these fail, with the error named.
+//
 //   node tools/webgl2_smoke/run_webgl2.mjs <pion_wasm_rt_web.mjs> <smoke.wasm> [native.txt]
 //
 // The bridge comes from the gpu package that `pionc fetch --locked` names (PIONC overrides
@@ -29,6 +33,48 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 // lighting rounding differ, the frame must not.
 const TOL_CHANNEL = 8;
 const TOL_SHARE = 0.01;
+
+// `method`: the WebGL2 call spoilt, the first time `when` accepts it (`always`: every time);
+// `args` changes its arguments, so the browser itself finds the error. Only memory that ran out
+// cannot be had on demand: there `result` answers for `getError`. `reads`: `readPixels` calls
+// that come before it. `says`: what the program must print.
+const FAULTS = [
+  {
+    name: "shader that does not compile",
+    method: "shaderSource",
+    // (pipelines of a batch that failed are made again one by one)
+    always: true,
+    args: "(a) => [a[0], a[1] + '\\nthis is no GLSL']",
+    says: /^FAIL render: .*(vertex|fragment) shader: ERROR/m,
+  },
+  {
+    name: "render target without storage",
+    method: "texStorage2D",
+    when: "(a) => a[3] === 64 && a[4] === 64",
+    args: "(a) => [a[0], 0, ...a.slice(2)]",
+    says: /^FAIL read: .*GL error 0x0501 in one of: .*render target/m,
+  },
+  {
+    name: "draw with a mode that does not exist",
+    method: "drawElementsInstanced",
+    args: "(a) => [0xdead, ...a.slice(1)]",
+    says: /^FAIL read: .*GL error 0x0500 in one of: .*render pass/m,
+  },
+  {
+    name: "the same in a frame read into the caller's buffer",
+    method: "drawElementsInstanced",
+    reads: 2,
+    args: "(a) => [0xdead, ...a.slice(1)]",
+    says: /^FAIL BasicShadowMap: .*GL error 0x0500 in one of: .*render pass/m,
+  },
+  {
+    name: "memory that ran out",
+    method: "getError",
+    reads: 1,
+    result: "(gl) => gl.OUT_OF_MEMORY",
+    says: /^FAIL read: out of .*/m,
+  },
+];
 
 // The bridge as it lies in the locked gpu package: `pionc` has it already, since it built the
 // smoke with it.
@@ -112,16 +158,45 @@ const html = `<!doctype html>
 import { createPionRuntime } from "/pion_wasm_rt_web.mjs";
 import { attachGpuBridge } from "/pion_gpu_webgl2.mjs";
 const keepAlive = setInterval(() => {}, 50);
-let result;
-try {
-  const bytes = await (await fetch("/app.wasm")).arrayBuffer();
+const faults = [${FAULTS.map((f) => `{ method: "${f.method}", reads: ${f.reads ?? 0}, always: ${f.always ?? false}, when: ${f.when ?? "null"}, args: ${f.args ?? "null"}, result: ${f.result ?? "null"} }`).join(",\n  ")}];
+async function run(module) {
   const rt = createPionRuntime();
   const bridge = attachGpuBridge(rt);
-  const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+  const instance = await WebAssembly.instantiate(module, rt.imports);
   rt.bindExports(instance.exports);
   const rc = (instance.exports.main || instance.exports._start)(0, 0n);
   bridge.dispose();
-  result = { ok: true, exitCode: typeof rc === "number" ? rc : 0, stdout: rt.getStdout(), stderr: rt.getStderr() };
+  return { exitCode: typeof rc === "number" ? rc : 0, stdout: rt.getStdout(), stderr: rt.getStderr() };
+}
+// \`run\` with one call spoilt; \`hits\` tells whether it came to that call.
+async function runSpoilt(module, f) {
+  const gl2 = WebGL2RenderingContext.prototype;
+  const { [f.method]: call, readPixels } = gl2;
+  let hits = 0;
+  let reads = 0;
+  gl2[f.method] = function (...a) {
+    if ((hits > 0 && !f.always) || reads < f.reads || (f.when && !f.when(a, this))) return call.apply(this, a);
+    hits++;
+    return f.result ? f.result(this) : call.apply(this, f.args(a));
+  };
+  gl2.readPixels = function (...a) {
+    reads++;
+    return readPixels.apply(this, a);
+  };
+  try {
+    return { ...(await run(module)), hits };
+  } catch (err) {
+    return { exitCode: -1, stdout: "", stderr: String(err && err.stack ? err.stack : err), hits };
+  } finally {
+    gl2[f.method] = call;
+    gl2.readPixels = readPixels;
+  }
+}
+let result;
+try {
+  const module = await WebAssembly.compile(await (await fetch("/app.wasm")).arrayBuffer());
+  result = { ok: true, ...(await run(module)), spoilt: [] };
+  for (const f of faults) result.spoilt.push(await runSpoilt(module, f));
 } catch (err) {
   result = { ok: false, error: String(err && err.stack ? err.stack : err) };
 }
@@ -204,6 +279,17 @@ for (const line of out.split("\n")) {
 }
 if (res.stderr) console.error(res.stderr);
 let failed = res.exitCode !== 0 || !/^BACKEND=webgl2$/m.test(out) || !/^ALL_PASS$/m.test(out);
+FAULTS.forEach((f, i) => {
+  const got = res.spoilt[i];
+  const said = got.stdout.split("\n").filter((l) => l && !l.startsWith("PIXELS=")).join("\n  ");
+  const told = (f.always ? got.hits > 0 : got.hits === 1) && got.exitCode === 1 && f.says.test(got.stdout) && !/^ALL_PASS$/m.test(got.stdout);
+  if (told) {
+    console.log(`fault told: ${f.name}: ${got.stdout.match(f.says)[0].slice(0, 160)}`);
+  } else {
+    console.error(`FAULT NOT TOLD: ${f.name}: calls spoilt ${got.hits}, exit code ${got.exitCode}\n  ${said}\n  ${got.stderr}`);
+    failed = true;
+  }
+});
 if (nativePath) {
   const web = parseFrame(out, "webgl2");
   const nat = parseFrame(fs.readFileSync(nativePath, "utf8"), "native");

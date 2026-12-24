@@ -122,7 +122,8 @@ fn check_basic_shadow(r : threep::WebGLRenderer, camera : threep::Object3D) -> R
   light.cast_shadow = true
   scene.add(light)
   r.render(scene, camera)?
-  let pixels = r.read_pixels_rgba()?
+  let pixels = Bytes::new(W * W * 4)
+  r.read_pixels_rgba_into(pixels)?
   let (dr, dg, db) = px(pixels, 12, 32)
   let (lit, _, _) = px(pixels, 51, 32)
   if dr > 1 || dg > 1 || db > 1 || lit < 100 {
@@ -155,6 +156,15 @@ pub fn main(w : World) -> Int {
       io_println(w, "FAIL read: \{e}")
       return 1
     }
+  }
+  let into = Bytes::new(W * W * 4)
+  if r.read_pixels_rgba_into(into) is Err(e) {
+    io_println(w, "FAIL read into: \{e}")
+    return 1
+  }
+  if into != p {
+    io_println(w, "FAIL read into: other bytes than read_pixels_rgba")
+    return 1
   }
   if check_basic_shadow(r, camera) is Err(e) {
     io_println(w, "FAIL BasicShadowMap: \{e}")
