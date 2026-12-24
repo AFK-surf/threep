@@ -136,7 +136,7 @@ if [ "$THREEP_WEBGL2" = 1 ]; then
 			grep -v '^PIXELS=' "$OUT/webgl2-native.txt"
 			exit 1
 		}
-		node tools/webgl2_smoke/run_webgl2.mjs "$OUT/pion_wasm_rt_web.mjs" "$OUT/webgl2_smoke.wasm" "$OUT/webgl2-native.txt"
+		PIONC="$PIONC" node tools/webgl2_smoke/run_webgl2.mjs "$OUT/pion_wasm_rt_web.mjs" "$OUT/webgl2_smoke.wasm" "$OUT/webgl2-native.txt"
 	) >"$OUT/webgl2.txt" 2>&1 &
 	p_webgl2=$!
 fi
