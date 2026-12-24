@@ -103,11 +103,23 @@ fn LateDevice::backend(self : LateDevice) -> GpuBackend {
       self.answer()?
       (b.read_rgba8)(rt)
     },
+    read_rgba8_into: fn(rt, out) {
+      if self.bad.contains(rt.id) {
+        return Err(.OutOfMemory)
+      }
+      self.answer()?
+      (b.read_rgba8_into)(rt, out)
+    },
     is_idle: fn() {
       self.answer()?
       Ok(true)
     },
   }
+}
+
+///| The frame read into a buffer of the caller's, as `frame` reads it into a new one.
+fn frame_into(r : WebGLRenderer, scene : core::Object3D, cam : core::Object3D) -> Bool {
+  r.render(scene, cam) is Ok(_) && r.read_pixels_rgba_into(Bytes::new(32 * 32 * 4)) is Ok(_)
 }
 
 fn frame(r : WebGLRenderer, scene : core::Object3D, cam : core::Object3D, idle : Bool) -> Bool {
@@ -160,6 +172,33 @@ test "one upload that ran out of memory costs one frame, whichever it was and wh
       d.spy.assert_no_leaks("upload \{n}")
     }
   }
+}
+
+test "a read into the caller's buffer tells of it, and covers what came before, as the other read does" {
+  let d = LateDevice::new()
+  let (scene, cam) = textured_lit_scene()
+  let r = WebGLRenderer::new_with_backend(d.backend(), 32, 32)
+  if !frame_into(r, scene, cam) {
+    panic("the scene draws")
+  }
+  if r.unanswered.made.length() != 0 {
+    panic("a read that answered leaves nothing open")
+  }
+  let was = d.spy.create_texture_calls
+  scene.add(second_mesh())
+  d.fail_in = 1
+  if frame_into(r, scene, cam) {
+    panic("the new mesh's upload is told")
+  }
+  if !frame_into(r, scene, cam) {
+    panic("and made again")
+  }
+  // The new texture twice; what the first read covered once.
+  if d.spy.create_texture_calls != was + 2 {
+    panic("\{d.spy.create_texture_calls - was} textures made, want 2")
+  }
+  r.dispose()
+  d.spy.assert_no_leaks("read into")
 }
 
 test "what was made before the memory ran out is kept" {
@@ -324,7 +363,7 @@ test "a target its owner drew once is named until it is drawn again" {
     }
     assert_told(r, scene, cam, words, "\{how}, compiled")
     r.set_render_target(target=rt)
-    if r.read_pixels_rgba() is Ok(_) {
+    if r.read_pixels_rgba() is Ok(_) || r.read_pixels_rgba_into(Bytes::new(16 * 16 * 4)) is Ok(_) {
       panic("\{how}: nothing to read in it")
     }
     r.set_render_target()

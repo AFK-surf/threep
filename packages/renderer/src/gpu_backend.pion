@@ -102,6 +102,9 @@ pub struct GpuBackend {
   pub destroy_pipeline : (PipelineId) -> Unit
   pub render_pass_instanced : (RenderTargetId, gpu::RenderPassDesc, Array[BackendInstancedDraw]) -> Result[Unit, gpu::GpuError]
   pub read_rgba8 : (RenderTargetId) -> Result[Bytes, gpu::GpuError]
+  ///| `read_rgba8` into the first `width * height * 4` bytes of a buffer of the caller's. A
+  ///| shorter one is refused before anything is written.
+  pub read_rgba8_into : (RenderTargetId, Bytes) -> Result[Unit, gpu::GpuError]
   ///| Whether the GPU is through with everything sent so far, so that `read_rgba8` does not
   ///| wait; never waits itself.
   pub is_idle : () -> Result[Bool, gpu::GpuError]
@@ -440,6 +443,12 @@ fn from_device_with_hooks(
     read_rgba8: fn(rt) {
       match h.targets.get(rt.id) {
         Some(t) => dev.read_rgba8(t)
+        None => Err(gpu::GpuError::InvalidHandle)
+      }
+    },
+    read_rgba8_into: fn(rt, out) {
+      match h.targets.get(rt.id) {
+        Some(t) => dev.read_rgba8_into(t, out)
         None => Err(gpu::GpuError::InvalidHandle)
       }
     },

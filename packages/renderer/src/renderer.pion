@@ -3815,30 +3815,55 @@ fn WebGLRenderer::collect_scene_pipelines(
 ///| explicitly to `backend.read_rgba8` for that external target; normal rendering never
 ///| invokes readback.
 pub fn WebGLRenderer::read_pixels_rgba(self : WebGLRenderer) -> Result[Bytes, String] {
+  let (target, _, _) = self.read_target("read_pixels_rgba")?
+  match (self.backend.read_rgba8)(target) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(e.message())
+  }
+}
+
+///| `read_pixels_rgba` into the first `width * height * 4` bytes of `out`, with no copy in
+///| between, so that one buffer serves frame after frame. The other bytes of a longer `out`
+///| stay as they are; a shorter one is refused before anything is written. After any other
+///| `Err` the bytes in `out` are no frame.
+pub fn WebGLRenderer::read_pixels_rgba_into(self : WebGLRenderer, out : Bytes) -> Result[Unit, String] {
+  let (target, w, h) = self.read_target("read_pixels_rgba_into")?
+  let need = w.to_int64() * h.to_int64() * 4L
+  if out.length().to_int64() < need {
+    return Err("read_pixels_rgba_into: buffer of \{out.length()} bytes, \{w}x\{h} pixels need \{need}")
+  }
+  match (self.backend.read_rgba8_into)(target, out) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e.message())
+  }
+}
+
+///| What a read back reads now, with its size in pixels.
+fn WebGLRenderer::read_target(self : WebGLRenderer, who : String) -> Result[(RenderTargetId, Int, Int), String] {
   if self.disposed {
     return Err("renderer is disposed")
   }
-  let target = match self.render_target {
+  match self.render_target {
     Some(rt) => {
       if self.lost_targets.contains(rt.texture.id) {
         return Err(lost_target(rt.texture))
       }
-      self.target_for(rt)?.target
+      Ok((self.target_for(rt)?.target, rt.width, rt.height))
     }
     None =>
     match self.external_target {
       Some((ext_rt, pw, ph)) => {
         if pw <= 0 || ph <= 0 {
-          return Err("read_pixels_rgba: external target has invalid size \{pw}x\{ph}")
+          return Err("\{who}: external target has invalid size \{pw}x\{ph}")
         }
-        ext_rt
+        Ok((ext_rt, pw, ph))
       }
-      None => self.ensure_target()?
+      None => {
+        let target = self.ensure_target()?
+        let (w, h) = self.drawing_buffer_size()
+        Ok((target, w, h))
+      }
     }
-  }
-  match (self.backend.read_rgba8)(target) {
-    Ok(b) => Ok(b)
-    Err(e) => Err(e.message())
   }
 }
 

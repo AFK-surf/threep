@@ -79,6 +79,13 @@ fn GpuBackend::noting(b : GpuBackend, u : Unanswered) -> GpuBackend {
       }
       r
     },
+    read_rgba8_into: fn(rt, out) {
+      let r = u.note((b.read_rgba8_into)(rt, out))
+      if r is Ok(_) {
+        answered()
+      }
+      r
+    },
     is_idle: fn() {
       let r = u.note((b.is_idle)())
       if r is Ok(true) {

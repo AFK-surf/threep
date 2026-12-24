@@ -1654,6 +1654,63 @@ fn ok(res : Result[Unit, String]) -> Unit {
   }
 }
 
+///| `read_pixels_rgba_into` gives the bytes of `read_pixels_rgba`, leaves the rest of a longer
+///| buffer alone and refuses a shorter one untouched.
+fn assert_reads_into(r : WebGLRenderer, w : Int, h : Int, what : String) -> Unit {
+  let want = read(r)
+  let need = w * h * 4
+  if want.length() != need {
+    panic("\{what}: \{want.length()} bytes for \{w}x\{h}")
+  }
+  let filled = fn(n : Int) -> Bytes {
+    let b = Bytes::new(n)
+    for i in 0..n {
+      b[i] = (0xa5).to_byte()
+    }
+    b
+  }
+  let exact = filled(need)
+  ok(r.read_pixels_rgba_into(exact))
+  if exact != want {
+    panic("\{what}: other bytes than read_pixels_rgba")
+  }
+  let long = filled(need + 5)
+  ok(r.read_pixels_rgba_into(long))
+  if long.slice(0, need) != want || long.slice(need, need + 5) != filled(5) {
+    panic("\{what}: a longer buffer")
+  }
+  for n in [0, need - 1] {
+    let short = filled(n)
+    match r.read_pixels_rgba_into(short) {
+      Ok(_) => panic("\{what}: \{n} bytes accepted")
+      Err(e) => if e != "read_pixels_rgba_into: buffer of \{n} bytes, \{w}x\{h} pixels need \{need}" { panic(e) }
+    }
+    if short != filled(n) {
+      panic("\{what}: a refused buffer was written to")
+    }
+  }
+}
+
+test "read_pixels_rgba_into reads what read_pixels_rgba does, into the caller's buffer" {
+  let r = renderer(N, N)
+  let scene = core::Scene::new()
+  scene.add(quad(0xff8020, 1.0, 0.5, -0.3, 0.4, 0.0))
+  scene.add(quad(0x2040ff, 0.4, 1.1, 0.5, -0.2, 0.0))
+  r.set_clear_color(0x102030)
+  let _ = draw(r, scene, ortho())
+  assert_reads_into(r, N, N, "drawing buffer")
+  // The size is the drawing buffer's, not the logical one.
+  ok(r.set_pixel_ratio(2.0))
+  let _ = draw(r, scene, ortho())
+  assert_reads_into(r, 2 * N, 2 * N, "pixel ratio 2")
+  let rt = textures::RenderTarget::new(12, 7)
+  r.set_render_target(target=rt)
+  let _ = draw(r, scene, ortho())
+  assert_reads_into(r, 12, 7, "render target")
+  r.set_render_target()
+  r.dispose()
+}
+
 test "scissor and viewport set while a render target is bound apply to clear and render in it" {
   let r = renderer(N, N)
   let rt = textures::RenderTarget::new(N, N)

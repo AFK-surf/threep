@@ -67,8 +67,8 @@ subdir = "packages/gpu"
 [[package]]
 name = "hostapi"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:89224651a8bfea68290f4b9fc840ebb40ca779f9"
-rev = "89224651a8bfea68290f4b9fc840ebb40ca779f9"
+ref = "rev:b501efd05129498bc0757763286ef2a9f8a27448"
+rev = "b501efd05129498bc0757763286ef2a9f8a27448"
 subdir = "packages/hostapi"
 
 [[package]]
@@ -123,8 +123,8 @@ subdir = "packages/thumbhash"
 [[package]]
 name = "ui"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:89224651a8bfea68290f4b9fc840ebb40ca779f9"
-rev = "89224651a8bfea68290f4b9fc840ebb40ca779f9"
+ref = "rev:b501efd05129498bc0757763286ef2a9f8a27448"
+rev = "b501efd05129498bc0757763286ef2a9f8a27448"
 subdir = "packages/ui"
 
 [[package]]
@@ -144,8 +144,8 @@ subdir = "packages/utf16"
 [[package]]
 name = "view"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:89224651a8bfea68290f4b9fc840ebb40ca779f9"
-rev = "89224651a8bfea68290f4b9fc840ebb40ca779f9"
+ref = "rev:b501efd05129498bc0757763286ef2a9f8a27448"
+rev = "b501efd05129498bc0757763286ef2a9f8a27448"
 subdir = "packages/view"
 
 [[package]]

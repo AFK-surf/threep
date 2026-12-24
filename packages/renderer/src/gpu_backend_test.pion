@@ -58,6 +58,7 @@ struct SpyState {
   begun : Map[Int64, Bool]
   mut idle : Bool
   mut read_rgba8_calls : Int
+  mut read_into_calls : Int
   mut close_calls : Int
 }
 
@@ -104,6 +105,7 @@ fn SpyState::new() -> SpyState {
     begun: Map::new(),
     idle: true,
     read_rgba8_calls: 0,
+    read_into_calls: 0,
     close_calls: 0,
   }
 }
@@ -137,7 +139,7 @@ fn SpyState::is_valid_target(self : SpyState, id : Int64) -> Bool {
   self.live_targets.contains(id) || self.external_targets.contains(id)
 }
 
-fn SpyState::snapshot(self : SpyState) -> (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int) {
+fn SpyState::snapshot(self : SpyState) -> (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int) {
   (
     self.create_buffer_calls,
     self.update_buffer_calls,
@@ -149,6 +151,7 @@ fn SpyState::snapshot(self : SpyState) -> (Int, Int, Int, Int, Int, Int, Int, In
     self.create_pipelines_calls,
     self.render_passes.length(),
     self.read_rgba8_calls,
+    self.read_into_calls,
     self.destroyed_targets.length(),
     self.close_calls,
   )
@@ -403,6 +406,15 @@ fn SpyState::backend(self : SpyState) -> GpuBackend {
       }
       Ok(Bytes::new(4))
     },
+    read_rgba8_into: fn(rt, _out) {
+      s.read_into_calls = s.read_into_calls + 1
+      s.read_targets.push(rt.id)
+      if !s.is_valid_target(rt.id) {
+        s.invalid_uses.push("read_rgba8_into:\{rt.id}")
+        return Err(gpu::GpuError::InvalidHandle)
+      }
+      Ok(())
+    },
     is_idle: fn() { Ok(s.idle) },
     close: fn() {
       s.closed = true
@@ -575,6 +587,20 @@ test "spy backend: external_target renders directly with zero readback, borrowed
   if spy.read_rgba8_calls != 1 || spy.read_targets[0] != ext_rt_2.id {
     panic("explicit read_pixels_rgba did not route to ext_rt_2")
   }
+  // `read_pixels_rgba_into` reads the same target, and a buffer that is too short never reaches the backend.
+  match r.read_pixels_rgba_into(Bytes::new(400 * 300 * 4 - 1)) {
+    Ok(_) => panic("a short buffer accepted")
+    Err(e) => if e != "read_pixels_rgba_into: buffer of 479999 bytes, 400x300 pixels need 480000" { panic(e) }
+  }
+  if spy.read_into_calls != 0 {
+    panic("a short buffer reached the backend")
+  }
+  if r.read_pixels_rgba_into(Bytes::new(400 * 300 * 4)) is Err(e) {
+    panic("read_pixels_rgba_into failed: \{e}")
+  }
+  if spy.read_into_calls != 1 || spy.read_rgba8_calls != 1 || spy.read_targets[1] != ext_rt_2.id {
+    panic("read_pixels_rgba_into did not route to ext_rt_2")
+  }
   // Switching back to None refreshes drawing_buffer_size without allocating eagerly or destroying ext_rt_2.
   r.set_external_target(None)
   let (dbw, dbh) = r.drawing_buffer_size()
@@ -655,6 +681,9 @@ test "spy backend: owns_backend=true closes once and disposed renderer rejects a
   }
   if r.read_pixels_rgba() is Ok(_) {
     panic("read_pixels_rgba after dispose must fail")
+  }
+  if r.read_pixels_rgba_into(Bytes::new(1 << 20)) is Ok(_) {
+    panic("read_pixels_rgba_into after dispose must fail")
   }
   if r.to_png() is Ok(_) {
     panic("to_png after dispose must fail")
@@ -1115,6 +1144,9 @@ test "GpuBackend::from_device isolates handles across instances and ref-counts R
   }
   if (b.read_rgba8)(rt_a) != Err(gpu::GpuError::InvalidHandle) {
     panic("expected InvalidHandle on cross-instance read_rgba8")
+  }
+  if (b.read_rgba8_into)(rt_a, Bytes::new(1 << 16)) != Err(gpu::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance read_rgba8_into")
   }
   // Cross-instance destroys must be safe no-ops and leave B's handles intact.
   (b.destroy_buffer)(buf_a)
