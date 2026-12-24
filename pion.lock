@@ -39,8 +39,8 @@ subdir = "packages/gltf"
 [[package]]
 name = "gpu"
 git = "https://github.com/AFK-surf/pion-native.git"
-ref = "rev:939bbd521a8407f9ef9c70dcc4deceaf7bacb303"
-rev = "939bbd521a8407f9ef9c70dcc4deceaf7bacb303"
+ref = "tag:gpu-v0.10.0"
+rev = "c360fd810276742793fc3cf2a9b94b0ac4a674f6"
 subdir = "packages/gpu"
 
 [[package]]
