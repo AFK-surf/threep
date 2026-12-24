@@ -7,9 +7,9 @@
 //
 //   node tools/webgl2_smoke/run_webgl2.mjs <pion_wasm_rt_web.mjs> <smoke.wasm> [native.txt]
 //
-// The bridge comes from the pionc git cache (PION_GIT_CACHE_DIR, else next to
-// PION_CACHE_DIR, else ~/.cache/pion/git) and, when the checkout is not there, from GitHub
-// at the locked revision. CHROME_BIN overrides the browser.
+// The bridge comes from the gpu package that `pionc fetch --locked` names (PIONC overrides
+// the compiler), so it is the revision the wasm was built with and nothing is downloaded here.
+// CHROME_BIN overrides the browser.
 
 import http from "node:http";
 import fs from "node:fs";
@@ -30,27 +30,17 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const TOL_CHANNEL = 8;
 const TOL_SHARE = 0.01;
 
-function gpuRev() {
-  const lock = fs.readFileSync(path.join(here, "pion.lock"), "utf8");
-  const m = lock.match(/name = "gpu"[\s\S]*?\nrev = "([0-9a-f]{40})"/);
-  if (!m) throw new Error("no gpu revision in tools/webgl2_smoke/pion.lock");
-  return m[1];
-}
-
-async function bridgeSource(rev) {
-  const rel = path.join("checkouts", rev, "packages", "gpu", "web", "pion_gpu_webgl2.mjs");
-  const dirs = [];
-  if (process.env.PION_GIT_CACHE_DIR) dirs.push(process.env.PION_GIT_CACHE_DIR);
-  if (process.env.PION_CACHE_DIR) dirs.push(path.join(path.dirname(process.env.PION_CACHE_DIR), "git"));
-  dirs.push(path.join(os.homedir(), ".cache", "pion", "git"));
-  for (const d of dirs) {
-    const f = path.join(d, rel);
-    if (fs.existsSync(f)) return { text: fs.readFileSync(f, "utf8"), from: f };
-  }
-  const url = `https://raw.githubusercontent.com/AFK-surf/pion-native/${rev}/packages/gpu/web/pion_gpu_webgl2.mjs`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
-  return { text: await res.text(), from: url };
+// The bridge as it lies in the locked gpu package: `pionc` has it already, since it built the
+// smoke with it.
+function gpuBridge() {
+  const pionc = process.env.PIONC || "pionc";
+  const r = spawnSync(pionc, ["fetch", "--locked", "--json", here], { encoding: "utf8", maxBuffer: 64 << 20 });
+  if (r.error) throw new Error(`${pionc} fetch: ${r.error.message}`);
+  if (r.status !== 0) throw new Error(`${pionc} fetch: exit code ${r.status}\n${r.stderr}${r.stdout}`);
+  const gpu = JSON.parse(r.stdout).packages.find((p) => p.name === "gpu");
+  if (!gpu) throw new Error("tools/webgl2_smoke depends on no package gpu");
+  const file = path.join(gpu.dir, "web", "pion_gpu_webgl2.mjs");
+  return { text: fs.readFileSync(file, "utf8"), from: file };
 }
 
 function findChrome() {
@@ -110,8 +100,7 @@ async function endChrome(pgid, profile, limitMs) {
 }
 
 const started = Date.now();
-const rev = gpuRev();
-const bridge = await bridgeSource(rev);
+const bridge = gpuBridge();
 const chromeBin = findChrome();
 if (!chromeBin) {
   console.error("ERROR: no Chrome / Chromium (CHROME_BIN, google-chrome, chromium, chromium-browser)");
