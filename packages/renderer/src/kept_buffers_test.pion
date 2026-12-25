@@ -1,0 +1,362 @@
+import "gpu"
+import "threep_math" as math
+import "threep_core" as core
+import "threep_textures" as textures
+import "threep_materials" as materials
+import "threep_geometries" as geometries
+
+///| Buffers that change every frame are written over, not made again.
+
+let STREAM_VS : String = "attribute float shade;\nvarying float vS;\n" +
+"void main() { vS = shade; gl_PointSize = 5.0; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }"
+
+///| Everything a frame may upload: two `ShaderMaterial` draws of one uniform size and one of another, a custom
+///| attribute, points of an indexed geometry, an `InstancedMesh` with colors, and plain positions.
+struct Moving {
+  scene : core::Object3D
+  tint : materials::Uniform
+  wide : materials::Uniform
+  shade : core::BufferAttribute
+  points : core::BufferGeometry
+  dots : core::BufferAttribute
+  instanced : core::Object3D
+  body : core::BufferAttribute
+  first : core::Object3D
+}
+
+fn Moving::new() -> Moving {
+  let scene = core::Scene::new()
+  let plane = fn() { geometries::PlaneGeometry::new(width=0.5, height=0.5) }
+  let tint = materials::Uniform::new(materials::UniformValue::Float(0.0))
+  let fs = "uniform float tint;\nvarying float vS;\nvoid main() { gl_FragColor = vec4( tint, vS, 0.25, 1.0 ); }"
+  let shade = core::BufferAttribute::float32([0.0, 0.25, 0.5, 0.75], 1)
+  let g1 = plane()
+  g1.set_attribute("shade", shade)
+  let uniforms : Map[String, materials::Uniform] = Map::new()
+  uniforms.set("tint", tint)
+  let first = core::Mesh::new(g1, materials::ShaderMaterial::new(vertex_shader=STREAM_VS, fragment_shader=fs, uniforms~))
+  first.set_position(-0.6, 0.6, 0.0)
+  scene.add(first)
+  let own : Map[String, materials::Uniform] = Map::new()
+  own.set("tint", materials::Uniform::new(materials::UniformValue::Float(1.0)))
+  let second = core::Mesh::new(g1, materials::ShaderMaterial::new(vertex_shader=STREAM_VS, fragment_shader=fs, uniforms=own))
+  second.set_position(0.0, 0.6, 0.0)
+  scene.add(second)
+  // Another uniform block size.
+  let wide = materials::Uniform::new(materials::UniformValue::Vec3Array([math::Vector3::new(0.0, 0.0, 0.0), math::Vector3::new(0.0, 0.0, 0.0)]))
+  let more : Map[String, materials::Uniform] = Map::new()
+  more.set("wide", wide)
+  let third = core::Mesh::new(
+    plane(),
+    materials::ShaderMaterial::new(
+      vertex_shader="void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }",
+      fragment_shader="uniform vec3 wide[ 2 ];\nvoid main() { gl_FragColor = vec4( wide[ 0 ] + wide[ 1 ], 1.0 ); }",
+      uniforms=more,
+    ),
+  )
+  third.set_position(0.6, 0.6, 0.0)
+  scene.add(third)
+  let points = core::BufferGeometry::new()
+  points.set_attribute("position", core::BufferAttribute::float32([-0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.6, 0.0, 0.0], 3))
+  let dots = core::BufferAttribute::float32([0.2, 0.4, 0.6], 1)
+  points.set_attribute("shade", dots)
+  points.set_index([2, 0, 1])
+  let dot_uniforms : Map[String, materials::Uniform] = Map::new()
+  dot_uniforms.set("tint", tint)
+  scene.add(core::Points::new(points, materials::ShaderMaterial::new(vertex_shader=STREAM_VS, fragment_shader=fs, uniforms=dot_uniforms)))
+  let instanced = core::InstancedMesh::new(geometries::PlaneGeometry::new(width=0.25, height=0.25), materials::MeshBasicMaterial::new(color=0xffffff), 2)
+  scene.add(instanced)
+  let body = core::BufferAttribute::float32([0.2, -0.8, 0.0, 0.8, -0.8, 0.0, 0.5, -0.4, 0.0], 3)
+  let g2 = core::BufferGeometry::new()
+  g2.set_attribute("position", body)
+  scene.add(core::Mesh::new(g2, materials::MeshBasicMaterial::new(color=0xffaa00)))
+  let s = Moving::{ scene, tint, wide, shade, points, dots, instanced, body, first }
+  s.at(0)
+  s
+}
+
+///| Frame `k`: everything has other values than in the frame before.
+fn Moving::at(self : Moving, k : Int) -> Unit {
+  let t = (k % 5).to_double() / 5.0
+  self.tint.value = materials::UniformValue::Float(t)
+  self.wide.value = materials::UniformValue::Vec3Array([math::Vector3::new(t, 0.0, 0.5), math::Vector3::new(0.0, 1.0 - t, 0.0)])
+  for i in 0..4 {
+    self.shade.set(i, 0, (t + 0.2 * i.to_double()) % 1.0)
+  }
+  self.shade.needs_update()
+  for i in 0..3 {
+    self.dots.set(i, 0, (t + 0.3 * i.to_double()) % 1.0)
+  }
+  self.dots.needs_update()
+  if self.instanced.instances() is Some(x) {
+    for i in 0..2 {
+      x.set_matrix_at(i, math::Matrix4::make_translation(-0.7 + 0.35 * i.to_double() + 0.2 * t, -0.6 + 0.2 * t, 0.0))
+    }
+    x.instance_matrix.needs_update()
+  }
+  self.body.set(2, 1, -0.4 + 0.3 * t)
+  self.body.needs_update()
+}
+
+fn spied(late : Bool, quads : Bool) -> (SpyState, WebGLRenderer) {
+  let d = LateDevice::new()
+  let b = if late { d.backend() } else { d.spy.backend() }
+  let r = WebGLRenderer::new_with_backend(b, 32, 32)
+  r.point_quads_always = quads
+  (d.spy, r)
+}
+
+test "a frame whose uniforms, attributes, instances and positions all change makes no buffer" {
+  for late in [false, true] {
+    for quads in [false, true] {
+      let what = "late=\{late} quads=\{quads}"
+      let (spy, r) = spied(late, quads)
+      let s = Moving::new()
+      if !frame(r, s.scene, ortho(), false) {
+        panic("\{what}: the first frame draws")
+      }
+      let live = spy.live_buffers.length()
+      let made = spy.create_buffer_calls
+      for k in 1..=10 {
+        s.at(k)
+        if !frame(r, s.scene, ortho(), false) {
+          panic("\{what}: frame \{k} draws")
+        }
+      }
+      if spy.create_buffer_calls != made || spy.live_buffers.length() != live {
+        panic("\{what}: \{spy.create_buffer_calls - made} buffers made in 10 frames, \{spy.live_buffers.length() - live} more are kept")
+      }
+      r.dispose()
+      spy.assert_no_leaks(what)
+    }
+  }
+}
+
+test "what does not change is not uploaded" {
+  let (spy, r) = spied(false, true)
+  let s = Moving::new()
+  let sent = fn() -> Int {
+    let before = spy.update_buffer_calls + spy.create_buffer_calls
+    if !frame(r, s.scene, ortho(), false) {
+      panic("the frame draws")
+    }
+    spy.update_buffer_calls + spy.create_buffer_calls - before
+  }
+  let _ = sent()
+  let still = sent()
+  // (the shade stream, the points' own, the instance matrices and the triangle's vertices)
+  s.at(1)
+  let moved = sent()
+  if moved != still + 4 {
+    panic("\{moved} uploads in a frame where four attributes changed, \{still} in one where none did")
+  }
+  if sent() != still {
+    panic("a frame after it uploads as little as one before it")
+  }
+  r.dispose()
+}
+
+test "a kept buffer holds what a new one would: values, order, size and index changed" {
+  for quads in [false, true] {
+    let r = renderer(32, 32)
+    r.point_quads_always = quads
+    let s = Moving::new()
+    let change = fn(m : Moving, k : Int) {
+      m.at(k)
+      if k >= 3 {
+        // Longer attributes and another index order.
+        m.points.set_attribute("position", core::BufferAttribute::float32([-0.6, 0.0, 0.0, -0.2, 0.0, 0.0, 0.2, 0.0, 0.0, 0.6, 0.0, 0.0], 3))
+        m.points.set_attribute("shade", core::BufferAttribute::float32([0.9, 0.1, 0.5, 0.3 + 0.1 * k.to_double()], 1))
+        m.points.set_index(if k % 2 == 0 { [0, 2, 3, 1] } else { [3, 1, 0] })
+      }
+      // The first draw leaves, so the draws after it take other slots.
+      m.first.visible = k % 2 == 0
+    }
+    let mut last = Bytes::new(0)
+    for k in 0..7 {
+      change(s, k)
+      let kept = draw(r, s.scene, ortho())
+      let fresh_renderer = renderer(32, 32)
+      fresh_renderer.point_quads_always = quads
+      let m = Moving::new()
+      change(m, k)
+      let fresh = draw(fresh_renderer, m.scene, ortho())
+      fresh_renderer.dispose()
+      for i in 0..fresh.length() {
+        if kept[i] != fresh[i] {
+          panic("quads=\{quads}, frame \{k}: byte \{i} is \{kept[i].to_int()}, \{fresh[i].to_int()} with new buffers")
+        }
+      }
+      if last.length() == kept.length() {
+        let mut same = true
+        for i in 0..kept.length() {
+          same = same && kept[i] == last[i]
+        }
+        if same {
+          panic("quads=\{quads}: frame \{k} looks like the one before it")
+        }
+      }
+      last = kept
+    }
+    r.dispose()
+  }
+}
+
+test "an attribute with more or fewer values, and an index alone, reach the buffers kept" {
+  let r = renderer(32, 32)
+  r.point_quads_always = true
+  let scene = core::Scene::new()
+  let shaded = fn() -> materials::Material {
+    materials::ShaderMaterial::new(vertex_shader=STREAM_VS, fragment_shader="varying float vS;\nvoid main() { gl_FragColor = vec4( 1.0, vS, 0.25, 1.0 ); }")
+  }
+  let one = [-0.8, 0.2, 0.0, 0.0, 0.2, 0.0, -0.4, 0.9, 0.0]
+  let two = [-0.8, 0.2, 0.0, 0.0, 0.2, 0.0, -0.4, 0.9, 0.0, 0.1, 0.2, 0.0, 0.9, 0.2, 0.0, 0.5, 0.9, 0.0]
+  let place = core::BufferAttribute::float32(one, 3)
+  let shade = core::BufferAttribute::float32([0.1, 0.5, 0.9], 1)
+  let g = core::BufferGeometry::new()
+  g.set_attribute("position", place)
+  g.set_attribute("shade", shade)
+  let mesh = core::Mesh::new(g, shaded())
+  mesh.frustum_culled = false
+  scene.add(mesh)
+  let dots = core::BufferGeometry::new()
+  dots.set_attribute("position", core::BufferAttribute::float32([-0.6, -0.5, 0.0, 0.0, -0.5, 0.0, 0.6, -0.5, 0.0], 3))
+  dots.set_attribute("shade", core::BufferAttribute::float32([0.2, 0.5, 0.8], 1))
+  dots.set_index([0, 1])
+  scene.add(core::Points::new(dots, shaded()))
+  let mut last = draw(r, scene, ortho())
+  let step = fn(what : String, change : () -> Unit) {
+    change()
+    let kept = draw(r, scene, ortho())
+    let other = renderer(32, 32)
+    other.point_quads_always = true
+    let fresh = draw(other, scene, ortho())
+    other.dispose()
+    let mut moved = false
+    for i in 0..fresh.length() {
+      if kept[i] != fresh[i] {
+        panic("\{what}: byte \{i} is \{kept[i].to_int()}, \{fresh[i].to_int()} with new buffers")
+      }
+      moved = moved || kept[i] != last[i]
+    }
+    if !moved {
+      panic("\{what}: nothing to see")
+    }
+    last = kept
+  }
+  step("twice the vertices", fn() {
+    place.array = core::BufferAttribute::float32(two, 3).array
+    place.needs_update()
+    shade.array = core::BufferAttribute::float32([0.1, 0.5, 0.9, 0.9, 0.5, 0.1], 1).array
+    shade.needs_update()
+  })
+  step("half of them", fn() {
+    place.array = core::BufferAttribute::float32(one, 3).array
+    place.needs_update()
+    shade.array = core::BufferAttribute::float32([0.9, 0.5, 0.1], 1).array
+    shade.needs_update()
+  })
+  step("another index", fn() { dots.set_index([1, 2]) })
+  step("the index edited", fn() {
+    if dots.get_index() is Some(i) {
+      i.set(0, 0, 0.0)
+      i.needs_update()
+    }
+  })
+  r.dispose()
+}
+
+fn pixels(r : WebGLRenderer) -> Bytes {
+  match r.read_pixels_rgba() {
+    Ok(b) => b
+    Err(e) => panic("read: \{e}")
+  }
+}
+
+test "a pass keeps its values when a later one takes the same buffers" {
+  let r = renderer(32, 32)
+  let s = Moving::new()
+  let into = fn(k : Int) -> textures::RenderTarget {
+    let rt = textures::RenderTarget::new(32, 32)
+    s.at(k)
+    r.set_render_target(target=rt)
+    ok(r.render(s.scene, ortho()))
+    rt
+  }
+  let a = into(1)
+  let b = into(3)
+  for x in [(a, 1), (b, 3)] {
+    let (rt, k) = x
+    r.set_render_target(target=rt)
+    let got = pixels(r)
+    let alone = renderer(32, 32)
+    let m = Moving::new()
+    m.at(k)
+    let rt2 = textures::RenderTarget::new(32, 32)
+    alone.set_render_target(target=rt2)
+    ok(alone.render(m.scene, ortho()))
+    let want = pixels(alone)
+    alone.dispose()
+    for i in 0..want.length() {
+      if got[i] != want[i] {
+        panic("pass \{k}: byte \{i} is \{got[i].to_int()}, want \{want[i].to_int()}")
+      }
+    }
+  }
+  r.dispose()
+}
+
+test "memory that ran out in any upload of a moving frame costs that frame alone" {
+  for quads in [false, true] {
+    let (spy, r0) = spied(true, quads)
+    let s0 = Moving::new()
+    if !frame(r0, s0.scene, ortho(), false) {
+      panic("the scene draws")
+    }
+    let uploads = spy.create_buffer_calls + spy.create_texture_calls + spy.create_rt_calls
+    r0.dispose()
+    for n in 1..=uploads {
+      let d = LateDevice::new()
+      let r = WebGLRenderer::new_with_backend(d.backend(), 32, 32)
+      r.point_quads_always = quads
+      let s = Moving::new()
+      d.fail_in = n
+      if frame(r, s.scene, ortho(), false) {
+        panic("quads=\{quads}, upload \{n}: the frame that made it is told")
+      }
+      for k in 1..=3 {
+        s.at(k)
+        if !frame(r, s.scene, ortho(), false) {
+          panic("quads=\{quads}, upload \{n}: frame \{k} after it fails too")
+        }
+      }
+      r.dispose()
+      d.spy.assert_no_leaks("quads=\{quads}, upload \{n}")
+    }
+  }
+}
+
+test "an attribute written over when memory ran out is uploaded again" {
+  let d = LateDevice::new()
+  let r = WebGLRenderer::new_with_backend(d.backend(), 32, 32)
+  r.point_quads_always = true
+  let s = Moving::new()
+  if !frame(r, s.scene, ortho(), false) {
+    panic("the first frame draws")
+  }
+  s.at(1)
+  d.owed = true
+  if frame(r, s.scene, ortho(), false) {
+    panic("the frame is told")
+  }
+  // (nothing changes from here on: the shade stream, the points' own, the instance matrices and the triangle)
+  let before = d.spy.create_buffer_calls
+  if !frame(r, s.scene, ortho(), false) {
+    panic("the next frame draws")
+  }
+  if d.spy.create_buffer_calls - before != 4 {
+    panic("\{d.spy.create_buffer_calls - before} buffers made again, want 4")
+  }
+  r.dispose()
+  d.spy.assert_no_leaks("written over")
+}

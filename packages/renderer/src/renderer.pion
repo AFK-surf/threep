@@ -41,6 +41,9 @@ fn geometry_key(g : core::BufferGeometry, mode : Int) -> Int {
 struct AttributeBuffer {
   version : Int
   repeat : Int
+  ///| Id and version of the index its values were gathered by, `(-1, 0)` for none.
+  index : (Int, Int)
+  size : Int
   buffer : BufferId
   ///| Geometry ids (>= 0) and instanced meshes (`object_owner`) using the buffer.
   owners : Array[Int]
@@ -55,6 +58,8 @@ struct GeometryBuffers {
   ///| `BufferGeometry.version` and the attribute / index versions it was built from.
   geometry_version : Int
   attribute_version : String
+  index_version : String
+  vertex_size : Int
   ///| Draw range baked into line strip / loop index lists, `(0, 0)` otherwise.
   range : (Int, Int)
   vertex : BufferId
@@ -169,6 +174,9 @@ pub struct WebGLRenderer {
   ///| (`drop_lost`) and are not drawn again yet.
   priv lost_targets : Map[Int, Bool]
   priv mut object_buffers : Array[BufferId]
+  ///| Uniform buffers of `ShaderMaterial` draws by byte size, every one written anew for the
+  ///| draw that takes it.
+  priv shader_uniforms : Map[Int, Array[BufferId]]
   priv mut frame_buffer : Option[BufferId]
   priv mut dfg : Option[TextureEntry]
   priv mut white : Option[TextureEntry]
@@ -274,6 +282,7 @@ pub fn WebGLRenderer::new_with_backend(
     lost_targets: Map::new(),
     depth_textures: Map::new(),
     object_buffers: [],
+    shader_uniforms: Map::new(),
     frame_buffer: None,
     dfg: None,
     white: None,
@@ -634,6 +643,12 @@ pub fn WebGLRenderer::dispose(self : WebGLRenderer) -> Unit {
     (self.backend.destroy_buffer)(b)
   }
   self.object_buffers = []
+  for k in self.shader_uniforms.keys() {
+    for b in self.shader_uniforms.get(k).unwrap_or([]) {
+      (self.backend.destroy_buffer)(b)
+    }
+  }
+  self.shader_uniforms.clear()
   for b in self.shadow_frame {
     (self.backend.destroy_buffer)(b)
   }
@@ -876,9 +891,9 @@ fn iota(n : Int) -> Array[Int] {
   a
 }
 
-///| Identity and version of every attribute and the index the buffers are built
-///| from: a replaced attribute has another id (and bumps `BufferGeometry.version`),
-///| an edited one another version.
+///| Identity and version of every attribute the buffers are built from: a replaced
+///| attribute has another id (and bumps `BufferGeometry.version`), an edited one another
+///| version.
 fn attribute_version(g : core::BufferGeometry) -> String {
   let sb = StringBuilder::new()
   for name in ["position", "normal", "uv", "color", "tangent"] {
@@ -887,11 +902,15 @@ fn attribute_version(g : core::BufferGeometry) -> String {
       None => sb.write_string("-,")
     }
   }
-  match g.get_index() {
-    Some(i) => sb.write_string("\{i.id}.\{i.version}")
-    None => sb.write_string("-")
-  }
   sb.to_string()
+}
+
+///| The same of the index.
+fn index_version(g : core::BufferGeometry) -> String {
+  match g.get_index() {
+    Some(i) => "\{i.id}.\{i.version}"
+    None => "-"
+  }
 }
 
 ///| `arrayNeedsUint32` (r187 `utils.js`): any index `>= 65535` needs 32-bit indices.
@@ -965,11 +984,13 @@ fn WebGLRenderer::wireframe_index(self : WebGLRenderer, g : core::BufferGeometry
 }
 
 ///| GPU buffers of `g` drawn in `mode` (`MODE_*`), rebuilt when the geometry, an
-///| attribute or (line strips / loops) the draw range changed. Replaced buffers are
+///| attribute or (line strips / loops) the draw range changed. Vertices alone that changed
+///| (animated positions) are written into the buffer that is there. Replaced buffers are
 ///| retired, not destroyed: an earlier draw of this frame may still use them.
 fn WebGLRenderer::geometry_buffers(self : WebGLRenderer, g : core::BufferGeometry, mode : Int) -> Result[GeometryBuffers, String] {
   let key = geometry_key(g, mode)
   let av = attribute_version(g)
+  let iv = index_version(g)
   let n = g.vertex_count()
   let indexed = g.get_index() is Some(_)
   let range = if mode == MODE_LINE_STRIP || mode == MODE_LINE_LOOP {
@@ -977,7 +998,7 @@ fn WebGLRenderer::geometry_buffers(self : WebGLRenderer, g : core::BufferGeometr
   } else {
     (0, 0)
   }
-  if self.geometries.get(key) is Some(e) && e.geometry_version == g.version && e.attribute_version == av && e.range == range {
+  if self.geometries.get(key) is Some(e) && e.geometry_version == g.version && e.attribute_version == av && e.index_version == iv && e.range == range {
     return Ok(e)
   }
   // A vertex attribute given with no components is an error, not zeros.
@@ -1021,7 +1042,14 @@ fn WebGLRenderer::geometry_buffers(self : WebGLRenderer, g : core::BufferGeometr
       }
     }
   }
-  let vertex = match (self.backend.create_buffer)(.Vertex, to_bytes(data)) {
+  let bytes = to_bytes(data)
+  if self.geometries.get(key) is Some(e) && e.vertex_size == bytes.length() && e.index_version == iv && e.range == range {
+    self.rewrite_buffer(e.vertex, bytes)?
+    let entry = GeometryBuffers::{ ..e, geometry_version: g.version, attribute_version: av, vertex_alpha: vertex_alpha(g) }
+    self.geometries.set(key, entry)
+    return Ok(entry)
+  }
+  let vertex = match (self.backend.create_buffer)(.Vertex, bytes) {
     Ok(b) => b
     Err(e) => return Err(e.message())
   }
@@ -1051,6 +1079,8 @@ fn WebGLRenderer::geometry_buffers(self : WebGLRenderer, g : core::BufferGeometr
   let entry = GeometryBuffers::{
     geometry_version: g.version,
     attribute_version: av,
+    index_version: iv,
+    vertex_size: bytes.length(),
     range,
     vertex,
     index,
@@ -1826,6 +1856,46 @@ fn srgb3(c : math::Color, srgb : Bool) -> (Double, Double, Double) {
   }
 }
 
+///| Writes `bytes` over a buffer kept for as long as what it was made from does not change:
+///| nothing writes it again next frame, so it counts as made now (`drop_lost`).
+fn WebGLRenderer::rewrite_buffer(self : WebGLRenderer, b : BufferId, bytes : Bytes) -> Result[Unit, String] {
+  match (self.backend.update_buffer)(b, 0, bytes) {
+    Ok(_) => {
+      self.unanswered.rewrote(b)
+      Ok(())
+    }
+    Err(e) => Err(e.message())
+  }
+}
+
+///| The uniform buffer of a pass's next `ShaderMaterial` draw, filled with `data`. `taken`
+///| counts those the pass has by byte size.
+fn WebGLRenderer::shader_uniform_buffer(
+  self : WebGLRenderer,
+  data : FixedArray[Float],
+  taken : Map[Int, Int],
+) -> Result[BufferId, String] {
+  let bytes = to_bytes(data)
+  let size = bytes.length()
+  let i = taken.get(size).unwrap_or(0)
+  let kept = self.shader_uniforms.get(size).unwrap_or([])
+  taken.set(size, i + 1)
+  if i < kept.length() {
+    return match (self.backend.update_buffer)(kept[i], 0, bytes) {
+      Ok(_) => Ok(kept[i])
+      Err(e) => Err(e.message())
+    }
+  }
+  match (self.backend.create_buffer)(.Uniform, bytes) {
+    Ok(b) => {
+      kept.push(b)
+      self.shader_uniforms.set(size, kept)
+      Ok(b)
+    }
+    Err(e) => Err(e.message())
+  }
+}
+
 fn WebGLRenderer::object_buffer(self : WebGLRenderer, i : Int, data : FixedArray[Float]) -> Result[BufferId, String] {
   let bytes = to_bytes(data)
   if i < self.object_buffers.length() {
@@ -2291,19 +2361,25 @@ fn WebGLRenderer::shadow_map_for(self : WebGLRenderer, id : Int, w : Int, h : In
   Ok(e)
 }
 
-///| Per-instance vertex buffer of a float attribute (re-uploaded every frame: Three.js
-///| uploads on `needsUpdate`, and `set_matrix_at` edits the data in place).
+///| Vertex buffer of an attribute, uploaded again when its version changes (`needsUpdate`),
+///| into the same buffer while its size stays. Each element is there `repeat` times, in the
+///| order of `gather` if given (point quads of an indexed geometry).
 fn WebGLRenderer::instance_buffer(
   self : WebGLRenderer,
   a : core::BufferAttribute,
   repeat : Int,
   owner : Int,
+  gather~ : Option[core::BufferAttribute] = None,
 ) -> Result[BufferId, String] {
   let r = repeat.max(1)
+  let index = match gather {
+    Some(i) => (i.id, i.version)
+    None => (-1, 0)
+  }
   // Unchanged since the last upload (`needsUpdate` bumps `version`): reuse it.
   match self.instance_buffers.get(a.id) {
     Some(e) =>
-    if e.version == a.version && e.repeat == r {
+    if e.version == a.version && e.repeat == r && e.index == index {
       if !e.owners.contains(owner) {
         e.owners.push(owner)
       }
@@ -2328,16 +2404,26 @@ fn WebGLRenderer::instance_buffer(
     }
   }
   // meshPerAttribute > 1: each element repeated for that many instances.
-  let data = if r == 1 {
+  let data = if r == 1 && gather is None {
     to_bytes(fl)
   } else {
-    let n = a.count()
+    let n = match gather {
+      Some(i) => i.count()
+      None => a.count()
+    }
     let sz = a.item_size
     let out : FixedArray[Float] = FixedArray::make(n * r * sz, 0.0)
     for i in 0..n {
-      for j in 0..r {
-        for k in 0..sz {
-          out[(i * r + j) * sz + k] = fl[i * sz + k]
+      let from = match gather {
+        Some(x) => x.get_index(i)
+        None => i
+      }
+      // (an index past the attribute reads zeros)
+      if from >= 0 && from < a.count() {
+        for j in 0..r {
+          for k in 0..sz {
+            out[(i * r + j) * sz + k] = fl[from * sz + k]
+          }
         }
       }
     }
@@ -2345,6 +2431,16 @@ fn WebGLRenderer::instance_buffer(
   }
   if data.length() == 0 {
     return Err("attribute \{a.id} is empty")
+  }
+  // Nothing changes a version within a pass, so no draw of this one reads what is written over.
+  if self.instance_buffers.get(a.id) is Some(e) && e.size == data.length() && e.repeat == r && e.index.0 == index.0 {
+    self.rewrite_buffer(e.buffer, data)?
+    if !e.owners.contains(owner) {
+      e.owners.push(owner)
+    }
+    self.instance_buffers.set(a.id, AttributeBuffer::{ ..e, version: a.version, index })
+    self.note_owner(owner, a.id)
+    return Ok(e.buffer)
   }
   // The new buffer exists before the cached one is replaced; the old one is
   // released after the frame's pass (an earlier draw of this frame may read it).
@@ -2364,7 +2460,7 @@ fn WebGLRenderer::instance_buffer(
     }
     None => ()
   }
-  self.instance_buffers.set(a.id, AttributeBuffer::{ version: a.version, repeat: r, buffer: b, owners })
+  self.instance_buffers.set(a.id, AttributeBuffer::{ version: a.version, repeat: r, index, size: data.length(), buffer: b, owners })
   // Recorded at once, so a later stream of the same draw failing leaves nothing
   // its owner's dispose cannot find.
   self.note_owner(owner, a.id)
@@ -3330,6 +3426,7 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
   let draws : Array[BackendInstancedDraw] = []
   let nbuf : Array[Int] = [0]
   let nskin : Array[Int] = [0]
+  let nshader : Map[Int, Int] = Map::new()
   let glsl_frame = GlslFrame::{
     view,
     projection: webgl_projection(projection, zero_to_one),
@@ -3349,7 +3446,7 @@ fn WebGLRenderer::render_frame(self : WebGLRenderer, scene : core::Object3D, cam
     let obj = item.object
     let g = d.geometry
     if m.shader is Some(_) {
-      match self.shader_material_draw(obj, g, m, side, glsl_frame, pass, to_screen, srgb_out, scissor)? {
+      match self.shader_material_draw(obj, g, m, side, glsl_frame, pass, to_screen, srgb_out, scissor, nshader)? {
         Some(dr) => draws.push(dr)
         None => ()
       }
