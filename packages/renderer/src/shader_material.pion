@@ -794,6 +794,7 @@ fn WebGLRenderer::shader_material_draw(
   to_screen : Bool,
   srgb_out : Bool,
   scissor : Option[(Int, Int, Int, Int)],
+  taken : Map[Int, Int],
 ) -> Result[Option[BackendInstancedDraw], String] {
   let s = self.glsl_setup(obj, g, m, side, to_screen, srgb_out)?
   let src = match m.shader {
@@ -807,7 +808,7 @@ fn WebGLRenderer::shader_material_draw(
   for x in s.sources {
     let (a, repeat, owner) = x
     if s.gather_points && !a.instanced {
-      extra.push(self.point_quad_gather(a, g)?)
+      extra.push(self.instance_buffer(a, repeat, owner, gather=g.get_index())?)
     } else {
       extra.push(self.instance_buffer(a, repeat, owner)?)
     }
@@ -897,13 +898,7 @@ fn WebGLRenderer::shader_material_draw(
   }
   let uniforms : Array[(Int, BufferId)] = []
   if p.uniform_block_size > 0 {
-    let buf = match (self.backend.create_buffer)(.Uniform, to_bytes(w.data)) {
-      Ok(b) => b
-      Err(e) => return Err(e.message())
-    }
-    // Destroyed once the frame's pass has completed.
-    self.retired.push(buf)
-    uniforms.push((p.uniform_binding, buf))
+    uniforms.push((p.uniform_binding, self.shader_uniform_buffer(w.data, taken)?))
   }
   // Draw range (renderBufferDirect).
   let (ibuf, u32, count, factor) = if s.wire {
@@ -1035,34 +1030,4 @@ fn WebGLRenderer::glsl_pipeline_request(
 ///| (Direct3D 11 and WebGPU do not).
 fn has_point_sprites(backend : String) -> Bool {
   backend != "d3d11" && backend != "webgpu"
-}
-
-///| A per-vertex attribute of an indexed geometry drawn as point quads: the value of each
-///| indexed vertex, six times (one per quad vertex). Rebuilt every draw and released after
-///| the frame's pass.
-fn WebGLRenderer::point_quad_gather(self : WebGLRenderer, a : core::BufferAttribute, g : core::BufferGeometry) -> Result[BufferId, String] {
-  let idx = match g.get_index() {
-    Some(i) => i
-    None => return Err("point quads: no index")
-  }
-  let sz = a.item_size
-  let n = idx.count()
-  let out : FixedArray[Float] = FixedArray::make(n * 6 * sz, 0.0)
-  for j in 0..n {
-    let v = idx.get_index(j)
-    for c in 0..6 {
-      for k in 0..sz {
-        out[(j * 6 + c) * sz + k] = attr_get(Some(a), v, k, 0.0).to_float()
-      }
-    }
-  }
-  if out.length() == 0 {
-    return Err("attribute \{a.id} is empty")
-  }
-  let b = match (self.backend.create_buffer)(.Vertex, to_bytes(out)) {
-    Ok(b) => b
-    Err(e) => return Err(e.message())
-  }
-  self.retired.push(b)
-  Ok(b)
 }

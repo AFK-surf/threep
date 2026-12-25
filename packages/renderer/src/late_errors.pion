@@ -14,10 +14,12 @@ struct Unanswered {
   made : Map[Int64, Bool]
   ///| Memory ran out in one of the calls that made them.
   mut lost : Bool
+  ///| Whether the backend is one that answers late (`GpuBackend::noting`).
+  mut late : Bool
 }
 
 fn Unanswered::new() -> Unanswered {
-  Unanswered::{ made: Map::new(), lost: false }
+  Unanswered::{ made: Map::new(), lost: false, late: false }
 }
 
 fn Unanswered::note[T](self : Unanswered, r : Result[T, gpu::GpuError]) -> Result[T, gpu::GpuError] {
@@ -27,8 +29,16 @@ fn Unanswered::note[T](self : Unanswered, r : Result[T, gpu::GpuError]) -> Resul
   r
 }
 
+///| `b` was written over: what it holds is no surer than what was just made.
+fn Unanswered::rewrote(self : Unanswered, b : BufferId) -> Unit {
+  if self.late {
+    self.made.set(b.id, true)
+  }
+}
+
 ///| `b`, with what it makes and answers noted in `u`.
 fn GpuBackend::noting(b : GpuBackend, u : Unanswered) -> GpuBackend {
+  u.late = true
   let answered = fn() {
     if !u.lost {
       u.made.clear()
@@ -166,6 +176,9 @@ fn WebGLRenderer::drop_lost(self : WebGLRenderer) -> Unit {
     }
   }
   self.object_buffers = self.kept_buffers(self.object_buffers, bad)
+  for k in self.shader_uniforms.keys() {
+    self.shader_uniforms.set(k, self.kept_buffers(self.shader_uniforms.get(k).unwrap_or([]), bad))
+  }
   self.shadow_frame = self.kept_buffers(self.shadow_frame, bad)
   // (by draw slot, so all of them go)
   let mut skins = false

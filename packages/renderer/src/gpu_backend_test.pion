@@ -1632,19 +1632,24 @@ test "spy backend: a wireframe index is made by the first wireframe draw of a ge
     }
     made(solid, "first solid draw")
     made(0, "solid again")
+    // (moved vertices leave the index as it is, and what was made of it)
     edit()
-    made(solid, "solid after an edit")
+    made(0, "solid after an edit")
     m.wireframe = true
     made(1, "first wireframe draw")
     made(0, "wireframe again")
+    edit()
+    made(0, "wireframe after an edit")
     m.wireframe = false
     made(0, "solid after wireframe")
-    edit()
-    made(solid, "solid after an edit, the wireframe index gone")
-    m.wireframe = true
-    made(1, "wireframe after that")
-    edit()
-    made(solid + 1, "wireframe after an edit")
+    if g.get_index() is Some(i) {
+      i.needs_update()
+      made(solid, "solid after another index, the wireframe index gone")
+      m.wireframe = true
+      made(1, "wireframe after that")
+      i.needs_update()
+      made(solid + 1, "wireframe after another index")
+    }
     r.dispose()
     spy.assert_no_leaks(what)
   }
