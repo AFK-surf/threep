@@ -32,8 +32,8 @@ subdir = "packages/glsl"
 [[package]]
 name = "gltf"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:gltf-v0.1.0"
-rev = "5f08a643e1cb4a1ccfb6b940cb28721414ca8d0a"
+ref = "tag:gltf-v0.1.1"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/gltf"
 
 [[package]]
@@ -60,8 +60,8 @@ subdir = "packages/obj"
 [[package]]
 name = "png"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:png-v0.1.6"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "tag:png-v0.1.7"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/png"
 
 [[package]]
